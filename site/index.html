@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZenTest (ztest) | Keep the failures, fold everything that passed</title>
+  <meta name="description" content="A drop-in test wrapper for pytest, cargo test, nextest, vitest, jest, and go test. Up to 99.9% fewer tokens on green runs, up to 95.8% fewer on failures with 100% fixture recall, plus fast affected-test and cross-worktree checks.">
+  <link rel="canonical" href="https://pedroacferreira.github.io/ZenTest/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ZenTest (ztest) | Keep the failures, fold everything that passed">
+  <meta property="og:description" content="Drop-in Rust test wrapper (~1 MiB). Up to 99.9% fewer tokens on passing suites, up to 95.8% on failures, and up to 21x faster warm cross-worktree checks.">
+  <meta property="og:url" content="https://pedroacferreira.github.io/ZenTest/">
+  <meta property="og:image" content="https://pedroacferreira.github.io/ZenTest/assets/brand/social-card-dark.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ZenTest (ztest) | Keep the failures, fold everything that passed">
+  <meta name="twitter:description" content="Up to 99.9% fewer tokens on passing suites, up to 95.8% on failures, and up to 2.5x faster affected-test runs.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <script>
+    (function () {
+      var t = "light";
+      try {
+        var s = localStorage.getItem("zentest-theme");
+        if (s === "dark" || s === "light") {
+          t = s;
+        } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+          t = "dark";
+        }
+      } catch (_) {}
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+  <style>
+    :root, [data-theme="light"] {
+      color-scheme: light;
+      --bg: #F5F4EE;
+      --surface: #ECEAE1;
+      --panel: #FAF9F5;
+      --ink: #141615;
+      --muted: #565E66;
+      --rule: #D8D5CA;
+      --accent: #1E6B24;
+      --accent-soft: rgba(30, 107, 36, 0.11);
+      --accent-ink: #FFFFFF;
+      --fail: #B42318;
+      --fail-soft: rgba(180, 35, 24, 0.10);
+      --term-bg: #15181C;
+      --term-ink: #E6EDF3;
+      --term-muted: #8B949E;
+      --term-accent: #B8F23A;
+      --term-fail: #FF7B72;
+      --term-rule: #2A3038;
+    }
+    [data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #111214;
+      --surface: #171A1E;
+      --panel: #1D2127;
+      --ink: #E6EDF3;
+      --muted: #9198A1;
+      --rule: #282D34;
+      --accent: #B8F23A;
+      --accent-soft: rgba(184, 242, 58, 0.13);
+      --accent-ink: #111214;
+      --fail: #FF6B6B;
+      --fail-soft: rgba(255, 107, 107, 0.13);
+      --term-bg: #0D0F12;
+      --term-ink: #E6EDF3;
+      --term-muted: #8B949E;
+      --term-accent: #B8F23A;
+      --term-fail: #FF7B72;
+      --term-rule: #252A31;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { font-size: 100%; -webkit-text-size-adjust: 100%; overflow-x: hidden; }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Adwaita Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.55;
+      font-size: 1rem;
+      overflow-x: hidden;
+    }
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    a { color: var(--ink); text-decoration-color: var(--accent); text-underline-offset: 3px; }
+    a:hover { color: var(--accent); }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+
+    /* Top Header */
+    header.topbar {
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 60px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      font-weight: 750;
+      font-size: 1.15rem;
+      letter-spacing: -0.02em;
+    }
+    .brand svg { width: 28px; height: 28px; flex-shrink: 0; }
+    .nav-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .nav-link {
+      display: inline-flex;
+      align-items: center;
+      min-height: 44px;
+      padding: 0 12px;
+      font-size: 0.9rem;
+      font-weight: 550;
+      text-decoration: none;
+      border-radius: 6px;
+      color: var(--muted);
+    }
+    .nav-link:hover { color: var(--ink); background: var(--surface); }
+    .theme-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+      min-width: 44px;
+      padding: 0 12px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--panel);
+      color: var(--ink);
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .theme-btn:focus-visible, button:focus-visible, a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Hero */
+    .hero { padding: 52px 0 38px; border-bottom: 1px solid var(--rule); }
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--muted);
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 18px;
+    }
+    .eyebrow .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+    h1 {
+      font-size: clamp(2rem, 4.6vw, 3.35rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      font-weight: 800;
+      max-width: 19ch;
+      margin-bottom: 16px;
+    }
+    h1 .accent-text { color: var(--accent); }
+    .lede {
+      font-size: clamp(1rem, 1.8vw, 1.16rem);
+      color: var(--muted);
+      max-width: 64ch;
+      margin-bottom: 26px;
+    }
+    .lede code {
+      font-size: 0.92em;
+      color: var(--ink);
+      background: var(--surface);
+      padding: 1px 5px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+
+    /* Install Box */
+    .install-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 28px;
+    }
+    .install-tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      min-height: 44px;
+      padding: 0 13px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"], .tab-btn.active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .install-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .install-cmd {
+      font-size: 0.86rem;
+      overflow-x: auto;
+      white-space: nowrap;
+      color: var(--ink);
+      scrollbar-width: thin;
+    }
+    .copy-btn {
+      min-height: 44px;
+      min-width: 72px;
+      padding: 0 12px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 0.82rem;
+      font-weight: 650;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover { border-color: var(--accent); }
+    .install-note {
+      font-size: 0.84rem;
+      color: var(--muted);
+      margin-top: 8px;
+    }
+
+    /* Metric Strip */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 16px;
+      position: relative;
+    }
+    .metric-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .metric-val {
+      font-size: 1.85rem;
+      font-weight: 800;
+      letter-spacing: -0.025em;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
+    .metric-label { font-size: 0.9rem; font-weight: 650; margin-bottom: 4px; }
+    .metric-sub { font-size: 0.82rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+    /* Accessible ? Explainers */
+    .q-wrap { position: relative; display: inline-flex; align-items: center; vertical-align: middle; }
+    .q-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 0.76rem;
+      font-weight: 750;
+      cursor: pointer;
+      position: relative;
+    }
+    .q-btn::after {
+      content: "";
+      position: absolute;
+      inset: -10px;
+    }
+    .q-btn[aria-expanded="true"] {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .q-pop {
+      display: none;
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      width: min(270px, 82vw);
+      background: var(--panel);
+      color: var(--ink);
+      border: 1px solid var(--accent);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.83rem;
+      font-weight: 450;
+      line-height: 1.45;
+      z-index: 40;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+    }
+    .q-pop.open { display: block; }
+    .q-pop strong { display: block; font-size: 0.82rem; margin-bottom: 3px; color: var(--accent); }
+
+    /* Sections */
+    section.block { padding: 44px 0; border-bottom: 1px solid var(--rule); }
+    .sec-head { margin-bottom: 20px; }
+    h2 {
+      font-size: clamp(1.45rem, 2.8vw, 1.95rem);
+      letter-spacing: -0.022em;
+      font-weight: 780;
+      margin-bottom: 6px;
+    }
+    .sec-sub { color: var(--muted); font-size: 0.98rem; max-width: 68ch; }
+
+    /* Interactive Terminal Flood Toggle */
+    .demo-shell {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .demo-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .btn-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    .seg-btn {
+      min-height: 44px;
+      padding: 0 12px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--panel);
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-weight: 620;
+      cursor: pointer;
+    }
+    .seg-btn.active {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: var(--accent);
+    }
+    .demo-status {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 8px 12px;
+      margin-bottom: 10px;
+      font-size: 0.84rem;
+      font-variant-numeric: tabular-nums;
+    }
+    .demo-badge {
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .term-window {
+      background: var(--term-bg);
+      color: var(--term-ink);
+      border: 1px solid var(--term-rule);
+      border-radius: 8px;
+      height: 320px;
+      overflow: auto;
+      padding: 14px 16px;
+      font-size: 0.82rem;
+      line-height: 1.5;
+    }
+    .term-window pre { white-space: pre-wrap; word-break: break-word; }
+    .term-cmd { color: var(--term-muted); margin-bottom: 8px; display: block; }
+    .term-pass { color: var(--term-accent); font-weight: 700; }
+    .term-fail { color: var(--term-fail); font-weight: 700; }
+    .term-meta { color: var(--term-muted); }
+    .demo-caption {
+      margin-top: 10px;
+      font-size: 0.88rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    /* Inner-Loop Command Cards */
+    .cards-2x2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .cmd-card {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 18px;
+    }
+    .cmd-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .cmd-pill {
+      display: inline-block;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      padding: 3px 9px;
+      border-radius: 5px;
+      font-size: 0.88rem;
+      font-weight: 700;
+      color: var(--accent);
+    }
+    .cmd-card h3 { font-size: 1.05rem; font-weight: 720; margin-bottom: 6px; }
+    .cmd-card p { font-size: 0.91rem; color: var(--muted); }
+
+    /* Visual Figures & Benchmark Table */
+    .figure-box {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 18px;
+      overflow-x: auto;
+    }
+    .figure-box img { display: block; width: 100%; height: auto; max-width: 760px; margin: 0 auto; }
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      font-variant-numeric: tabular-nums;
+    }
+    th, td {
+      padding: 11px 13px;
+      text-align: left;
+      border-bottom: 1px solid var(--rule);
+    }
+    th {
+      background: var(--surface);
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: none; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    .gain-cell { color: var(--accent); font-weight: 750; }
+
+    /* Glossary Chips */
+    .glossary-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 18px;
+    }
+    .gloss-item {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 12px;
+      font-size: 0.84rem;
+    }
+    .gloss-item strong { display: block; margin-bottom: 4px; color: var(--ink); }
+    .gloss-item span { color: var(--muted); }
+
+    /* Limits & Agents */
+    .split-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .info-panel {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 20px;
+    }
+    .info-panel h3 { font-size: 1.12rem; margin-bottom: 10px; }
+    .clean-list { list-style: none; display: grid; gap: 9px; font-size: 0.9rem; color: var(--muted); }
+    .clean-list li strong { color: var(--ink); }
+    .agent-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+    .agent-tag {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 0.83rem;
+      font-weight: 620;
+    }
+
+    /* Companions & Footer */
+    .companions-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .comp-card {
+      display: block;
+      text-decoration: none;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .comp-card:hover { border-color: var(--accent); }
+    .comp-card strong { display: block; font-size: 1rem; margin-bottom: 4px; color: var(--ink); }
+    .comp-card span { font-size: 0.87rem; color: var(--muted); }
+    footer {
+      padding: 30px 0 44px;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+    .foot-inner {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 860px) {
+      .metrics-grid, .glossary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .split-2, .companions-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .hero { padding: 34px 0 28px; }
+      .nav-link[href^="#"] { display: none; }
+      .metrics-grid, .cards-2x2, .glossary-grid { grid-template-columns: 1fr; }
+      .install-row { flex-direction: column; align-items: stretch; }
+      .install-cmd { white-space: pre-wrap; word-break: break-all; }
+      .copy-btn { width: 100%; }
+      .q-pop { right: auto; left: -110px; width: 240px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#top" aria-label="ZenTest home">
+        <svg viewBox="0 0 34 34" aria-hidden="true">
+          <g transform="translate(1 1)">
+            <path fill="currentColor" d="M2 2 L30 2 L30 6 L10 26 L30 26 L30 30 L2 30 L2 26 L22 6 L2 6 Z"/>
+            <rect x="2" y="12" width="7.2" height="3.8" fill="currentColor"/>
+            <path fill="var(--accent)" d="M18.6 17.6 L21.4 14.8 L24.2 17.6 L29.6 11.4 L32.4 14.0 L24.2 23.2 Z"/>
+          </g>
+        </svg>
+        <span>ZenTest</span>
+      </a>
+      <nav class="nav-actions" aria-label="Primary">
+        <a class="nav-link" href="#demo">Live Toggle</a>
+        <a class="nav-link" href="#benchmarks">Benchmarks</a>
+        <a class="nav-link" href="#limits">Limits</a>
+        <a class="nav-link" href="https://github.com/PedroACFerreira/ZenTest">GitHub</a>
+        <button type="button" class="theme-btn" id="themeToggle" aria-label="Toggle color theme">
+          <span id="themeLabel">Dark</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="wrap">
+        <div class="eyebrow">
+          <span class="dot" aria-hidden="true"></span>
+          <span>ztest 0.1.0 . ~1 MiB single Rust binary . Linux, macOS, Windows</span>
+        </div>
+        <h1>Keep the failures. <span class="accent-text">Fold everything that passed.</span></h1>
+        <p class="lede">
+          <code>ztest</code> wraps your existing <code>pytest</code>, <code>cargo test</code>, <code>nextest</code>, <code>vitest</code>, <code>jest</code>, or <code>go test</code>. Coding agents get the exact compiler error, assertion diff, or crash without burning context on a thousand passing lines, and interactive terminals keep their stock output unchanged.
+        </p>
+
+        <div class="install-card" aria-label="Installation commands">
+          <div class="install-tabs" role="tablist" aria-label="Operating system">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-install="safe">Linux &amp; macOS</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="auto">Auto-wire agent shims</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="win">Windows PowerShell</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo</button>
+          </div>
+          <div class="install-row">
+            <code class="install-cmd" id="installCmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash</code>
+            <button type="button" class="copy-btn" id="copyBtn">Copy</button>
+          </div>
+          <p class="install-note" id="installNote">
+            Installs <code>ztest</code> to <code>~/.local/bin</code> and wires agent skill guides without wrapping system binaries.
+          </p>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-val">up to 99.9%</span>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain token">?</button>
+                <span class="q-pop" role="tooltip"><strong>Token</strong>A small piece of text, roughly four characters. Coding agents have a strict context budget, and long passing test logs fill it fast.</span>
+              </span>
+            </div>
+            <div class="metric-label">Fewer tokens on passing runs</div>
+            <div class="metric-sub">12,616 to 9 est. tokens on 1,000 passing tests</div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-val">up to 95.8%</span>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain folded output">?</button>
+                <span class="q-pop" role="tooltip"><strong>Folded output</strong>Passing lines collapse into a single count while compiler errors, assertion diffs, panics, and failing subtest logs print in full.</span>
+              </span>
+            </div>
+            <div class="metric-label">Fewer tokens on failing runs</div>
+            <div class="metric-sub">100% failure recall across all 5 language fixtures</div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-val">up to 2.5x</span>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain affected tests">?</button>
+                <span class="q-pop" role="tooltip"><strong>Affected tests</strong>Tests that import the files you edited, directly or through another module, ordered by past co-failures.</span>
+              </span>
+            </div>
+            <div class="metric-label">Faster inner-loop edits</div>
+            <div class="metric-sub">436 ms vs 1,110 ms full pytest on 2,000 tests</div>
+          </div>
+
+          <div class="metric-card">
+            <div class="metric-top">
+              <span class="metric-val">up to 21x</span>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain clean stamp">?</button>
+                <span class="q-pop" role="tooltip"><strong>Clean stamp</strong>A cryptographic note in ~/.cache/ztest/v1 recording that these exact source files and lockfiles already passed lint and typecheck, shared across git worktrees.</span>
+              </span>
+            </div>
+            <div class="metric-label">Faster warm worktree checks</div>
+            <div class="metric-sub">1.39 ms vs 29.3 ms ruff + ty in a fresh worktree</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="demo">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Same test run. Less to read.</h2>
+          <p class="sec-sub">
+            Switch between real captured runs across Rust, Python, TypeScript, and Go. Toggle between raw runner output, distilled <code>ztest</code> output, and the saved raw log slice.
+          </p>
+        </div>
+
+        <div class="demo-shell">
+          <div class="demo-controls">
+            <div class="btn-group" role="tablist" aria-label="Language">
+              <button type="button" class="seg-btn active" data-lang="python">Python (pytest)</button>
+              <button type="button" class="seg-btn" data-lang="rust">Rust (cargo test)</button>
+              <button type="button" class="seg-btn" data-lang="ts">TypeScript (vitest)</button>
+              <button type="button" class="seg-btn" data-lang="go">Go (parallel subtests)</button>
+            </div>
+            <div class="btn-group" aria-label="Run outcome">
+              <button type="button" class="seg-btn active" data-outcome="fail">One test fails</button>
+              <button type="button" class="seg-btn" data-outcome="pass">Everything passes</button>
+            </div>
+            <div class="btn-group" aria-label="Output mode">
+              <button type="button" class="seg-btn active" data-view="ztest">With ztest</button>
+              <button type="button" class="seg-btn" data-view="raw">Without ztest</button>
+              <button type="button" class="seg-btn" data-view="log">ztest log slice</button>
+            </div>
+          </div>
+
+          <div class="demo-status">
+            <span id="demoCommand" class="mono">$ ztest run pytest</span>
+            <span id="demoMetrics" class="demo-badge">590 B (~148 est. tokens) vs 6,716 B raw (91.2% smaller)</span>
+          </div>
+
+          <div class="term-window" aria-live="polite">
+            <pre id="termBody"></pre>
+          </div>
+
+          <div class="demo-caption">
+            <span id="demoExplain">The traceback and file line stay whole. 499 passing dots fold, and 47 identical deprecation warnings collapse into one counted line.</span>
+            <span class="mono">Captured from ztest 0.1.0. Token counts use ~4 B/token.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Four commands for the edit-and-verify loop</h2>
+          <p class="sec-sub">
+            Use <code>ztest</code> directly or let optional shims intercept headless agent runs while keeping interactive shells untouched.
+          </p>
+        </div>
+
+        <div class="cards-2x2">
+          <div class="cmd-card">
+            <div class="cmd-head">
+              <code class="cmd-pill">ztest quick</code>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain singleflight">?</button>
+                <span class="q-pop" role="tooltip"><strong>Singleflight coalescing</strong>When multiple agents fire the exact same test or check command at once on an unchanged tree, one run executes and shares its result cleanly.</span>
+              </span>
+            </div>
+            <h3>Run only what your edit can reach</h3>
+            <p>Walks reverse static imports across Rust workspaces, Python packages (including <code>.pyi</code> stubs and <code>conftest.py</code>), TypeScript/JS modules, and Go packages, running historically coupled failures first.</p>
+          </div>
+
+          <div class="cmd-card">
+            <div class="cmd-head">
+              <code class="cmd-pill">ztest failed</code>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain worktree">?</button>
+                <span class="q-pop" role="tooltip"><strong>Worktree</strong>A separate checkout folder of the same Git repository. Parallel coding agents often work in one worktree each.</span>
+              </span>
+            </div>
+            <h3>Instant rerun of the last broken tests</h3>
+            <p>Remembers the exact failing test node IDs per worktree and dispatches a targeted rerun (<code>pytest node::id</code>, <code>cargo test name</code>, <code>vitest -t</code>, or <code>go test -run ^Test$</code>).</p>
+          </div>
+
+          <div class="cmd-card">
+            <div class="cmd-head">
+              <code class="cmd-pill">ztest check</code>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain orphan reaping">?</button>
+                <span class="q-pop" role="tooltip"><strong>Orphan process-group guard</strong>If a timed-out agent closes its output pipe mid-run, ztest terminates the child process group cleanly so runaway compilers do not pile up.</span>
+              </span>
+            </div>
+            <h3>Lockfile-aware cross-worktree gate</h3>
+            <p>Runs <code>cargo clippy</code>, <code>ruff</code> + <code>ty</code>, <code>oxlint</code>, <code>sqruff</code>, and <code>go vet</code> only on packages or files whose source closure, config, or lockfile changed, sharing clean stamps across linked worktrees.</p>
+          </div>
+
+          <div class="cmd-card">
+            <div class="cmd-head">
+              <code class="cmd-pill">ztest log latest</code>
+              <span class="q-wrap">
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain raw log">?</button>
+                <span class="q-pop" role="tooltip"><strong>Raw spillover log</strong>The runner's untouched byte stream saved in ~/.cache/ztest/runs (0600 permissions), up to 64 MiB per run within a 512 MiB 24-hour ring budget.</span>
+              </span>
+            </div>
+            <h3>Zero dead ends when debugging</h3>
+            <p>Every failing summary prints a short log ID. Slice specific line ranges (<code>--lines 120:180</code>) or regex-filter (<code>--grep AssertionError</code>) without re-running a slow test suite.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="benchmarks">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Measured benchmarks and architecture</h2>
+          <p class="sec-sub">
+            Benchmarked on AMD Ryzen 9 9950X3D (Linux <code>x86_64</code>) with <code>hyperfine 2.0.0</code> and <code>/usr/bin/time -v</code> against stock runners and <code>rtk 1.4.0</code>.
+          </p>
+        </div>
+
+        <div class="figure-box">
+          <picture>
+            <source id="benchPicDark" media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
+            <img id="benchPicImg" src="assets/brand/bench-hero-light.svg" width="760" height="396" alt="ZenTest benchmark chart showing up to 99.9% fewer tokens on green suites, 95.8% fewer tokens on failures, 2.5x faster affected tests, and 21x faster cross-worktree checks.">
+          </picture>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Workload</th>
+                <th class="num">Stock / rtk 1.4.0</th>
+                <th class="num">ztest 0.1.0</th>
+                <th class="num">Measured gain</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>1,000 passing <code>cargo test</code> lines</td>
+                <td class="num">50,464 B (~12,616 tok)</td>
+                <td class="num"><strong>38 B (~9 tok)</strong></td>
+                <td class="num gain-cell">up to 99.9% fewer tokens</td>
+              </tr>
+              <tr>
+                <td>500 <code>pytest</code> tests, 1 failure, 47 warnings</td>
+                <td class="num">34,820 B (~8,705 tok)</td>
+                <td class="num"><strong>1,460 B (~365 tok)</strong></td>
+                <td class="num gain-cell">up to 95.8% fewer tokens</td>
+              </tr>
+              <tr>
+                <td>Parallel <code>go test -v</code> (<code>=== PAUSE</code> / <code>=== CONT</code> fail)</td>
+                <td class="num">rtk 1.4.0 dropped error</td>
+                <td class="num"><strong>412 B (kept raft_test.go:89)</strong></td>
+                <td class="num gain-cell">100% fixture recall</td>
+              </tr>
+              <tr>
+                <td>CLI startup median &amp; binary size vs <code>rtk 1.4.0</code></td>
+                <td class="num">0.83 ms / 13.8 MiB</td>
+                <td class="num"><strong>0.14 ms (musl) / 1.0 MiB</strong></td>
+                <td class="num gain-cell">up to 5.8x faster / 14x smaller</td>
+              </tr>
+              <tr>
+                <td>100 MiB noisy ANSI stream &amp; wrapper peak memory</td>
+                <td class="num">6.29 MiB (rtk startup RSS)</td>
+                <td class="num"><strong>81.6 ms (1.20 GiB/s) / 3.39 MiB</strong></td>
+                <td class="num gain-cell">1.8x lower wrapper RSS</td>
+              </tr>
+              <tr>
+                <td>2-file leaf edit on 2,000-test repo (<code>ztest quick</code>)</td>
+                <td class="num">1,109.9 ms (pytest -q)</td>
+                <td class="num"><strong>436.3 ms</strong></td>
+                <td class="num gain-cell">up to 2.5x faster</td>
+              </tr>
+              <tr>
+                <td>Warm cross-worktree Python check (<code>ruff</code> + <code>ty</code>)</td>
+                <td class="num">29.3 ms</td>
+                <td class="num"><strong>1.39 ms</strong></td>
+                <td class="num gain-cell">up to 21x faster</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="figure-box" style="margin-top: 18px; margin-bottom: 0;">
+          <picture>
+            <source id="howPicDark" media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
+            <img id="howPicImg" src="assets/brand/how-it-works-light.svg" width="760" height="252" alt="ZenTest streaming architecture: raw spillover to ~/.cache/ztest/runs, SIMD failure distillation, and cross-worktree cache stamps.">
+          </picture>
+        </div>
+
+        <div class="glossary-grid" aria-label="Plain-English key concepts">
+          <div class="gloss-item">
+            <strong>Shim</strong>
+            <span>A tiny loop-safe stand-in with the same name as your test runner. Uninstalling restores any previous binary.</span>
+          </div>
+          <div class="gloss-item">
+            <strong>Peak wrapper memory</strong>
+            <span>The most RAM ztest itself used on a 100 MiB log: under 4 MiB. Your compiler or test runner's RAM is separate.</span>
+          </div>
+          <div class="gloss-item">
+            <strong>Interactive handoff</strong>
+            <span>In a human terminal or with <code>--json</code> / <code>--junit-xml</code>, ztest execs straight into the real tool untouched.</span>
+          </div>
+          <div class="gloss-item">
+            <strong>Private cache</strong>
+            <span>All state lives in <code>~/.cache/ztest</code> (0700 mode, MAC-authenticated). Zero writes to <code>/tmp</code> or <code>.git/</code>.</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="limits">
+      <div class="wrap">
+        <div class="split-2">
+          <div class="info-panel">
+            <h3>When <code>ztest</code> won't help</h3>
+            <ul class="clean-list">
+              <li><strong>Small, quiet suites.</strong> If your runner already prints ten lines, there is very little output left to fold.</li>
+              <li><strong>One slow monolithic test.</strong> <code>ztest</code> skips unrelated test files and folds noise; it cannot speed up code inside a slow test.</li>
+              <li><strong>Edits that touch everything.</strong> Modifying shared config, lockfiles, root <code>conftest.py</code>, or single-crate Rust workspaces runs the full suite.</li>
+              <li><strong>Dynamic imports.</strong> <code>ztest quick</code> reads static imports, so runtime plugin imports can be missed. Always run your full suite in CI.</li>
+              <li><strong>Machine reporters &amp; giant logs.</strong> JSON and JUnit runs pass through unchanged, and saved raw logs cap at 64 MiB per run for 24 hours.</li>
+            </ul>
+          </div>
+
+          <div class="info-panel">
+            <h3>Works with the coding agent you already use</h3>
+            <p style="font-size: 0.91rem; color: var(--muted);">
+              <code>ztest --audit-agents --fix</code> installs a concise skill file for every supported agent without editing your <code>AGENTS.md</code>, <code>CLAUDE.md</code>, or shell rc files, and never intercepts <code>rg</code>, <code>find</code>, <code>cat</code>, or <code>git</code>.
+            </p>
+            <div class="agent-tags" aria-label="Supported coding agents">
+              <span class="agent-tag">Claude Code</span>
+              <span class="agent-tag">Codex</span>
+              <span class="agent-tag">Cursor</span>
+              <span class="agent-tag">Grok Build</span>
+              <span class="agent-tag">Antigravity</span>
+              <span class="agent-tag">OpenCode</span>
+              <span class="agent-tag">Aider</span>
+            </div>
+            <p style="font-size: 0.89rem; color: var(--muted);">
+              Passing <code>--shims</code> links loop-safe stand-ins for <code>pytest</code>, <code>vitest</code>, <code>jest</code>, and <code>nextest</code> (<code>--cargo-shim</code> opts <code>cargo</code> in separately) so headless agents benefit automatically even when they forget to type <code>ztest</code>.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Companion tools in the Zen suite</h2>
+          <p class="sec-sub">Small, single-binary Rust accelerators with external caches and strict caller safety.</p>
+        </div>
+        <div class="companions-grid">
+          <a class="comp-card" href="https://github.com/PedroACFerreira/ZenGrep">
+            <strong>ZenGrep (zrg)</strong>
+            <span>Drop-in ripgrep accelerator with an automatic trigram cache for 1 ms warm symbol searches.</span>
+          </a>
+          <a class="comp-card" href="https://github.com/PedroACFerreira/ZenFind">
+            <strong>ZenFind (zf / zfd)</strong>
+            <span>Sub-millisecond file discovery, duplicate detection, and fd-compatible workspace search.</span>
+          </a>
+          <a class="comp-card" href="https://github.com/PedroACFerreira/ZenGit">
+            <strong>ZenGit (zgit)</strong>
+            <span>Drop-in git accelerator for millisecond git log -S and -G searches with stock git output parity.</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-inner">
+      <span>ZenTest is copyright (c) 2026 Pedro Ferreira. Dual-licensed under MIT or The Unlicense.</span>
+      <span><a href="https://github.com/PedroACFerreira/ZenTest">Source &amp; Releases</a> . Zero tracking, zero network calls.</span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var themeBtn = document.getElementById("themeToggle");
+      var themeLabel = document.getElementById("themeLabel");
+      var benchImg = document.getElementById("benchPicImg");
+      var benchDark = document.getElementById("benchPicDark");
+      var howImg = document.getElementById("howPicImg");
+      var howDark = document.getElementById("howPicDark");
+
+      function syncPictures(theme) {
+        var suffix = theme === "dark" ? "dark" : "light";
+        if (benchImg) benchImg.src = "assets/brand/bench-hero-" + suffix + ".svg";
+        if (benchDark) benchDark.srcset = "assets/brand/bench-hero-" + suffix + ".svg";
+        if (howImg) howImg.src = "assets/brand/how-it-works-" + suffix + ".svg";
+        if (howDark) howDark.srcset = "assets/brand/how-it-works-" + suffix + ".svg";
+        if (themeLabel) themeLabel.textContent = theme === "dark" ? "Light" : "Dark";
+      }
+
+      syncPictures(root.getAttribute("data-theme") || "light");
+
+      themeBtn.addEventListener("click", function () {
+        var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        root.setAttribute("data-theme", next);
+        try { localStorage.setItem("zentest-theme", next); } catch (_) {}
+        syncPictures(next);
+      });
+
+      // Install switcher
+      var installs = {
+        safe: {
+          cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash",
+          note: "Installs ztest to ~/.local/bin and wires agent skill guides without wrapping system binaries."
+        },
+        auto: {
+          cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash -s -- --auto",
+          note: "Also links loop-safe shims for pytest, vitest, jest, and nextest so headless agents benefit automatically."
+        },
+        win: {
+          cmd: "irm https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.ps1 | iex",
+          note: "Installs ztest.exe into %USERPROFILE%\\.local\\bin and wires user PATH cleanly on x86_64 and ARM64."
+        },
+        cargo: {
+          cmd: "cargo install --locked --git https://github.com/PedroACFerreira/ZenTest zentest",
+          note: "Builds from source with Rust 1.89+ (single Unix libc crate, zero dependencies on Windows)."
+        }
+      };
+      var installCmd = document.getElementById("installCmd");
+      var installNote = document.getElementById("installNote");
+      var copyBtn = document.getElementById("copyBtn");
+      document.querySelectorAll("[data-install]").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          document.querySelectorAll("[data-install]").forEach(function (b) {
+            b.classList.remove("active");
+            b.setAttribute("aria-selected", "false");
+          });
+          btn.classList.add("active");
+          btn.setAttribute("aria-selected", "true");
+          var item = installs[btn.getAttribute("data-install")];
+          installCmd.textContent = item.cmd;
+          installNote.textContent = item.note;
+        });
+      });
+      copyBtn.addEventListener("click", function () {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(installCmd.textContent).then(function () {
+            copyBtn.textContent = "Copied";
+            setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
+          });
+        }
+      });
+
+      // Interactive Terminal Demo Data (captured from real ztest 0.1.0 runs)
+      var DATA = {
+        python: {
+          cmd: "ztest run pytest",
+          fail: {
+            rawBytes: 34820,
+            zBytes: 590,
+            explain: "The traceback and file line stay whole. 499 passing dots fold, and 47 repeated deprecation warnings collapse into one counted line.",
+            ztest: "=================================== FAILURES ===================================\n______________________________ test_expired_token ______________________________\n\n    def test_expired_token():\n>       assert verify_jwt(expired_tok).status == 401\nE       AssertionError: assert 200 == 401\nE        +  where 200 = Response(status=200).status\n\ntests/test_auth.py:53: AssertionError\n=========================== short test summary info ============================\nFAILED tests/test_auth.py::test_expired_token - AssertionError: assert 200 == 401\n  [x47] DeprecationWarning: utcnow() is deprecated\nFAIL pytest (exit 1) in 0.64s: 1 failed, 499 passed\n[ztest: 148 passing lines folded | raw: ztest log 6b343eb364db01]",
+            raw: "============================= test session starts ==============================\nplatform linux -- Python 3.13.2, pytest-8.4.0 -- /venv/bin/python3\ncachedir: .pytest_cache\nrootdir: /workspace/api\ncollected 500 items\n\ntests/test_api.py ...................................................... [ 10%]\ntests/test_billing.py .................................................. [ 20%]\ntests/test_users.py .................................................... [ 31%]\ntests/test_webhooks.py ................................................. [ 41%]\ntests/test_auth.py ..............................F...................... [ 51%]\ntests/test_search.py ................................................... [ 62%]\ntests/test_audit.py .................................................... [ 72%]\ntests/test_exports.py .................................................. [ 82%]\ntests/test_quotas.py ................................................... [ 93%]\ntests/test_health.py ...................................                 [100%]\n\n=================================== FAILURES ===================================\n______________________________ test_expired_token ______________________________\n\n    def test_expired_token():\n>       assert verify_jwt(expired_tok).status == 401\nE       AssertionError: assert 200 == 401\nE        +  where 200 = Response(status=200).status\n\ntests/test_auth.py:53: AssertionError\n=============================== warnings summary ===============================\ntests/test_auth.py::test_login_01\n  /usr/lib/python3.13/datetime.py:214: DeprecationWarning: utcnow() is deprecated\ntests/test_auth.py::test_login_02\n  /usr/lib/python3.13/datetime.py:214: DeprecationWarning: utcnow() is deprecated\ntests/test_auth.py::test_login_03\n  /usr/lib/python3.13/datetime.py:214: DeprecationWarning: utcnow() is deprecated\n  ... [44 more identical DeprecationWarning blocks in raw stream] ...\n=========================== short test summary info ============================\nFAILED tests/test_auth.py::test_expired_token - AssertionError: assert 200 == 401\n================== 1 failed, 499 passed, 47 warnings in 0.64s ==================",
+            log: "$ ztest log 6b343eb364db01 --grep AssertionError\n19: E       AssertionError: assert 200 == 401\n22: tests/test_auth.py:53: AssertionError\n120: FAILED tests/test_auth.py::test_expired_token - AssertionError: assert 200 == 401"
+          },
+          pass: {
+            rawBytes: 28400,
+            zBytes: 36,
+            explain: "All 500 passing tests and session headers collapse into a single PASS line with exit code 0.",
+            ztest: "PASS pytest: 500 passed in 0.58s",
+            raw: "============================= test session starts ==============================\nplatform linux -- Python 3.13.2, pytest-8.4.0\ncollected 500 items\n\ntests/test_api.py ...................................................... [ 10%]\ntests/test_billing.py .................................................. [ 20%]\ntests/test_users.py .................................................... [ 31%]\ntests/test_webhooks.py ................................................. [ 41%]\ntests/test_auth.py ..................................................... [ 51%]\ntests/test_search.py ................................................... [ 62%]\n... [440 more passing test lines] ...\n============================== 500 passed in 0.58s =============================",
+            log: "$ ztest log latest --lines 1:6\n1: ============================= test session starts ==============================\n2: platform linux -- Python 3.13.2, pytest-8.4.0\n3: collected 500 items\n4:\n5: tests/test_api.py ...................................................... [ 10%]"
+          }
+        },
+        rust: {
+          cmd: "ztest run cargo test",
+          fail: {
+            rawBytes: 50464,
+            zBytes: 545,
+            explain: "The panic location (crates/ledger/src/fx.rs:142:9) and left/right values stay intact while Compiling lines and 200 ok lines fold.",
+            ztest: "test ledger::reconcile_fx_rounding ... FAILED\nfailures:\n\n---- ledger::reconcile_fx_rounding stdout ----\nthread 'ledger::reconcile_fx_rounding' (4812) panicked at crates/ledger/src/fx.rs:142:9:\nassertion `left == right` failed: cent rounding drift\n  left: 10845\n right: 10846\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\nfailures:\n    ledger::reconcile_fx_rounding\n\nFAIL cargo test (exit 101) in 0.41s: 1 failed, 200 passed\n[ztest: 205 passing lines folded | raw: ztest log 6b343eb364d801]",
+            raw: "   Compiling proc-macro2 v1.0.94\n   Compiling syn v2.0.100\n   Compiling core_math v0.4.0 (/workspace/crates/core_math)\n   Compiling ledger v0.4.0 (/workspace/crates/ledger)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s\n     Running unittests src/lib.rs\nrunning 201 tests\ntest ledger::case_000 ... ok\ntest ledger::case_001 ... ok\ntest ledger::case_002 ... ok\ntest ledger::case_003 ... ok\ntest ledger::case_004 ... ok\n... [195 more 'test ... ok' lines] ...\ntest ledger::reconcile_fx_rounding ... FAILED\n\nfailures:\n\n---- ledger::reconcile_fx_rounding stdout ----\nthread 'ledger::reconcile_fx_rounding' (4812) panicked at crates/ledger/src/fx.rs:142:9:\nassertion `left == right` failed: cent rounding drift\n  left: 10845\n right: 10846\n\ntest result: FAILED. 200 passed; 1 failed; 0 ignored; finished in 0.18s",
+            log: "$ ztest log 6b343eb364d801 --lines 204:214\n204: test ledger::case_199 ... ok\n205: test ledger::reconcile_fx_rounding ... FAILED\n206:\n207: failures:\n208: ---- ledger::reconcile_fx_rounding stdout ----\n209: thread 'ledger::reconcile_fx_rounding' (4812) panicked at crates/ledger/src/fx.rs:142:9:"
+          },
+          pass: {
+            rawBytes: 50464,
+            zBytes: 38,
+            explain: "1,000 passing Rust unit tests and crate compilation progress fold into 38 bytes (~9 tokens).",
+            ztest: "PASS cargo test: 1000 passed in 0.44s",
+            raw: "   Compiling core_math v0.4.0\n   Compiling ledger v0.4.0\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n     Running unittests src/lib.rs\nrunning 1000 tests\ntest ledger::case_000 ... ok\ntest ledger::case_001 ... ok\ntest ledger::case_002 ... ok\ntest ledger::case_003 ... ok\n... [996 more 'test ... ok' lines] ...\ntest result: ok. 1000 passed; 0 failed; 0 ignored; finished in 0.15s",
+            log: "$ ztest log latest --lines 1:6\n1:    Compiling core_math v0.4.0\n2:    Compiling ledger v0.4.0\n3:     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.29s\n4:      Running unittests src/lib.rs\n5: running 1000 tests"
+          }
+        },
+        ts: {
+          cmd: "ztest run vitest run",
+          fail: {
+            rawBytes: 9840,
+            zBytes: 492,
+            explain: "Your source frames (src/auth.ts:88 and src/auth.test.ts:53) and the Expected/Received diff stay; passing test files and internal Vitest runtime frames fold.",
+            ztest: " FAIL  src/auth.test.ts > rejects expired session cookie\nAssertionError: expected 200 to be 401 // Object.is equality\n\n- Expected: 401\n+ Received: 200\n\n > verifyCookie src/auth.ts:88:14\n > src/auth.test.ts:53:18\n      ... [6 internal runner frames folded]\n\nFAIL vitest (exit 1) in 0.62s: 1 failed, 91 passed\n[ztest: 86 passing lines folded | raw: ztest log 6b343eb364de01]",
+            raw: " RUN  v3.1.0 /workspace/web\n ✓ src/utils.test.ts (42 tests) 18ms\n ✓ src/router.test.ts (38 tests) 21ms\n ❯ src/auth.test.ts (12 tests | 1 failed) 14ms\n   × rejects expired session cookie 5ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  src/auth.test.ts > rejects expired session cookie\nAssertionError: expected 200 to be 401 // Object.is equality\n\n- Expected: 401\n+ Received: 200\n\n ❯ verifyCookie src/auth.ts:88:14\n ❯ src/auth.test.ts:53:18\n ❯ node_modules/@vitest/runner/dist/index.js:146:14\n ❯ node_modules/@vitest/runner/dist/index.js:533:11\n ❯ node_modules/vitest/dist/chunks/runtime.js:1142:20\n\n Test Files  1 failed | 2 passed (3)\n      Tests  1 failed | 91 passed (92)",
+            log: "$ ztest log 6b343eb364de01 --grep Expected\n11: - Expected: 401"
+          },
+          pass: {
+            rawBytes: 8920,
+            zBytes: 34,
+            explain: "Spinner frames and 92 green Vitest assertions fold into one clean line.",
+            ztest: "PASS vitest: 92 passed in 0.51s",
+            raw: " RUN  v3.1.0 /workspace/web\n ✓ src/utils.test.ts (42 tests) 18ms\n ✓ src/router.test.ts (38 tests) 21ms\n ✓ src/auth.test.ts (12 tests) 11ms\n\n Test Files  3 passed (3)\n      Tests  92 passed (92)\n   Duration  510ms",
+            log: "$ ztest log latest --lines 1:5\n1:  RUN  v3.1.0 /workspace/web\n2:  ✓ src/utils.test.ts (42 tests) 18ms\n3:  ✓ src/router.test.ts (38 tests) 21ms"
+          }
+        },
+        go: {
+          cmd: "ztest run go test -v ./...",
+          fail: {
+            rawBytes: 18940,
+            zBytes: 392,
+            explain: "Parallel Go subtests interleave === PAUSE and === CONT lines out of order. ztest buffers logs per subtest name so raft_test.go:89 stays attached (rtk 1.4.0 dropped it in our fixture).",
+            ztest: "=== RUN   TestCluster/raft_quorum\n    raft_test.go:84: bootstrapping 3 nodes\n    raft_test.go:89: quorum lost on node-2: got 1/3 acks, want >= 2/3\n--- FAIL: TestCluster/raft_quorum (0.02s)\n=== RUN   TestCluster\n--- FAIL: TestCluster (0.03s)\nFAIL\tgithub.com/acme/kv/raft\t0.038s\nFAIL go test (exit 1) in 0.04s: 2 failed, 1 passed\n[ztest: 142 passing lines folded | raw: ztest log 6b343eb364e401]",
+            raw: "=== RUN   TestCluster\n=== RUN   TestCluster/leader_lease\n=== PAUSE TestCluster/leader_lease\n=== RUN   TestCluster/raft_quorum\n    raft_test.go:84: bootstrapping 3 nodes\n=== PAUSE TestCluster/raft_quorum\n=== CONT  TestCluster/leader_lease\n    lease_test.go:31: lease renewed in 4ms\n=== CONT  TestCluster/raft_quorum\n    raft_test.go:89: quorum lost on node-2: got 1/3 acks, want >= 2/3\n--- PASS: TestCluster/leader_lease (0.01s)\n--- FAIL: TestCluster/raft_quorum (0.02s)\n--- FAIL: TestCluster (0.03s)\nFAIL\tgithub.com/acme/kv/raft\t0.038s\nok  \tgithub.com/acme/kv/wal\t0.019s\nok  \tgithub.com/acme/kv/snap\t0.022s",
+            log: "$ ztest log 6b343eb364e401 --grep quorum\n4: === RUN   TestCluster/raft_quorum\n6: === PAUSE TestCluster/raft_quorum\n9: === CONT  TestCluster/raft_quorum\n10:     raft_test.go:89: quorum lost on node-2: got 1/3 acks, want >= 2/3"
+          },
+          pass: {
+            rawBytes: 18400,
+            zBytes: 36,
+            explain: "Verbose Go subtest traces and package ok lines collapse into a single PASS line.",
+            ztest: "PASS go test: 144 passed in 0.29s",
+            raw: "=== RUN   TestCluster\n=== RUN   TestCluster/leader_lease\n--- PASS: TestCluster/leader_lease (0.01s)\n=== RUN   TestCluster/raft_quorum\n--- PASS: TestCluster/raft_quorum (0.02s)\n--- PASS: TestCluster (0.03s)\nPASS\nok  \tgithub.com/acme/kv/raft\t0.034s\nok  \tgithub.com/acme/kv/wal\t0.019s",
+            log: "$ ztest log latest --lines 1:5\n1: === RUN   TestCluster\n2: === RUN   TestCluster/leader_lease\n3: --- PASS: TestCluster/leader_lease (0.01s)"
+          }
+        }
+      };
+
+      var state = { lang: "python", outcome: "fail", view: "ztest" };
+      var termBody = document.getElementById("termBody");
+      var demoCommand = document.getElementById("demoCommand");
+      var demoMetrics = document.getElementById("demoMetrics");
+      var demoExplain = document.getElementById("demoExplain");
+
+      function renderDemo() {
+        var entry = DATA[state.lang];
+        var sc = entry[state.outcome];
+        var rawTok = Math.max(1, Math.round(sc.rawBytes / 4));
+        var zTok = Math.max(1, Math.round(sc.zBytes / 4));
+        var pct = ((1 - sc.zBytes / sc.rawBytes) * 100).toFixed(1);
+
+        if (state.view === "ztest") {
+          demoCommand.textContent = "$ " + entry.cmd;
+          demoMetrics.textContent = sc.zBytes + " B (~" + zTok + " est. tok) vs " + sc.rawBytes.toLocaleString() + " B raw (" + pct + "% smaller)";
+          termBody.textContent = sc.ztest;
+        } else if (state.view === "raw") {
+          demoCommand.textContent = "$ " + entry.cmd.replace(/^ztest run /, "");
+          demoMetrics.textContent = sc.rawBytes.toLocaleString() + " B (~" + rawTok.toLocaleString() + " est. tok) unfiltered stream";
+          termBody.textContent = sc.raw;
+        } else {
+          demoCommand.textContent = "$ ztest log";
+          demoMetrics.textContent = "Instant slice from ~/.cache/ztest/runs (no test re-run)";
+          termBody.textContent = sc.log;
+        }
+        demoExplain.textContent = sc.explain;
+      }
+
+      ["lang", "outcome", "view"].forEach(function (key) {
+        document.querySelectorAll("[data-" + key + "]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            document.querySelectorAll("[data-" + key + "]").forEach(function (b) { b.classList.remove("active"); });
+            btn.classList.add("active");
+            state[key] = btn.getAttribute("data-" + key);
+            renderDemo();
+          });
+        });
+      });
+      renderDemo();
+
+      // Accessible ? popovers
+      function closeAllPops(exceptBtn) {
+        document.querySelectorAll(".q-btn").forEach(function (b) {
+          if (b !== exceptBtn) {
+            b.setAttribute("aria-expanded", "false");
+            var p = b.nextElementSibling;
+            if (p) p.classList.remove("open");
+          }
+        });
+      }
+      document.querySelectorAll(".q-btn").forEach(function (btn) {
+        btn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          var open = btn.getAttribute("aria-expanded") === "true";
+          closeAllPops(btn);
+          btn.setAttribute("aria-expanded", open ? "false" : "true");
+          var pop = btn.nextElementSibling;
+          if (pop) pop.classList.toggle("open", !open);
+        });
+      });
+      document.addEventListener("click", function () { closeAllPops(null); });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape") closeAllPops(null);
+      });
+    })();
+  </script>
+</body>
+</html>

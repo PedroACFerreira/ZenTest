@@ -1,0 +1,4 @@
+/target
+/.rumdl_cache
+*.swp
+.DS_Store

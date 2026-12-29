@@ -1,0 +1,27 @@
+[package]
+name = "zentest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Pedro Ferreira"]
+description = "Lossless-on-failure test output distillation, affected-test selection, and cross-worktree incremental verification for coding agents."
+repository = "https://github.com/PedroACFerreira/ZenTest"
+documentation = "https://github.com/PedroACFerreira/ZenTest#readme"
+readme = "README.md"
+license = "MIT OR Unlicense"
+keywords = ["testing", "pytest", "cargo-test", "vitest", "ai-agents"]
+categories = ["command-line-utilities", "development-tools::testing"]
+
+[[bin]]
+name = "ztest"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
