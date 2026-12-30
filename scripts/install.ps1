@@ -2,6 +2,7 @@
 # Usage:
 #   .\install.ps1                   # Install ztest + agent skills
 #   .\install.ps1 -Auto             # Install ztest + agent skills + runner shims
+#   .\install.ps1 -BinOnly          # Install only ztest.exe (no agent skills, no shims)
 #   .\install.ps1 -FromSource .     # Build & install from local Rust checkout
 #   .\install.ps1 -NoAutoUpdate     # Install with background auto-updates turned off
 #   .\install.ps1 -Uninstall        # Restore backups and remove ztest
@@ -10,6 +11,7 @@ param(
     [switch]$Auto,
     [switch]$Shims,
     [switch]$CargoShim,
+    [switch]$BinOnly,
     [switch]$NoAutoUpdate,
     [switch]$Uninstall,
     [string]$FromSource = "",
@@ -36,33 +38,102 @@ function Test-ZtestBinary([string]$Path) {
     }
 }
 
+# The newest backup of a file: `pytest.bak-pre-ztest[.N].exe`, or `pytest.exe.bak-pre-ztest[.N]` from
+# older versions. The highest number wins.
+function Get-LatestBackup([string]$Path) {
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { return $null }
+    $leaf = [regex]::Escape([System.IO.Path]::GetFileName($Path))
+    $stem = [regex]::Escape([System.IO.Path]::GetFileNameWithoutExtension($Path))
+    $ext = [regex]::Escape([System.IO.Path]::GetExtension($Path))
+    $number = '\.bak-pre-ztest(?:\.(?<n>\d{1,4}))?'
+    $pattern = "^(?:$leaf$number|$stem$number$ext)`$"
+    $best = $null
+    $bestNumber = -1
+    foreach ($item in Get-ChildItem -LiteralPath $dir -Force) {
+        $m = [regex]::Match($item.Name, $pattern, 'IgnoreCase')
+        if (-not $m.Success) { continue }
+        $n = if ($m.Groups['n'].Success) { [int]$m.Groups['n'].Value } else { 0 }
+        if ($n -gt $bestNumber) {
+            $best = $item.FullName
+            $bestNumber = $n
+        }
+    }
+    return $best
+}
+
+# Windows cannot overwrite or delete a running .exe, but it can rename one. `ztest update` and the
+# next install sweep the renamed file once it has stopped.
+function Remove-Binary([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    try {
+        Remove-Item -Force -LiteralPath $Path -ErrorAction Stop
+    } catch {
+        Move-Item -Force -LiteralPath $Path -Destination "$Path.retire.$([DateTime]::UtcNow.Ticks)"
+    }
+}
+
+function Remove-RetiredBinaries {
+    if (-not (Test-Path -LiteralPath $InstallDir)) { return }
+    Get-ChildItem -LiteralPath $InstallDir -Force |
+        Where-Object { $_.Name -match '^(ztest|pytest|uv|vitest|jest|nextest|cargo-nextest|cargo|go|ruff|ty|oxlint)\.exe\.retire\.[0-9.]+$' } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+# Adds a folder to the front of the user's PATH. Goes through the registry because the .NET helpers
+# expand entries such as %USERPROFILE%\bin and would save them expanded.
+function Add-UserPathEntry([string]$Dir) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    try {
+        $current = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = if ($key.GetValueNames() -contains "Path") { $key.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        $present = $current -split ';' | Where-Object {
+            [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ieq $Dir.TrimEnd('\')
+        }
+        if ($present) { return }
+        $updated = if ($current.Trim() -ne "") { "$Dir;$current" } else { $Dir }
+        $key.SetValue("Path", $updated, $kind)
+    } finally {
+        $key.Close()
+    }
+    # Clearing an unused variable makes Windows announce the change, so new terminals pick it up.
+    [Environment]::SetEnvironmentVariable("ZTEST_PATH_CHANGED", [NullString]::Value, "User")
+    $env:PATH = "$Dir;$env:PATH"
+}
+
 if ($Uninstall) {
     foreach ($tool in @("pytest.exe", "uv.exe", "vitest.exe", "jest.exe", "nextest.exe", "cargo-nextest.exe", "cargo.exe", "go.exe", "ruff.exe", "ty.exe", "oxlint.exe")) {
         $target = Join-Path $InstallDir $tool
-        $backup = "$target.bak-pre-ztest"
-        if (Test-Path $backup) {
-            if ((-not (Test-Path $target)) -or (Test-ZtestBinary $target)) {
-                Move-Item -Force $backup $target
-            }
-        } elseif (Test-ZtestBinary $target) {
-            Remove-Item -Force $target
+        if ((Test-Path -LiteralPath $target) -and -not (Test-ZtestBinary $target)) { continue }
+        $backup = Get-LatestBackup $target
+        Remove-Binary $target
+        if ($backup) { Move-Item -Force -LiteralPath $backup -Destination $target }
+    }
+    # Put back the user's own skill files, or remove ours. A file ztest did not write is left alone.
+    foreach ($rel in @(
+        ".claude\skills\zentest\SKILL.md",
+        ".codex\skills\zentest\SKILL.md",
+        ".cursor\skills\zentest\SKILL.md",
+        ".grok\skills\zentest\SKILL.md",
+        ".gemini\antigravity\skills\zentest\SKILL.md",
+        ".config\opencode\skills\zentest\SKILL.md",
+        ".config\ztest\aider\CONVENTIONS.zentest.md",
+        ".raptor\skills\zentest\SKILL.md"
+    )) {
+        $skill = Join-Path $AgentHome $rel
+        $exists = Test-Path -LiteralPath $skill
+        if ($exists -and -not (Select-String -LiteralPath $skill -SimpleMatch '<!-- ztest:agent:v' -Quiet)) { continue }
+        $backup = Get-LatestBackup $skill
+        if ($backup) {
+            Move-Item -Force -LiteralPath $backup -Destination $skill
+        } elseif ($exists) {
+            Remove-Item -Force -LiteralPath $skill
+            $skillDir = Split-Path -Parent $skill
+            if (-not (Get-ChildItem -LiteralPath $skillDir -Force)) { Remove-Item -Force -LiteralPath $skillDir }
         }
     }
-    $bin = Join-Path $InstallDir "ztest.exe"
-    if (Test-Path $bin) { Remove-Item -Force $bin }
-    foreach ($rel in @(
-        ".claude\skills\zentest",
-        ".codex\skills\zentest",
-        ".cursor\skills\zentest",
-        ".grok\skills\zentest",
-        ".gemini\antigravity\skills\zentest",
-        ".config\opencode\skills\zentest",
-        ".config\ztest\aider",
-        ".raptor\skills\zentest"
-    )) {
-        $skillDir = Join-Path $AgentHome $rel
-        if (Test-Path $skillDir) { Remove-Item -Recurse -Force $skillDir }
-    }
+    Remove-Binary (Join-Path $InstallDir "ztest.exe")
+    Remove-RetiredBinaries
     Write-Host "ZenTest cleanly uninstalled from $InstallDir"
     exit 0
 }
@@ -72,20 +143,28 @@ $ScratchBase = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HO
 $WorkDir = Join-Path $ScratchBase ("ztest\build-tmp\install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
+# This script runs inside the caller's session: whatever it sets is put back at the end.
+$SavedEnv = @{}
+foreach ($name in @("CARGO_BUILD_JOBS", "ZTEST_INSTALL_DIR", "ZTEST_AGENT_HOME")) {
+    $SavedEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+
 try {
     $StageExe = Join-Path $WorkDir "ztest-stage.exe"
     if ($FromSource -ne "") {
-        $env:CARGO_BUILD_JOBS = "8"
-        cargo build --release --locked --manifest-path (Join-Path $FromSource "Cargo.toml")
+        if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "8" }
+        # Named explicitly, so a cargo config cannot send the build elsewhere and leave an old binary here.
+        $BuildDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $FromSource "target" }
+        cargo build --release --locked --manifest-path (Join-Path $FromSource "Cargo.toml") --target-dir $BuildDir
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-        Copy-Item -Force (Join-Path $FromSource "target\release\ztest.exe") $StageExe
+        Copy-Item -Force (Join-Path $BuildDir "release\ztest.exe") $StageExe
     } else {
         $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
         $Asset = "ztest-$Arch.zip"
         $ZipPath = Join-Path $WorkDir $Asset
         $SumsPath = Join-Path $WorkDir "SHA256SUMS"
-        Invoke-WebRequest -Uri "https://github.com/$RepoSlug/releases/latest/download/$Asset" -OutFile $ZipPath
-        Invoke-WebRequest -Uri "https://github.com/$RepoSlug/releases/latest/download/SHA256SUMS" -OutFile $SumsPath
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$RepoSlug/releases/latest/download/$Asset" -OutFile $ZipPath
+        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/$RepoSlug/releases/latest/download/SHA256SUMS" -OutFile $SumsPath
         $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "[ \*]$([regex]::Escape($Asset))$" } | Select-Object -First 1
         if (-not $ExpectedLine) { throw "SHA256SUMS missing entry for $Asset" }
         $ExpectedHash = ($ExpectedLine -split '\s+')[0].ToLowerInvariant()
@@ -100,36 +179,36 @@ try {
     }
 
     $FinalExe = Join-Path $InstallDir "ztest.exe"
+    Remove-RetiredBinaries
+    Remove-Binary $FinalExe
     Move-Item -Force $StageExe $FinalExe
 
-    # Written before the first `ztest` run below, which could otherwise start a background update.
+    # Before any other `ztest` run, which could otherwise start a background update.
     if ($NoAutoUpdate) {
-        $ConfigBase = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $AgentHome ".config" }
-        $ConfigDir = Join-Path $ConfigBase "ztest"
-        New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
-        Set-Content -Encoding ASCII -Path (Join-Path $ConfigDir "autoupdate") -Value "off"
-        Write-Host "Background auto-updates are off ($ConfigDir\autoupdate)"
+        & $FinalExe auto-update off
+        if ($LASTEXITCODE -ne 0) { throw "ztest auto-update off failed with exit code $LASTEXITCODE" }
     }
 
-    $AuditArgs = @("--audit-agents", "--fix")
-    if ($Auto -or $Shims) { $AuditArgs += "--shims" }
-    if ($CargoShim) { $AuditArgs += "--cargo-shim" }
+    if (-not $BinOnly) {
+        $AuditArgs = @("--audit-agents", "--fix")
+        if ($Auto -or $Shims) { $AuditArgs += "--shims" }
+        if ($CargoShim) { $AuditArgs += "--cargo-shim" }
 
-    $env:ZTEST_INSTALL_DIR = $InstallDir
-    $env:ZTEST_AGENT_HOME = $AgentHome
-    & $FinalExe @AuditArgs
-    if ($LASTEXITCODE -ne 0) { throw "ztest --audit-agents failed with exit code $LASTEXITCODE" }
-
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Parts = if ($UserPath) { $UserPath -split ';' | Where-Object { $_ -ne "" } } else { @() }
-    $NormInstall = $InstallDir.TrimEnd('\')
-    $AlreadyPresent = $Parts | Where-Object { $_.TrimEnd('\') -ieq $NormInstall }
-    if (-not $AlreadyPresent) {
-        $NewUserPath = if ($UserPath -and $UserPath.Trim() -ne "") { "$InstallDir;$UserPath" } else { $InstallDir }
-        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
-        $env:PATH = "$InstallDir;$env:PATH"
+        $env:ZTEST_INSTALL_DIR = $InstallDir
+        $env:ZTEST_AGENT_HOME = $AgentHome
+        & $FinalExe @AuditArgs
+        if ($LASTEXITCODE -ne 0) { throw "ztest --audit-agents failed with exit code $LASTEXITCODE" }
     }
+
+    Add-UserPathEntry $InstallDir
     Write-Host "Installed ztest -> $FinalExe"
 } finally {
+    foreach ($name in $SavedEnv.Keys) {
+        if ($null -eq $SavedEnv[$name]) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item "Env:$name" $SavedEnv[$name]
+        }
+    }
     if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }
 }

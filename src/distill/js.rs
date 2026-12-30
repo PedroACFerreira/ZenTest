@@ -1,4 +1,4 @@
-//! Lossless-on-failure streaming parser for TypeScript/JS (`vitest`, `jest`, `oxlint`, `tsc`).
+//! Lossless-on-failure streaming parser for TypeScript/JS (`vitest`, `jest`, `bun test`, `oxlint`, `tsc`).
 
 use super::{DistillAccumulator, LanguageParser};
 use crate::cli::RunnerKind;
@@ -7,11 +7,21 @@ pub(crate) struct JsParser {
     kind: RunnerKind,
     in_failure_block: bool,
     in_jest_summary_replay: bool,
+    cur_bun_file: Option<String>,
+    emitted_bun_file: bool,
+    saw_bun_skip_summary: bool,
 }
 
 impl JsParser {
     pub(crate) fn new(kind: RunnerKind) -> Self {
-        Self { kind, in_failure_block: false, in_jest_summary_replay: false }
+        Self {
+            kind,
+            in_failure_block: false,
+            in_jest_summary_replay: false,
+            cur_bun_file: None,
+            emitted_bun_file: false,
+            saw_bun_skip_summary: false,
+        }
     }
 }
 
@@ -62,7 +72,18 @@ impl LanguageParser for JsParser {
                     return;
                 }
             }
-            b'R' if trimmed.starts_with("RUN  v") || trimmed == "Ran all test suites." => {
+            b'R' if trimmed.starts_with("RUN  v")
+                || trimmed == "Ran all test suites."
+                || (trimmed.starts_with("Ran ")
+                    && (trimmed.contains(" tests across ")
+                        || trimmed.contains(" test across "))) =>
+            {
+                self.in_failure_block = false;
+                acc.saw_structured_summary = true;
+                acc.folded_lines += 1;
+                return;
+            }
+            b'b' if trimmed.starts_with("bun test v") => {
                 acc.saw_structured_summary = true;
                 acc.folded_lines += 1;
                 return;
@@ -101,7 +122,7 @@ impl LanguageParser for JsParser {
                     acc.flush_stack();
                     self.in_failure_block = !self.in_jest_summary_replay;
                     acc.saw_structured_summary = true;
-                    if let Some(spec) = rest.split_whitespace().next() {
+                    if let Some(spec) = extract_js_target_path(rest) {
                         acc.record_failed_target(spec);
                     }
                     if !self.in_jest_summary_replay {
@@ -112,11 +133,65 @@ impl LanguageParser for JsParser {
                     return;
                 }
             }
+            b'(' => {
+                if trimmed.starts_with("(pass) ") {
+                    self.in_failure_block = false;
+                    acc.saw_structured_summary = true;
+                    acc.passed += 1;
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if trimmed.starts_with("(skip) ") || trimmed.starts_with("(todo) ") {
+                    self.in_failure_block = false;
+                    acc.saw_structured_summary = true;
+                    acc.skipped += 1;
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if let Some(rest) = trimmed.strip_prefix("(fail) ") {
+                    acc.flush_stack();
+                    self.in_failure_block = true;
+                    acc.failed += 1;
+                    acc.saw_structured_summary = true;
+                    if let Some(spec) = extract_js_target_path(rest)
+                        && is_js_test_file_path(spec)
+                    {
+                        acc.record_failed_target(spec);
+                    } else if let Some(ref f) = self.cur_bun_file {
+                        acc.record_failed_target(f);
+                        if !self.emitted_bun_file {
+                            self.emitted_bun_file = true;
+                            acc.push_diag(&format!("{f}:"));
+                        }
+                    }
+                    acc.push_diag(line);
+                    return;
+                }
+            }
+            b'0'..=b'9' if parse_bun_summary_line(trimmed, &mut self.saw_bun_skip_summary, acc) => {
+                self.in_failure_block = false;
+                acc.flush_stack();
+                acc.folded_lines += 1;
+                return;
+            }
             _ => {}
         }
 
-        // Unicode status prefixes (`✓`, `√`, `❯`, `⎯⎯⎯`, `●`, `×`, `✕`) — gated on `b0 >= 0x80`
-        // so pure ASCII lines skip all 7 multi-byte prefix comparisons in 1 branch!
+        if !self.in_failure_block
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && let Some(file_hdr) = trimmed.strip_suffix(':')
+            && is_js_test_file_path(file_hdr)
+        {
+            self.cur_bun_file = Some(file_hdr.to_string());
+            self.emitted_bun_file = false;
+            acc.saw_structured_summary = true;
+            acc.folded_lines += 1;
+            return;
+        }
+
+        // Unicode status prefixes (`✓`, `√`, `❯`, `⎯⎯⎯`, `●`, `×`, `✕`, `✗`) — gated on `b0 >= 0x80`
+        // so pure ASCII lines skip multi-byte prefix comparisons in 1 branch!
         if b0 >= 0x80 {
             if trimmed.starts_with("✓ ") || trimmed.starts_with("√ ") {
                 self.in_failure_block = false;
@@ -132,11 +207,13 @@ impl LanguageParser for JsParser {
             }
 
             if let Some(rest) = trimmed.strip_prefix("❯ ")
-                && !self.in_failure_block
                 && rest.contains("failed)")
+                && (!self.in_failure_block || rest.contains(" test"))
             {
+                acc.flush_stack();
+                self.in_failure_block = false;
                 acc.saw_structured_summary = true;
-                if let Some(spec) = rest.split_ascii_whitespace().next() {
+                if let Some(spec) = extract_js_target_path(rest) {
                     acc.record_failed_target(spec);
                 }
                 acc.push_diag(line);
@@ -161,17 +238,34 @@ impl LanguageParser for JsParser {
                 return;
             }
 
-            if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") {
+            if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") || trimmed.starts_with("✗ ")
+            {
                 self.in_failure_block = true;
                 acc.failed += 1;
                 acc.saw_structured_summary = true;
+                if let Some(ref f) = self.cur_bun_file {
+                    acc.record_failed_target(f);
+                    if !self.emitted_bun_file {
+                        self.emitted_bun_file = true;
+                        acc.push_diag(&format!("{f}:"));
+                    }
+                }
                 acc.push_diag(line);
                 return;
             }
         }
 
-        // Vitest `typecheck` / `tsc` diagnostics (`error TS2322:`, `src/x.ts:10:5 - error TS...`)
-        if trimmed.contains("error TS") {
+        // Vitest `typecheck` / `tsc` diagnostics & uncaught JS/Bun assertion/runtime errors
+        if trimmed.contains("error TS")
+            || (!self.in_jest_summary_replay
+                && (trimmed.starts_with("AssertionError")
+                    || trimmed.starts_with("error: ")
+                    || trimmed.starts_with("Error:")
+                    || trimmed.starts_with("TypeError:")
+                    || trimmed.starts_with("ReferenceError:")
+                    || trimmed.contains("Unhandled Rejection")
+                    || trimmed.contains("Uncaught Exception")))
+        {
             self.in_failure_block = true;
             acc.push_diag(line);
             return;
@@ -216,6 +310,82 @@ impl JsParser {
             return;
         }
         acc.push_diag(line);
+    }
+}
+
+fn is_js_duration_tok(tok: &str) -> bool {
+    let num = tok.strip_suffix("ms").or_else(|| tok.strip_suffix('s')).unwrap_or("");
+    !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Extracts a JS/TS test target path without truncating on spaces inside folder/file names,
+/// stripping Vitest/Bun ` > <test title>`, trailing `14ms`, ` (...)`, and ` [...]` metadata.
+fn extract_js_target_path(rest: &str) -> Option<&str> {
+    let mut s = rest.trim_ascii();
+    if let Some((before_gt, _)) = s.split_once(" > ") {
+        s = before_gt.trim_ascii_end();
+    }
+    loop {
+        if let Some((before, last_tok)) = s.rsplit_once(' ')
+            && is_js_duration_tok(last_tok)
+        {
+            s = before.trim_ascii_end();
+            continue;
+        }
+        if s.ends_with(')')
+            && let Some((before, _)) = s.rsplit_once(" (")
+        {
+            s = before.trim_ascii_end();
+            continue;
+        }
+        if s.ends_with(']')
+            && let Some((before, _)) = s.rsplit_once(" [")
+        {
+            s = before.trim_ascii_end();
+            continue;
+        }
+        break;
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+#[inline]
+fn is_js_test_file_path(s: &str) -> bool {
+    [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+        .iter()
+        .any(|ext| s.ends_with(ext))
+}
+
+fn parse_bun_summary_line(
+    trimmed: &str,
+    saw_skip_summary: &mut bool,
+    acc: &mut DistillAccumulator,
+) -> bool {
+    let Some((n_tok, rest)) = trimmed.split_once(' ') else { return false };
+    let Ok(n) = n_tok.parse::<usize>() else { return false };
+    match rest.trim_ascii() {
+        "pass" => {
+            acc.passed = n;
+            acc.saw_structured_summary = true;
+            true
+        }
+        "fail" => {
+            acc.failed = n;
+            acc.saw_structured_summary = true;
+            true
+        }
+        "skip" | "skipped" | "todo" => {
+            if *saw_skip_summary {
+                acc.skipped += n;
+            } else {
+                acc.skipped = n;
+                *saw_skip_summary = true;
+            }
+            acc.saw_structured_summary = true;
+            true
+        }
+        "expect() calls" | "expect() call" => acc.saw_structured_summary,
+        _ => false,
     }
 }
 

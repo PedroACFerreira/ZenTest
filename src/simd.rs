@@ -93,30 +93,39 @@ pub(crate) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
 #[inline(always)]
 pub(crate) fn rfind_byte(buf: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        use core::arch::x86_64::*;
-        let vn = _mm_set1_epi8(needle as i8);
-        let ptr = buf.as_ptr();
-        let mut end = buf.len();
-        while end >= 16 {
-            let off = end - 16;
-            let m =
-                _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast()), vn)) as u16;
-            if m != 0 {
-                return Some(off + 15 - (m.leading_zeros() as usize));
-            }
-            end = off;
-        }
-        if buf.len() >= 16 && end > 0 {
-            let m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), vn)) as u16;
-            return (m != 0).then(|| 15 - (m.leading_zeros() as usize));
-        }
-        buf[..end].iter().rposition(|&b| b == needle)
+    {
+        unsafe { rfind_byte_sse2(buf, needle) }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         buf.iter().rposition(|&b| b == needle)
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn rfind_byte_sse2(buf: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    let vn = unsafe { _mm_set1_epi8(needle as i8) };
+    let ptr = buf.as_ptr();
+    let mut end = buf.len();
+    while end >= 16 {
+        let off = end - 16;
+        let m =
+            unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(off).cast()), vn)) }
+                as u16;
+        if m != 0 {
+            return Some(off + 15 - (m.leading_zeros() as usize));
+        }
+        end = off;
+    }
+    if buf.len() >= 16 && end > 0 {
+        debug_assert!(buf.len() >= 16);
+        let m =
+            unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.cast()), vn)) } as u16;
+        return (m != 0).then(|| 15 - (m.leading_zeros() as usize));
+    }
+    buf[..end].iter().rposition(|&b| b == needle)
 }
 
 #[inline(always)]
@@ -128,6 +137,7 @@ pub(crate) fn find_newline(buf: &[u8]) -> Option<usize> {
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn find_byte_avx512bw(buf: &[u8], needle: u8) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(buf.len() >= 64);
     let vn = _mm512_set1_epi8(needle as i8);
     let mut off = 0usize;
     while off + 64 <= buf.len() {
@@ -139,6 +149,7 @@ unsafe fn find_byte_avx512bw(buf: &[u8], needle: u8) -> Option<usize> {
         off += 64;
     }
     if off < buf.len() {
+        debug_assert!(buf.len() >= 64);
         let tail_off = buf.len() - 64;
         let mask: u64 = _mm512_cmpeq_epi8_mask(
             unsafe { _mm512_loadu_si512(buf.as_ptr().add(tail_off).cast()) },
@@ -153,6 +164,7 @@ unsafe fn find_byte_avx512bw(buf: &[u8], needle: u8) -> Option<usize> {
 #[target_feature(enable = "avx2")]
 unsafe fn find_byte_avx2(buf: &[u8], needle: u8) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(buf.len() >= 32);
     let vn = _mm256_set1_epi8(needle as i8);
     let mut off = 0usize;
     while off + 32 <= buf.len() {
@@ -164,6 +176,7 @@ unsafe fn find_byte_avx2(buf: &[u8], needle: u8) -> Option<usize> {
         off += 32;
     }
     if off < buf.len() {
+        debug_assert!(buf.len() >= 32);
         let tail_off = buf.len() - 32;
         let chunk = unsafe { _mm256_loadu_si256(buf.as_ptr().add(tail_off).cast()) };
         let mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(chunk, vn)) as u32;
@@ -189,6 +202,7 @@ unsafe fn find_byte_sse2(buf: &[u8], needle: u8) -> Option<usize> {
         off += 16;
     }
     if buf.len() >= 16 && off < buf.len() {
+        debug_assert!(buf.len() >= 16);
         let tail_off = buf.len() - 16;
         let chunk = unsafe { _mm_loadu_si128(buf.as_ptr().add(tail_off).cast()) };
         let mask = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, vn)) } as u32;
@@ -248,6 +262,7 @@ pub(crate) fn first_control_byte(line: &[u8]) -> Option<usize> {
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn first_control_avx512bw(line: &[u8]) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(line.len() >= 64);
     let (vesc, vcr, vbs, vbel) = (
         _mm512_set1_epi8(0x1b),
         _mm512_set1_epi8(0x0d),
@@ -267,6 +282,7 @@ unsafe fn first_control_avx512bw(line: &[u8]) -> Option<usize> {
         off += 64;
     }
     if off < line.len() {
+        debug_assert!(line.len() >= 64);
         let tail_off = line.len() - 64;
         let v = unsafe { _mm512_loadu_si512(line.as_ptr().add(tail_off).cast()) };
         let m = _mm512_cmpeq_epi8_mask(v, vesc)
@@ -284,6 +300,7 @@ unsafe fn first_control_avx512bw(line: &[u8]) -> Option<usize> {
 #[target_feature(enable = "avx2")]
 unsafe fn first_control_avx2(line: &[u8]) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(line.len() >= 32);
     let (vesc, vcr, vbs, vbel) = (
         _mm256_set1_epi8(0x1b),
         _mm256_set1_epi8(0x0d),
@@ -302,6 +319,7 @@ unsafe fn first_control_avx2(line: &[u8]) -> Option<usize> {
         off += 32;
     }
     if off < line.len() {
+        debug_assert!(line.len() >= 32);
         let tail_off = line.len() - 32;
         let v = unsafe { _mm256_loadu_si256(line.as_ptr().add(tail_off).cast()) };
         let m1 = _mm256_or_si256(_mm256_cmpeq_epi8(v, vesc), _mm256_cmpeq_epi8(v, vcr));
@@ -335,6 +353,7 @@ unsafe fn first_control_sse2(line: &[u8]) -> Option<usize> {
         off += 16;
     }
     if line.len() >= 16 && off < line.len() {
+        debug_assert!(line.len() >= 16);
         let tail_off = line.len() - 16;
         let v = unsafe { _mm_loadu_si128(line.as_ptr().add(tail_off).cast()) };
         let m = unsafe {
@@ -617,6 +636,7 @@ fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn is_pure_ascii_avx512bw(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
+    debug_assert!(bytes.len() >= 64);
     let (len, ptr) = (bytes.len(), bytes.as_ptr());
     let mut i = 0usize;
     while i + 64 <= len {
@@ -632,6 +652,7 @@ unsafe fn is_pure_ascii_avx512bw(bytes: &[u8]) -> bool {
 #[target_feature(enable = "avx2")]
 unsafe fn is_pure_ascii_avx2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
+    debug_assert!(bytes.len() >= 32);
     let (len, ptr) = (bytes.len(), bytes.as_ptr());
     let mut i = 0usize;
     while i + 32 <= len {

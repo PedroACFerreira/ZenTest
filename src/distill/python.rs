@@ -27,7 +27,9 @@ pub(crate) struct PythonParser {
     in_fatal: bool,
     dot_passed: usize,
     dot_skipped: usize,
+    dot_failed: usize,
     fail_dot_lines: Vec<String>,
+    pending_warning_prefix: Option<String>,
     cur_block_header: Option<String>,
     cur_block_name: String,
     cur_block_lines: Vec<String>,
@@ -52,7 +54,9 @@ impl PythonParser {
             in_fatal: false,
             dot_passed: 0,
             dot_skipped: 0,
+            dot_failed: 0,
             fail_dot_lines: Vec::new(),
+            pending_warning_prefix: None,
             cur_block_header: None,
             cur_block_name: String::new(),
             cur_block_lines: Vec::new(),
@@ -81,6 +85,12 @@ impl PythonParser {
             self.cur_block_bytes = 0;
         }
         acc.push_diag_with_stack_filter(line, self.kind);
+    }
+
+    fn flush_pending_warning(&mut self, acc: &mut DistillAccumulator) {
+        if let Some(prefix) = self.pending_warning_prefix.take() {
+            acc.warnings.add(&prefix);
+        }
     }
 
     fn flush_failure_block(&mut self, acc: &mut DistillAccumulator) {
@@ -215,6 +225,7 @@ impl LanguageParser for PythonParser {
         if line.starts_with("===") && trimmed.ends_with("===") && trimmed.len() >= 10 {
             let inner = trimmed.trim_matches('=').trim();
             if inner == "short test summary info" {
+                self.flush_pending_warning(acc);
                 self.flush_failure_block(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
@@ -223,6 +234,7 @@ impl LanguageParser for PythonParser {
                 return;
             }
             if inner == "FAILURES" || inner == "ERRORS" {
+                self.flush_pending_warning(acc);
                 self.flush_failure_block(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
@@ -232,6 +244,9 @@ impl LanguageParser for PythonParser {
                 return;
             }
             if !(self.section == PySection::FailuresOrErrors && self.in_captured_call) {
+                if self.section == PySection::Warnings {
+                    self.flush_pending_warning(acc);
+                }
                 if inner == "warnings summary" {
                     self.flush_failure_block(acc);
                     self.section = PySection::Warnings;
@@ -275,15 +290,29 @@ impl LanguageParser for PythonParser {
             }
             PySection::Warnings => {
                 if trimmed.starts_with("-- Docs: https://docs.pytest.org") {
+                    self.flush_pending_warning(acc);
                     self.section = PySection::SessionOrProgress;
                     acc.folded_lines += 1;
                     return;
                 }
                 if trimmed.is_empty() {
+                    self.flush_pending_warning(acc);
                     acc.folded_lines += 1;
                     return;
                 }
-                if trimmed.contains("Warning:") || trimmed.contains("warning:") {
+                if let Some(prefix) = self.pending_warning_prefix.take() {
+                    if (line.starts_with(' ') || line.starts_with('\t'))
+                        && !(trimmed.contains("Warning:") || trimmed.contains("warning:"))
+                    {
+                        acc.warnings.add(&format!("{prefix} {trimmed}"));
+                        acc.folded_lines += 1;
+                        return;
+                    }
+                    acc.warnings.add(&prefix);
+                }
+                if trimmed.ends_with("Warning:") || trimmed.ends_with("warning:") {
+                    self.pending_warning_prefix = Some(trimmed.to_string());
+                } else if trimmed.contains("Warning:") || trimmed.contains("warning:") {
                     acc.warnings.add(trimmed);
                 }
                 acc.folded_lines += 1;
@@ -364,13 +393,15 @@ impl LanguageParser for PythonParser {
                     return;
                 }
                 // Compact progress line: `tests/test_foo.py ....sF.. [ 42%]` or `-q` `....s... [100%]`
-                if let Some((dots_passed, dots_skipped, has_fail)) = parse_pytest_dot_line(trimmed)
+                if let Some((dots_passed, dots_skipped, dots_failed)) =
+                    parse_pytest_dot_line(trimmed)
                 {
                     acc.saw_structured_summary = true;
                     self.dot_passed += dots_passed;
                     self.dot_skipped += dots_skipped;
+                    self.dot_failed += dots_failed;
                     acc.folded_lines += 1;
-                    if has_fail && self.fail_dot_lines.len() < 16 {
+                    if dots_failed > 0 && self.fail_dot_lines.len() < 16 {
                         self.fail_dot_lines.push(line.to_string());
                     }
                     return;
@@ -385,6 +416,7 @@ impl LanguageParser for PythonParser {
     }
 
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
+        self.flush_pending_warning(acc);
         self.flush_failure_block(acc);
         if self.kind == RunnerKind::PythonCheck {
             acc.saw_structured_summary = true;
@@ -400,6 +432,9 @@ impl LanguageParser for PythonParser {
         }
         if acc.skipped == 0 && self.dot_skipped > 0 {
             acc.skipped = self.dot_skipped;
+        }
+        if acc.failed == 0 && self.dot_failed > 0 {
+            acc.failed = self.dot_failed;
         }
         if !acc.has_diag() {
             for dl in self.fail_dot_lines.drain(..) {
@@ -439,7 +474,7 @@ impl PythonParser {
 
     fn feed_unittest_line(&mut self, line: &str, acc: &mut DistillAccumulator) {
         let t = line.trim();
-        if line.starts_with("======") && t.len() >= 60 && t.bytes().all(|b| b == b'=') {
+        if line.starts_with("====") && t.len() >= 10 && t.bytes().all(|b| b == b'=') {
             self.in_unittest_fail = true;
             acc.push_diag(line);
             return;
@@ -462,11 +497,19 @@ impl PythonParser {
             }
             if t.starts_with("Ran ") && t.contains(" test") && t.contains(" in ") {
                 self.in_unittest_fail = false;
-                parse_unittest_ran_line(t, acc);
+                parse_unittest_ran_line(
+                    t,
+                    self.dot_passed > 0 || self.dot_failed > 0 || self.dot_skipped > 0,
+                    acc,
+                );
                 acc.folded_lines += 1;
                 return;
             }
             acc.push_diag_with_stack_filter(line, self.kind);
+            return;
+        }
+        if t.len() >= 10 && t.bytes().all(|b| b == b'-') {
+            acc.folded_lines += 1;
             return;
         }
         if t.ends_with(" ... ok") {
@@ -482,22 +525,34 @@ impl PythonParser {
             return;
         }
         if !t.is_empty()
-            && matches!(t.as_bytes()[0], b'.' | b's' | b'F' | b'E')
-            && t.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E'))
+            && matches!(t.as_bytes()[0], b'.' | b's' | b'F' | b'E' | b'x' | b'u')
+            && t.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E' | b'x' | b'u'))
         {
+            let mut has_fail = false;
             for b in t.bytes() {
                 match b {
-                    b'.' => self.dot_passed += 1,
+                    b'.' | b'x' => self.dot_passed += 1,
                     b's' => self.dot_skipped += 1,
+                    b'F' | b'E' | b'u' => {
+                        self.dot_failed += 1;
+                        has_fail = true;
+                    }
                     _ => {}
                 }
+            }
+            if has_fail && self.fail_dot_lines.len() < 16 {
+                self.fail_dot_lines.push(line.to_string());
             }
             acc.saw_structured_summary = true;
             acc.folded_lines += 1;
             return;
         }
         if t.starts_with("Ran ") && t.contains(" test") && t.contains(" in ") {
-            parse_unittest_ran_line(t, acc);
+            parse_unittest_ran_line(
+                t,
+                self.dot_passed > 0 || self.dot_failed > 0 || self.dot_skipped > 0,
+                acc,
+            );
             acc.folded_lines += 1;
             return;
         }
@@ -566,12 +621,13 @@ fn strip_pytest_reason_outside_brackets(rest: &str) -> &str {
     rest.trim()
 }
 
-fn parse_unittest_ran_line(t: &str, acc: &mut DistillAccumulator) {
+fn parse_unittest_ran_line(t: &str, saw_dots: bool, acc: &mut DistillAccumulator) {
     acc.saw_structured_summary = true;
-    if let Some(n) = t
-        .strip_prefix("Ran ")
-        .and_then(|r| r.split_whitespace().next())
-        .and_then(|x| x.parse::<usize>().ok())
+    if !saw_dots
+        && let Some(n) = t
+            .strip_prefix("Ran ")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|x| x.parse::<usize>().ok())
         && acc.passed == 0
         && acc.failed == 0
     {
@@ -640,7 +696,7 @@ fn split_pytest_verbose_status(mut t: &str) -> Option<(&str, &str)> {
 }
 
 /// Single-pass pytest dot-progress parser (`Opus A10` + `DeepSeek D8`).
-fn parse_pytest_dot_line(t: &str) -> Option<(usize, usize, bool)> {
+fn parse_pytest_dot_line(t: &str) -> Option<(usize, usize, usize)> {
     let core = if t.ends_with("%]")
         && let Some(lb) = t.rfind('[')
     {
@@ -659,12 +715,13 @@ fn parse_pytest_dot_line(t: &str) -> Option<(usize, usize, bool)> {
     if dots.is_empty() {
         return None;
     }
-    let (mut p, mut s, mut f) = (0usize, 0usize, false);
+    let (mut p, mut s, mut f) = (0usize, 0usize, 0usize);
     for b in dots.bytes() {
         match b {
-            b'.' | b'x' | b'X' => p += 1,
+            b'.' | b'x' => p += 1,
+            b'X' => {}
             b's' => s += 1,
-            b'F' | b'E' => f = true,
+            b'F' | b'E' => f += 1,
             _ => return None,
         }
     }

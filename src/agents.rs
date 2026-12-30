@@ -6,24 +6,30 @@
 //! - Uses `atomic_write_public_file` (`0644`) so existing home/config directory permissions stay untouched.
 //! - NEVER edits `AGENTS.md`, `CLAUDE.md`, or shell rc files.
 //! - NEVER touches `rg`, `grep`, `find`, `fd`, `cat`, or `git`.
-//! - When `--shims` is passed, backs up any existing non-`ztest` runner shim to `<tool>.bak-pre-ztest`.
+//! - When `--shims` is passed, backs up any existing non-`ztest` runner to `<tool>.bak-pre-ztest[.N]`
+//!   (`<tool>.bak-pre-ztest[.N].exe` on Windows).
 
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
 
-use crate::sys::atomic_write_public_file;
+use crate::{
+    sys::{atomic_write_public_file, same_file_identity, user_home_dir},
+    wrapper::{
+        create_shim_link_or_copy, is_existing_ztest_shim, latest_backup, next_backup_path,
+        platform_shim_filename, resolve_real_tool,
+    },
+};
 
 const BEGIN_MARKER_PREFIX: &str = "<!-- ztest:agent:v";
 const END_MARKER: &str = "<!-- /ztest:agent -->";
 
 fn resolve_agent_home() -> Option<PathBuf> {
     env::var_os("ZTEST_AGENT_HOME")
-        .or_else(|| env::var_os("HOME"))
-        .or_else(|| env::var_os("USERPROFILE"))
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+        .or_else(user_home_dir)
 }
 
 fn resolve_install_dir(agent_home: &Path) -> PathBuf {
@@ -39,7 +45,7 @@ pub(crate) fn run_audit_agents(fix: bool, shims: bool, cargo_shim: bool) -> i32 
         return 1;
     };
     let code = run_agents_command(false, !fix, false, &[]);
-    if code != 0 {
+    if code != 0 && !fix {
         return code;
     }
     if shims {
@@ -49,7 +55,17 @@ pub(crate) fn run_audit_agents(fix: bool, shims: bool, cargo_shim: bool) -> i32 
             return 1;
         }
     }
-    0
+    code
+}
+
+/// Agents that currently have our skill file, whatever its version.
+pub(crate) fn installed_agents() -> Vec<&'static str> {
+    let Some(home) = resolve_agent_home() else { return Vec::new() };
+    resolve_targets(&home, &[])
+        .iter()
+        .filter(|t| matches!(check_target(t), "up-to-date" | "outdated"))
+        .map(|t| t.name)
+        .collect()
 }
 
 pub(crate) fn run_agents_command(
@@ -69,7 +85,7 @@ pub(crate) fn run_agents_command(
     };
 
     let targets = resolve_targets(&home, requested_targets);
-    let mut stale_or_missing = 0usize;
+    let (mut stale_or_missing, mut done, mut failed) = (0usize, 0usize, 0usize);
 
     for target in targets {
         if uninstall {
@@ -78,7 +94,7 @@ pub(crate) fn run_agents_command(
                 Ok(false) => {}
                 Err(e) => {
                     eprintln!("ztest --agents: {}: {e}", target.path.display());
-                    return 1;
+                    failed += 1;
                 }
             }
             continue;
@@ -94,15 +110,23 @@ pub(crate) fn run_agents_command(
         }
 
         match install_target(&target) {
-            Ok(action) => println!("{:<10} {:<12} {}", target.name, action, target.path.display()),
+            Ok(action) => {
+                println!("{:<10} {:<12} {}", target.name, action, target.path.display());
+                done += 1;
+            }
+            // One unusual agent folder must not cost the other agents their skill.
             Err(e) => {
-                eprintln!("ztest --agents: {}: {e}", target.path.display());
-                return 1;
+                eprintln!(
+                    "ztest --agents: skipped {}: {}: {e}",
+                    target.name,
+                    target.path.display()
+                );
+                failed += 1;
             }
         }
     }
 
-    if check_only && stale_or_missing > 0 { 1 } else { 0 }
+    i32::from(stale_or_missing > 0 || (failed > 0 && done == 0))
 }
 
 struct AgentTarget {
@@ -176,28 +200,22 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
     }
 
     for tool in tools {
-        let shim_name = crate::wrapper::platform_shim_filename(tool);
-        let link_path = install_dir.join(&shim_name);
+        let link_path = install_dir.join(platform_shim_filename(tool));
         if let Ok(lmeta) = fs::symlink_metadata(&link_path) {
-            if crate::wrapper::is_existing_ztest_shim(&link_path, &lmeta, &self_exe) {
+            if is_existing_ztest_shim(&link_path, &lmeta, &self_exe) {
+                // Point a shim of another `ztest` build at this one; it works either way.
+                if !same_file_identity(&link_path, &self_exe)
+                    && let Err(e) = create_shim_link_or_copy(&self_exe, &link_path)
+                {
+                    eprintln!("ztest --shims: kept the old `{tool}` shim: {e}");
+                }
                 continue;
             }
             // NEVER delete a live non-ztest script/binary! Copy/hardlink backup BEFORE atomic replace
             // so `link_path` is NEVER missing from PATH even for 1 nanosecond!
-            let primary_bak = install_dir.join(format!("{shim_name}.bak-pre-ztest"));
-            let dst_bak = if !primary_bak.exists() {
-                primary_bak
-            } else {
-                (1..=1000usize)
-                    .map(|n| install_dir.join(format!("{shim_name}.bak-pre-ztest.{n}")))
-                    .find(|p| !p.exists())
-                    .ok_or_else(|| {
-                        format!(
-                            "refusing to overwrite `{}`: backup slots exhausted",
-                            link_path.display()
-                        )
-                    })?
-            };
+            let dst_bak = next_backup_path(&link_path).ok_or_else(|| {
+                format!("refusing to overwrite `{}`: backup slots exhausted", link_path.display())
+            })?;
             if lmeta.file_type().is_symlink() {
                 #[cfg(unix)]
                 {
@@ -222,8 +240,10 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
                     )
                 })?;
             }
+        } else if latest_backup(&link_path).is_none() && resolve_real_tool(tool).is_err() {
+            continue; // Not installed: a shim would only make `command -v` lie.
         }
-        crate::wrapper::create_shim_link_or_copy(&self_exe, &link_path)?;
+        create_shim_link_or_copy(&self_exe, &link_path)?;
     }
     Ok(())
 }
@@ -293,14 +313,14 @@ fn install_target(t: &AgentTarget) -> std::io::Result<&'static str> {
             return Ok("unchanged");
         }
         // Preserve any hand-written unmanaged skill file by backing it up before replacing!
-        if !String::from_utf8_lossy(&existing).contains(BEGIN_MARKER_PREFIX) {
-            let mut bak_os = t.path.as_os_str().to_os_string();
-            bak_os.push(".bak-pre-ztest");
-            let bak_path = PathBuf::from(bak_os);
-            if !bak_path.exists() {
-                // Drop a partial copy, or the next run would mistake it for a finished backup.
-                fs::copy(&t.path, &bak_path).inspect_err(|_| drop(fs::remove_file(&bak_path)))?;
-            }
+        let saved = latest_backup(&t.path).and_then(|b| fs::read(b).ok());
+        if !String::from_utf8_lossy(&existing).contains(BEGIN_MARKER_PREFIX)
+            && saved.as_ref() != Some(&existing)
+        {
+            let bak_path = next_backup_path(&t.path)
+                .ok_or_else(|| std::io::Error::other("backup slots exhausted"))?;
+            // Drop a partial copy, or the next run would mistake it for a finished backup.
+            fs::copy(&t.path, &bak_path).inspect_err(|_| drop(fs::remove_file(&bak_path)))?;
         }
         atomic_write_public_file(&t.path, "skill", desired.as_bytes())?;
         return Ok("updated");
@@ -309,17 +329,23 @@ fn install_target(t: &AgentTarget) -> std::io::Result<&'static str> {
     Ok("installed")
 }
 
+/// Removes our skill file and puts back the hand-written one it replaced, if any.
 fn uninstall_target(t: &AgentTarget) -> std::io::Result<bool> {
-    if !t.path.exists() {
+    let existing = fs::read(&t.path);
+    let missing = existing.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let ours = existing.is_ok_and(|b| String::from_utf8_lossy(&b).contains(BEGIN_MARKER_PREFIX));
+    if !ours && !missing {
         return Ok(false);
     }
-    let txt = fs::read_to_string(&t.path).unwrap_or_default();
-    if txt.contains(BEGIN_MARKER_PREFIX) {
+    if let Some(backup) = latest_backup(&t.path) {
+        fs::rename(backup, &t.path)?;
+        return Ok(true);
+    }
+    if ours {
         fs::remove_file(&t.path)?;
         if let Some(parent) = t.path.parent() {
             let _ = fs::remove_dir(parent);
         }
-        return Ok(true);
     }
-    Ok(false)
+    Ok(ours)
 }

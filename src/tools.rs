@@ -236,12 +236,20 @@ pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
         return 1;
     };
     let kind = infer_runner_from_raw(&raw_bytes);
-    match audit_log_bytes(&raw_bytes, kind, 1) {
+    let sim_exit = infer_exit_code_from_raw(&raw_bytes);
+    match audit_log_bytes(&raw_bytes, kind, sim_exit) {
         Ok((raw_len, dist_len, crit_cnt)) => {
-            eprintln!(
-                "ztest verify ok: {} ({raw_len} B raw -> {dist_len} B distilled; {crit_cnt}/{crit_cnt} critical failure lines preserved)",
-                path.display()
-            );
+            if sim_exit == 0 {
+                eprintln!(
+                    "ztest verify ok: {} ({raw_len} B raw -> {dist_len} B distilled; exit=0 passing run verified)",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "ztest verify ok: {} ({raw_len} B raw -> {dist_len} B distilled; {crit_cnt}/{crit_cnt} critical failure lines preserved)",
+                    path.display()
+                );
+            }
             0
         }
         Err(msg) => {
@@ -263,9 +271,13 @@ fn audit_log_bytes(
 
     if sim_exit != 0 {
         let (mut scratch, mut critical_lines) = (Vec::with_capacity(1024), Vec::new());
+        let mut saw_explicit_test_fail = false;
         for raw_line in raw_bytes.split(|&b| b == b'\n') {
             let s = String::from_utf8_lossy(sanitize_line(raw_line, true, &mut scratch));
             let t = s.trim_ascii();
+            if is_explicit_test_failure_line(t) {
+                saw_explicit_test_fail = true;
+            }
             if is_critical_failure_signal(t) {
                 critical_lines.push(t.to_string());
             }
@@ -275,40 +287,135 @@ fn audit_log_bytes(
                 return Err(format!("missing critical failure line: `{sig}`"));
             }
         }
+        if saw_explicit_test_fail
+            && distilled.lines().next_back().is_some_and(|footer| footer.contains(": 0 failed,"))
+        {
+            return Err(
+                "distilled summary claimed `: 0 failed,` despite explicit test failure in raw log"
+                    .to_string(),
+            );
+        }
         return Ok((raw_bytes.len(), distilled.len(), critical_lines.len()));
     }
     Ok((raw_bytes.len(), distilled.len(), 0))
 }
 
 fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
-    let sample = String::from_utf8_lossy(&raw[..raw.len().min(16_384)]);
-    if sample.contains("test session starts")
-        || sample.contains("=== FAILURES ===")
-        || sample.contains("=== ERRORS ===")
-        || sample.contains("short test summary info")
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(16_384)]);
+    let tail_str = if raw.len() > 16_384 {
+        String::from_utf8_lossy(&raw[raw.len() - 16_384..])
+    } else {
+        std::borrow::Cow::Borrowed("")
+    };
+    let has = |pat: &str| head.contains(pat) || tail_str.contains(pat);
+
+    if has("test session starts")
+        || has("=== FAILURES ===")
+        || has("=== ERRORS ===")
+        || has("short test summary info")
+        || has("=== warnings summary ===")
+        || has("docs.pytest.org")
     {
         RunnerKind::Pytest
-    } else if sample.contains("=== RUN ") || sample.contains("--- FAIL:") {
+    } else if has("=== RUN ") || has("--- FAIL:") || has("ok  \t") || has("FAIL\t") {
         RunnerKind::GoTest
-    } else if sample.contains("RUN  v") || sample.contains("Test Suites:") {
-        RunnerKind::Vitest
-    } else if sample.contains("PASS [") || sample.contains("FAIL [") || sample.contains("Summary [")
+    } else if has("RUN  v")
+        || has("Test Suites:")
+        || has("Test Files ")
+        || has("bun test v")
+        || has("\n(pass) ")
+        || has("\n(fail) ")
+        || head.starts_with("(pass) ")
+        || head.starts_with("(fail) ")
     {
+        RunnerKind::Vitest
+    } else if has("PASS [") || has("FAIL [") || has("Summary [") {
         RunnerKind::CargoNextest
-    } else if ["running ", "error[E", "Compiling "].iter().any(|k| sample.contains(k)) {
+    } else if ["running ", "error[E", "Compiling ", "test result: "].iter().any(|k| has(k)) {
         RunnerKind::CargoTest
     } else {
         RunnerKind::Generic
     }
 }
 
+fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
+    let mut scratch = Vec::with_capacity(1024);
+    let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(32);
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let s = String::from_utf8_lossy(sanitize_line(raw_line, true, &mut scratch));
+        let t = s.trim_ascii();
+        if t.is_empty() {
+            continue;
+        }
+        if is_critical_failure_signal(t)
+            || is_explicit_test_failure_line(t)
+            || t.starts_with("test result: FAILED.")
+            || t.starts_with("FAIL\t")
+            || t == "FAIL"
+            || t.starts_with("FAIL ")
+            || t.starts_with("error: ")
+            || t.starts_with("Traceback (most recent call last)")
+        {
+            return 1;
+        }
+        if tail_lines.len() == 32 {
+            tail_lines.pop_front();
+        }
+        tail_lines.push_back(t.to_string());
+    }
+    let saw_passing_banner = tail_lines.iter().any(|t| {
+        t.starts_with("test result: ok.")
+            || (t.starts_with("Summary [")
+                && t.contains(" passed")
+                && (t.contains(" 0 failed") || !t.contains(" failed")))
+            || (t.contains(" passed")
+                && t.contains(" in ")
+                && !t.contains(" failed")
+                && !t.contains(" error"))
+            || t == "PASS"
+            || t.starts_with("ok  \t")
+            || t.starts_with("ok \t")
+            || ((t.starts_with("Tests ") || t.starts_with("Tests:"))
+                && t.contains("passed")
+                && !t.contains("failed"))
+            || t == "0 fail"
+            || t == "OK"
+            || t.starts_with("OK (skipped=")
+            || t == "All checks passed!"
+            || t == "Success: no issues found"
+            || t.starts_with("Finished ")
+    });
+    if saw_passing_banner { 0 } else { 1 }
+}
+
+fn is_explicit_test_failure_line(t: &str) -> bool {
+    t.starts_with("--- FAIL: ")
+        || (t.starts_with("FAILED ") && !t.starts_with("FAILED ("))
+        || t.starts_with("FAIL [")
+        || (t.starts_with("test ") && t.ends_with(" ... FAILED"))
+        || (t.starts_with("● ") && t != "● Console")
+        || t.starts_with("(fail) ")
+}
+
 fn is_critical_failure_signal(t: &str) -> bool {
     !t.is_empty()
+        && t.len() <= 8_192
         && ((t.starts_with("error[E") && t.contains("]:"))
             || (t.starts_with("thread '") && t.contains(" panicked at "))
+            || (t.starts_with("---- ") && t.ends_with(" stdout ----"))
             || (t.starts_with("E   ") && t.len() > 5)
+            || (t.starts_with("FAILED ") && !t.starts_with("FAILED ("))
+            || t.starts_with("ERROR tests/")
+            || t.starts_with("ERROR collecting ")
+            || (t.starts_with("ERROR ") && (t.contains("::") || t.contains(".py")))
             || t.starts_with("--- FAIL: ")
-            || (t.starts_with("FAILED ") && t.contains("::")))
+            || t.starts_with("panic: ")
+            || t.starts_with("fatal error: ")
+            || t.starts_with("WARNING: DATA RACE")
+            || (t.starts_with("● ") && t != "● Console")
+            || t.starts_with("AssertionError:")
+            || t.contains("error TS")
+            || t.starts_with("(fail) "))
 }
 
 #[cold]
@@ -706,5 +813,193 @@ pub(crate) fn print_completions(shell: &str) -> i32 {
             eprintln!("ztest: unsupported shell `{other}` (expected bash, zsh, or fish)");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{has_machine_or_interactive_flag, should_passthrough};
+
+    fn os_vec(xs: &[&str]) -> Vec<OsString> {
+        xs.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn round1_distill_cli_and_verify_oracle_regressions() {
+        // S1-2: Parallel Go `ok` / `?` mid-flight never wipes active package B buffer.
+        let go_raw = b"=== RUN   TestInB\n\
+            \x20   b_test.go:10: B_CRITICAL_DIAG_BEFORE_A_FINISHES\n\
+            ok  \texample.com/a\t0.010s\n\
+            ?   \texample.com/empty\t[no test files]\n\
+            \x20   b_test.go:12: B_CRITICAL_DIAG_AFTER_A_FINISHES\n\
+            --- FAIL: TestInB (0.02s)\n\
+            FAIL\n\
+            FAIL\texample.com/b\t0.030s\n";
+        let mut go_eng = StreamDistillEngine::new(RunnerKind::GoTest);
+        go_eng.feed_chunk(false, go_raw);
+        let go_out = go_eng.finish_and_format(1, "go test", Duration::ZERO, None);
+        assert!(go_out.contains("B_CRITICAL_DIAG_BEFORE_A_FINISHES"), "{go_out}");
+        assert!(go_out.contains("B_CRITICAL_DIAG_AFTER_A_FINISHES"), "{go_out}");
+        assert!(audit_log_bytes(go_raw, RunnerKind::GoTest, 1).is_ok());
+
+        // S1-3 + S1-7: Captured `test result: FAILED.` inside libtest stdout & multi-crate `--keep-going`.
+        let rust_cap = b"test outer_ok ... ok\n\
+            test a::bad ... FAILED\n\n\
+            failures:\n\n\
+            ---- a::bad stdout ----\n\
+            running 1 test\n\
+            test inner::deep ... ok\n\
+            test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n\
+            test inner::after_banner ... ok\n\
+            INNER_DIAG_ANCHOR\n\n\
+            failures:\n    a::bad\n\n\
+            test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let mut rs_eng = StreamDistillEngine::new(RunnerKind::CargoTest);
+        rs_eng.feed_chunk(false, rust_cap);
+        let rs_out = rs_eng.finish_and_format(101, "cargo test", Duration::ZERO, None);
+        assert!(rs_out.contains("test inner::after_banner ... ok"), "{rs_out}");
+        assert!(rs_out.contains("INNER_DIAG_ANCHOR"), "{rs_out}");
+        assert_eq!((rs_eng.acc.passed, rs_eng.acc.failed), (1, 1));
+        assert!(audit_log_bytes(rust_cap, RunnerKind::CargoTest, 101).is_ok());
+
+        let multi_crate = b"error[E0425]: missing in a\n --> a/src/lib.rs:1:1\n\
+            error: could not compile `crate_alpha` (lib) due to 1 previous error\n\
+            error[E0308]: mismatch in b\n --> b/src/lib.rs:2:1\n\
+            error: could not compile `crate_beta` (lib) due to 1 previous error\n";
+        let mut mc_eng = StreamDistillEngine::new(RunnerKind::CargoCheck);
+        mc_eng.feed_chunk(true, multi_crate);
+        let mc_out = mc_eng.finish_and_format(101, "cargo clippy", Duration::ZERO, None);
+        assert!(mc_out.contains("could not compile `crate_alpha`"), "{mc_out}");
+        assert!(mc_out.contains("could not compile `crate_beta`"), "{mc_out}");
+        assert_eq!(
+            RunnerKind::CargoCheck.label_for_invocation("cargo", &os_vec(&["clippy"])),
+            "cargo clippy"
+        );
+        assert_eq!(
+            RunnerKind::CargoCheck.label_for_invocation("cargo", &os_vec(&["build"])),
+            "cargo build"
+        );
+
+        // S1-6 + AutoExpert multi-line DeprecationWarning:
+        let py_dots = b"tests/test_a.py .........F..\ntests/test_b.py ...s......\n";
+        let mut py_eng = StreamDistillEngine::new(RunnerKind::Pytest);
+        py_eng.feed_chunk(false, py_dots);
+        let py_out = py_eng.finish_and_format(1, "pytest", Duration::ZERO, None);
+        assert!(py_out.contains(": 1 failed, 20 passed, 1 skipped"), "{py_out}");
+
+        let ut_raw = b"F..s.\n====================\nFAIL: test_bad (pkg.t.TestX)\n\
+            --------------------\nAssertionError: boom\nRan 5 tests in 0.01s\nFAILED (failures=1)\n";
+        let mut ut_eng = StreamDistillEngine::new(RunnerKind::Unittest);
+        ut_eng.feed_chunk(true, ut_raw);
+        let ut_out = ut_eng.finish_and_format(1, "unittest", Duration::ZERO, None);
+        assert!(ut_out.contains(": 1 failed, 3 passed, 1 skipped"), "{ut_out}");
+
+        let mut ut_killed = StreamDistillEngine::new(RunnerKind::Unittest);
+        ut_killed.feed_chunk(true, b"F.sE.\n");
+        let ut_k_out = ut_killed.finish_and_format(1, "unittest", Duration::ZERO, None);
+        assert!(ut_k_out.contains(": 2 failed, 2 passed, 1 skipped"), "{ut_k_out}");
+
+        let py_warn = b"=== test session starts ===\ntests/test_s.py .. [100%]\n\
+            === warnings summary ===\ntests/test_s.py::test_lifespan\n  \
+            /app/server.py:353: DeprecationWarning:\n          \
+            on_event is deprecated, use lifespan dependencies instead.\n\n\
+            -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html\n\
+            === 2 passed, 1 warning in 0.12s ===\n";
+        assert_eq!(infer_runner_from_raw(py_warn), RunnerKind::Pytest);
+        assert_eq!(infer_exit_code_from_raw(py_warn), 0);
+        let mut pw_eng = StreamDistillEngine::new(RunnerKind::PythonCheck);
+        let mut pw_pt = StreamDistillEngine::new(RunnerKind::Pytest);
+        pw_pt.feed_chunk(false, py_warn);
+        let _ = pw_pt.finish_and_format(0, "pytest", Duration::ZERO, None);
+        let w_sum = pw_pt.acc.warnings.summary_lines(5).join("\n");
+        assert!(
+            w_sum.contains(
+                "DeprecationWarning: on_event is deprecated, use lifespan dependencies instead."
+            ),
+            "{w_sum}"
+        );
+        let _ = &mut pw_eng;
+
+        // F6 + `bun test`: spaces in Jest/Vitest paths & structured `bun test` distillation.
+        let js_spaces = b"FAIL src/my tests/foo.test.ts (120 ms)\n  \xe2\x97\x8f suite > broken\n    AssertionError: nope\n\
+            \x20\xe2\x9d\xaf src/ui tests/Card.test.tsx (2 tests | 1 failed) 14ms\n";
+        let mut js_eng = StreamDistillEngine::new(RunnerKind::Jest);
+        js_eng.feed_chunk(false, js_spaces);
+        let _ = js_eng.finish_and_format(1, "jest", Duration::ZERO, None);
+        assert_eq!(
+            js_eng.acc.failed_targets,
+            vec!["src/my tests/foo.test.ts", "src/ui tests/Card.test.tsx"]
+        );
+
+        let bun_raw = b"bun test v1.2.0\nsrc/my tests/api.test.ts:\n(pass) health [0.1ms]\n\
+            (fail) rejects 401 [0.2ms]\nerror: expect(received).toBe(expected)\nExpected: 401\n\
+            \x201 pass\n 1 fail\nRan 2 tests across 1 files. [1.00ms]\n";
+        assert_eq!(detect_runner("bun", &os_vec(&["test"])), RunnerKind::Vitest);
+        assert!(!should_passthrough("bun", &os_vec(&["test"]), false, false));
+        assert!(should_passthrough("bun", &os_vec(&["install"]), false, false));
+        let mut bun_eng = StreamDistillEngine::new(RunnerKind::Vitest);
+        bun_eng.feed_chunk(false, bun_raw);
+        let bun_out = bun_eng.finish_and_format(1, "bun test", Duration::ZERO, None);
+        assert!(
+            bun_out.contains("Expected: 401") && bun_out.contains(": 1 failed, 1 passed"),
+            "{bun_out}"
+        );
+        assert_eq!(bun_eng.acc.failed_targets, vec!["src/my tests/api.test.ts"]);
+
+        // S1-4 (`Generic` mid-stream failure at line 2401 of 4805):
+        let mut gen_stream = String::with_capacity(200_000);
+        for i in 0..2400 {
+            let _ = writeln!(gen_stream, "ok {i} - passing case");
+        }
+        gen_stream.push_str("(fail) src/mid.test.ts > case 2400\nExpected: 401\nReceived: 200\n  at src/mid.test.ts:12:20\n");
+        for i in 2401..4801 {
+            let _ = writeln!(gen_stream, "ok {i} - passing case");
+        }
+        let mut gen_eng = StreamDistillEngine::new(RunnerKind::Generic);
+        gen_eng.feed_chunk(false, gen_stream.as_bytes());
+        let gen_out = gen_eng.finish_and_format(1, "custom-runner", Duration::ZERO, None);
+        assert!(
+            gen_out.contains("Expected: 401") && gen_out.contains("src/mid.test.ts:12:20"),
+            "{gen_out}"
+        );
+
+        // S1-5 (4 MiB diag cap + 5 MB `E   noise` + assertion + 220 teardown lines):
+        let mut huge = String::with_capacity(5_300_000);
+        huge.push_str("=== FAILURES ===\n___ test_huge ___\n");
+        let noise_line = format!("E   noise {}\n", "x".repeat(200));
+        for _ in 0..24_000 {
+            huge.push_str(&noise_line);
+        }
+        huge.push_str("E   AssertionError: REAL_ASSERT_ANCHOR_POST_4MIB\n");
+        for i in 0..220 {
+            let _ = writeln!(huge, "teardown cleanup step {i}");
+        }
+        let mut huge_eng = StreamDistillEngine::new(RunnerKind::Pytest);
+        huge_eng.feed_chunk(false, huge.as_bytes());
+        let huge_out = huge_eng.finish_and_format(1, "pytest", Duration::ZERO, None);
+        assert!(huge_out.contains("REAL_ASSERT_ANCHOR_POST_4MIB"), "assertion lost past 4MiB cap!");
+
+        // S2-1 & S2-2 CLI flags + S1-1 oracle checks:
+        for nx_args in [
+            &["nextest", "--profile", "ci", "run"][..],
+            &["nextest", "--no-fail-fast", "run"],
+            &["+nightly", "--locked", "--color", "always", "nextest", "-p", "mylib", "run"],
+        ] {
+            assert!(!should_passthrough("cargo", &os_vec(nx_args), false, false), "{nx_args:?}");
+        }
+        assert!(!should_passthrough(
+            "cargo-nextest",
+            &os_vec(&["--profile", "ci", "run"]),
+            false,
+            false
+        ));
+        assert!(!has_machine_or_interactive_flag("jest", &os_vec(&["-w", "4"])));
+        assert!(has_machine_or_interactive_flag("vitest", &os_vec(&["-w"])));
+        assert!(is_critical_failure_signal("FAILED tests/test_syntax.py - SyntaxError"));
+        assert!(is_critical_failure_signal("ERROR tests/test_setup.py::test_db - RuntimeError"));
+        assert!(is_critical_failure_signal("WARNING: DATA RACE"));
+        assert!(is_critical_failure_signal("● auth › rejects expired token"));
+        assert!(!is_critical_failure_signal("● Console"));
     }
 }

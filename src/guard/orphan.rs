@@ -2,19 +2,22 @@
 //! broken-pipe detection (including macOS XNU `POLLHUP`), FreeBSD `PROC_PDEATHSIG_CTL`, and
 //! O(tree) CPU/IO hang reaping across Linux, macOS, BSD, and Windows.
 
+#[cfg(unix)]
+use std::time::Duration;
 use std::{
     process::{Child, Command},
     sync::{
         Once,
         atomic::{AtomicI32, Ordering},
     },
-    time::Duration,
 };
 
 use crate::sys::stdout_pipe_or_socket_kind;
 
 static ACTIVE_CHILD_PGIDS: [AtomicI32; 8] = [const { AtomicI32::new(0) }; 8];
 static FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
+static SIGNALS_RECEIVED: AtomicI32 = AtomicI32::new(0);
 #[cfg(windows)]
 static ACTIVE_WIN_JOBS: [std::sync::atomic::AtomicIsize; 8] =
     [const { std::sync::atomic::AtomicIsize::new(0) }; 8];
@@ -22,35 +25,16 @@ static ACTIVE_WIN_JOBS: [std::sync::atomic::AtomicIsize; 8] =
 static HANDLERS_INSTALLED: Once = Once::new();
 
 #[cfg(unix)]
-#[inline(always)]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    #[cfg(any(target_os = "linux", target_os = "hurd", target_os = "emscripten"))]
-    unsafe {
-        libc::__errno_location()
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "dragonfly"
-    ))]
-    unsafe {
-        libc::__error()
-    }
-    #[cfg(any(target_os = "netbsd", target_os = "openbsd", target_os = "android"))]
-    unsafe {
-        libc::__errno()
-    }
-    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
-    unsafe {
-        libc::___errno()
-    }
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+/// Async-signal-safe: atomics and `kill` only. A failed `kill` may leave its own `errno` behind,
+/// which is harmless because every loop checks for a signal first and then stops.
 #[cfg(unix)]
 extern "C" fn forward_signal_handler(sig: libc::c_int) {
-    let saved_errno = unsafe { *errno_ptr() };
     FORWARDED_SIGNAL.store(sig, Ordering::Relaxed);
+    SIGNALS_RECEIVED.fetch_add(1, Ordering::Relaxed);
     for slot in &ACTIVE_CHILD_PGIDS {
         let pgid = slot.load(Ordering::Acquire);
         if pgid > 1 {
@@ -58,9 +42,6 @@ extern "C" fn forward_signal_handler(sig: libc::c_int) {
                 let _ = libc::kill(-pgid, sig);
             }
         }
-    }
-    unsafe {
-        *errno_ptr() = saved_errno;
     }
 }
 
@@ -200,6 +181,20 @@ impl ChildTreeGuard {
         if !self.job_handle.is_null() {
             win_job::terminate(self.job_handle, exit_code);
         }
+    }
+
+    /// Kills this child's whole tree: through its job, or with `taskkill` when it never got one.
+    #[cfg(windows)]
+    pub(crate) fn kill_tree(&self, child_pid: u32, exit_code: u32) {
+        if !self.job_handle.is_null() {
+            return self.terminate_tree(exit_code);
+        }
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child_pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 
     #[cfg(windows)]
@@ -394,6 +389,12 @@ pub(crate) fn received_signal() -> Option<i32> {
     (s != 0).then_some(s)
 }
 
+/// How many signals arrived so far; it grows when the user asks a second time.
+#[cfg(unix)]
+pub(crate) fn signals_received() -> i32 {
+    SIGNALS_RECEIVED.load(Ordering::Relaxed)
+}
+
 #[cfg(unix)]
 #[inline]
 pub(crate) fn stdout_poll_events(kind: u8) -> libc::c_short {
@@ -450,22 +451,6 @@ pub(crate) fn stdout_pipe_reader_closed() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn stdout_pipe_queued_bytes() -> Option<i32> {
-    let kind = stdout_pipe_or_socket_kind();
-    if kind < 2 {
-        return None;
-    }
-    let req = if kind == 3 { libc::TIOCOUTQ } else { libc::FIONREAD };
-    let mut n: libc::c_int = 0;
-    (unsafe { libc::ioctl(libc::STDOUT_FILENO, req, &mut n) } == 0).then_some(n)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn stdout_pipe_queued_bytes() -> Option<i32> {
-    None
-}
-
 #[cfg(unix)]
 pub(crate) fn peek_child_exited_nowait(child_pid: u32) -> bool {
     unsafe {
@@ -477,7 +462,7 @@ pub(crate) fn peek_child_exited_nowait(child_pid: u32) -> bool {
             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
         );
         if rc != 0 {
-            return *errno_ptr() == libc::ECHILD; // Already reaped elsewhere.
+            return errno() == libc::ECHILD; // Already reaped elsewhere.
         }
         info.si_pid() == (child_pid as libc::pid_t)
     }
@@ -512,19 +497,6 @@ pub(crate) fn terminate_process_group(child_pid: u32, grace: Duration) {
         let _ = libc::kill(-pgid, libc::SIGKILL);
         let _ = libc::kill(pgid, libc::SIGKILL);
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn terminate_process_group(child_pid: u32, _grace: Duration) {
-    if ACTIVE_WIN_JOBS.iter().any(|s| s.load(Ordering::Acquire) != 0) {
-        return;
-    }
-    let _ = Command::new("taskkill")
-        .args(["/PID", &child_pid.to_string(), "/T", "/F"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 #[cfg(unix)]

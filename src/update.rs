@@ -14,6 +14,7 @@ use std::{
 };
 
 use crate::{
+    agents::installed_agents,
     cli::{AutoUpdateMode, is_raw_bypass_env, tool_basename},
     sys, wrapper,
 };
@@ -21,6 +22,7 @@ use crate::{
 type Res<T> = Result<T, String>;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const REPO: &str = "https://github.com/PedroACFerreira/ZenTest";
 const RELEASES: &str = "https://github.com/PedroACFerreira/ZenTest/releases";
 const EXE: &str = if cfg!(windows) { "ztest.exe" } else { "ztest" };
 const MANAGED: &[&str] =
@@ -48,6 +50,23 @@ fn sweep_stale(dir: &Path, prefix: &str, age: Duration) {
         let ours = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(prefix));
         if ours && !younger_than(&path, age) {
             let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
+        }
+    }
+}
+
+/// Windows cannot delete a running program, so replaced binaries and shims stay behind as
+/// `<tool>.retire.<digits>...` until they have stopped.
+fn sweep_retired_binaries(dir: &Path) {
+    for ent in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = ent.file_name();
+        let is_retired =
+            name.to_str().and_then(|n| n.rsplit_once(".retire.")).is_some_and(|(tool, id)| {
+                !tool.is_empty()
+                    && !id.is_empty()
+                    && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.'))
+            });
+        if is_retired {
+            let _ = fs::remove_file(ent.path());
         }
     }
 }
@@ -110,12 +129,23 @@ fn perform_update(check: bool, force: bool) -> Res<String> {
     if latest.is_none() && !force {
         return Err(format!("latest release tag `{tag}` is not a version"));
     }
+    if latest.is_some_and(|(_, is_final)| !is_final) && !force {
+        return Ok(format!(
+            "ztest {VERSION} is up to date (the newest tag, {ver}, is a pre-release; `--force` installs it)"
+        ));
+    }
     let newer = latest > parse_semver(VERSION);
     if !newer && (check || !force) {
         return Ok(format!("ztest {VERSION} is up to date (latest release: {ver})"));
     }
     if check {
         return Ok(format!("update available: ztest {VERSION} -> {ver} (run `ztest update`)"));
+    }
+    let os = env::consts::OS;
+    if (os.ends_with("bsd") || os == "dragonfly") && env_str("ZTEST_UPDATE_TARGET").is_none() {
+        return Err(format!(
+            "there are no prebuilt {os} releases; build {ver} from source with `cargo install --locked --git {REPO} --tag {tag}`"
+        ));
     }
     let dest = install_target()?;
     let at = dest.display();
@@ -131,9 +161,11 @@ fn perform_update(check: bool, force: bool) -> Res<String> {
         for target in target_candidates() {
             let Some(bin) = stage_target(&prefix, &target, &sums, staging)? else { continue };
             let shims = swap_in(&bin, &dest).map_err(|e| format!("cannot replace {at}: {e}"))?;
-            if !env_is("ZTEST_SKIP_POST_UPDATE_AGENTS", &["1"]) {
+            // Only agents that have the skill now: a removed one must not come back.
+            let agents = installed_agents();
+            if !agents.is_empty() && !env_is("ZTEST_SKIP_POST_UPDATE_AGENTS", &["1"]) {
                 let mut refresh = Command::new(&dest);
-                run(refresh.args(["--audit-agents", "--fix"]).env("ZTEST_AUTOUPDATE_CHILD", "1"));
+                run(refresh.arg("--agents").args(agents).env("ZTEST_AUTOUPDATE_CHILD", "1"));
             }
             return Ok(format!(
                 "updated ztest {VERSION} -> {ver} at {at} ({target}, SHA-256 verified, {shims} copied shim(s) refreshed)"
@@ -143,8 +175,8 @@ fn perform_update(check: bool, force: bool) -> Res<String> {
     })
 }
 
-/// `X.Y.Z` plus "is a final release", so `0.2.0-rc.1` sorts below `0.2.0`. GitHub never reports a
-/// pre-release as the latest one, so two pre-releases of the same version need no order.
+/// `X.Y.Z` plus "is a final release", so `0.2.0-rc.1` sorts below `0.2.0`. Pre-releases are only
+/// installed with `--force`, so two of the same version need no order.
 fn parse_semver(raw: &str) -> Option<([u64; 3], bool)> {
     let no_build = raw.split('+').next()?;
     let (core, is_final) = no_build.split_once('-').map_or((no_build, true), |(c, _)| (c, false));
@@ -297,14 +329,13 @@ fn path_has(exe: &Path, parts: &[&str]) -> bool {
 fn swap_in(new_bin: &Path, dest: &Path) -> io::Result<usize> {
     let dir = dest.parent().ok_or(ErrorKind::NotFound)?;
     sweep_stale(dir, ".ztest.stage.", LOCK_STALE);
-    // Windows cannot delete a running program, so the last update's old binary may still be here.
-    sweep_stale(dir, "ztest.retire.", Duration::ZERO);
+    sweep_retired_binaries(dir);
     let (pid, nonce) = (std::process::id(), sys::os_csprng_u64() as u32);
     let stage = dir.join(format!(".ztest.stage.{pid}.{nonce:08x}{}", env::consts::EXE_SUFFIX));
     let swap = || -> io::Result<usize> {
         fs::copy(new_bin, &stage)?;
         OpenOptions::new().write(true).open(&stage)?.sync_all()?;
-        let shims = wrapper::refresh_copied_shims_in_dir(dir, dest, &stage);
+        let shims = wrapper::refresh_copied_shims_in_dir(dir, &stage);
         sys::atomic_replace_file(&stage, dest)?;
         Ok(shims)
     };

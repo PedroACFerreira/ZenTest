@@ -23,6 +23,7 @@ fi
 MODE="install"
 WIRE_SHIMS=0
 WIRE_CARGO=0
+BIN_ONLY=0
 FROM_SOURCE=""
 AUTO_UPDATE=1
 
@@ -42,7 +43,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --bin-only)
-      WIRE_SHIMS=0
+      BIN_ONLY=1
       shift
       ;;
     --no-auto-update)
@@ -68,6 +69,7 @@ ZenTest (ztest) installer
 Usage:
   install.sh                    Install ztest + agent skills (shims opt-in)
   install.sh --auto             Install ztest + agent skills + loop-safe runner shims
+  install.sh --bin-only         Install only the ztest binary (no agent skills, no shims)
   install.sh --from-source DIR  Build & install from local source checkout
   install.sh --no-auto-update   Install with background auto-updates turned off
   install.sh --uninstall        Restore any .bak-pre-ztest shims and remove ztest
@@ -87,7 +89,7 @@ is_ztest_target() {
     local dest base
     dest="$(readlink "$target" || true)"
     base="$(basename "$dest")"
-    [[ "$base" == "ztest" || "$base" == "zentest" ]]
+    [[ "$base" == "ztest" || "$base" == "zentest" || "$base" == ztest-* ]]
     return
   fi
   if [[ -f "$target" ]]; then
@@ -97,11 +99,29 @@ is_ztest_target() {
   return 1
 }
 
+# Prints the newest backup of a file: the highest-numbered .bak-pre-ztest.N, else .bak-pre-ztest.
+latest_backup() {
+  local prefix="$1.bak-pre-ztest" best="" best_n=-1 candidate n
+  for candidate in "$prefix" "$prefix".*; do
+    [[ -e "$candidate" || -L "$candidate" ]] || continue
+    n="${candidate#"$prefix"}"
+    n="${n#.}"
+    n="${n:-0}"
+    [[ "$n" =~ ^[0-9]{1,4}$ ]] || continue
+    if ((10#$n > best_n)); then
+      best="$candidate"
+      best_n=$((10#$n))
+    fi
+  done
+  printf '%s' "$best"
+}
+
 restore_or_remove_shim() {
   local tool="$1"
   local target="$INSTALL_DIR/$tool"
-  local backup="$INSTALL_DIR/$tool.bak-pre-ztest"
-  if [[ -e "$backup" || -L "$backup" ]]; then
+  local backup
+  backup="$(latest_backup "$target")"
+  if [[ -n "$backup" ]]; then
     if [[ ! -e "$target" && ! -L "$target" ]] || is_ztest_target "$target"; then
       mv -f "$backup" "$target"
       echo "  restored original $target"
@@ -112,21 +132,39 @@ restore_or_remove_shim() {
   fi
 }
 
+# Puts back the user's own skill file, or removes ours. A file ztest did not write is left alone.
+restore_or_remove_skill() {
+  local skill="$AGENT_HOME/$1" backup ours=0
+  backup="$(latest_backup "$skill")"
+  if [[ -f "$skill" ]] && LC_ALL=C grep -q '<!-- ztest:agent:v' "$skill"; then
+    ours=1
+  fi
+  if [[ -n "$backup" ]] && { [[ "$ours" -eq 1 ]] || [[ ! -e "$skill" ]]; }; then
+    mv -f "$backup" "$skill"
+    echo "  restored original $skill"
+  elif [[ "$ours" -eq 1 ]]; then
+    rm -f "$skill"
+    rmdir "$(dirname "$skill")" 2>/dev/null || true
+  fi
+}
+
 if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling ZenTest from $INSTALL_DIR ..."
   for tool in pytest uv vitest jest nextest cargo-nextest cargo go ruff ty oxlint; do
     restore_or_remove_shim "$tool"
   done
+  for skill in \
+    .claude/skills/zentest/SKILL.md \
+    .codex/skills/zentest/SKILL.md \
+    .cursor/skills/zentest/SKILL.md \
+    .grok/skills/zentest/SKILL.md \
+    .gemini/antigravity/skills/zentest/SKILL.md \
+    .config/opencode/skills/zentest/SKILL.md \
+    .config/ztest/aider/CONVENTIONS.zentest.md \
+    .raptor/skills/zentest/SKILL.md; do
+    restore_or_remove_skill "$skill"
+  done
   rm -f "$INSTALL_DIR/ztest"
-  rm -rf \
-    "$AGENT_HOME/.claude/skills/zentest" \
-    "$AGENT_HOME/.codex/skills/zentest" \
-    "$AGENT_HOME/.cursor/skills/zentest" \
-    "$AGENT_HOME/.grok/skills/zentest" \
-    "$AGENT_HOME/.gemini/antigravity/skills/zentest" \
-    "$AGENT_HOME/.config/opencode/skills/zentest" \
-    "$AGENT_HOME/.config/ztest/aider" \
-    "$AGENT_HOME/.raptor/skills/zentest"
   echo "ZenTest cleanly uninstalled."
   exit 0
 fi
@@ -140,16 +178,16 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 STAGE_BIN="$WORK_DIR/ztest"
 
+if [[ -z "$FROM_SOURCE" ]] && grep -q 'name = "zentest"' ./Cargo.toml 2>/dev/null; then
+  FROM_SOURCE="."
+fi
 if [[ -n "$FROM_SOURCE" ]]; then
   echo "Building ztest from source ($FROM_SOURCE) ..."
+  # Named explicitly, so a cargo config cannot send the build elsewhere and leave an old binary here.
+  BUILD_DIR="${CARGO_TARGET_DIR:-$FROM_SOURCE/target}"
   TMPDIR="$SCRATCH_BASE" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
-    cargo build --release --locked --manifest-path "$FROM_SOURCE/Cargo.toml"
-  cp -f "$FROM_SOURCE/target/release/ztest" "$STAGE_BIN"
-elif [[ -f "./Cargo.toml" ]] && grep -q 'name = "zentest"' "./Cargo.toml" 2>/dev/null; then
-  echo "Building ztest from current checkout ..."
-  TMPDIR="$SCRATCH_BASE" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
-    cargo build --release --locked
-  cp -f "./target/release/ztest" "$STAGE_BIN"
+    cargo build --release --locked --manifest-path "$FROM_SOURCE/Cargo.toml" --target-dir "$BUILD_DIR"
+  cp -f "$BUILD_DIR/release/ztest" "$STAGE_BIN"
 else
   OS="$(uname -s)"
   ARCH="$(uname -m)"
@@ -158,7 +196,12 @@ else
     Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-musl" ;;
     Darwin-arm64|Darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
     Darwin-x86_64)  TARGET="x86_64-apple-darwin" ;;
-    FreeBSD-amd64|FreeBSD-x86_64) TARGET="x86_64-unknown-freebsd" ;;
+    FreeBSD-*|OpenBSD-*|NetBSD-*|DragonFly-*)
+      echo "install.sh: there are no prebuilt $OS binaries. Build from source instead:" >&2
+      echo "  cargo install --locked --git https://github.com/${REPO_SLUG}" >&2
+      echo "or run this script with --from-source <checkout>." >&2
+      exit 1
+      ;;
     *)
       echo "install.sh: unsupported prebuilt platform $OS-$ARCH; pass --from-source <checkout> to build natively with cargo" >&2
       exit 1
@@ -195,23 +238,21 @@ cp -f "$STAGE_BIN" "$STAGE_DST"
 chmod 0755 "$STAGE_DST"
 mv -f "$STAGE_DST" "$INSTALL_DIR/ztest"
 
-# Written before the first `ztest` run below, which could otherwise start a background update.
+# Before any other `ztest` run, which could otherwise start a background update.
 if [[ "$AUTO_UPDATE" -eq 0 ]]; then
-  ZTEST_CONFIG="${XDG_CONFIG_HOME:-$AGENT_HOME/.config}/ztest"
-  mkdir -p "$ZTEST_CONFIG"
-  printf 'off\n' > "$ZTEST_CONFIG/autoupdate"
-  echo "Background auto-updates are off ($ZTEST_CONFIG/autoupdate)"
+  "$INSTALL_DIR/ztest" auto-update off
 fi
 
-AUDIT_ARGS=(--audit-agents --fix)
-if [[ "$WIRE_SHIMS" -eq 1 ]]; then
-  AUDIT_ARGS+=(--shims)
+if [[ "$BIN_ONLY" -eq 0 ]]; then
+  AUDIT_ARGS=(--audit-agents --fix)
+  if [[ "$WIRE_SHIMS" -eq 1 ]]; then
+    AUDIT_ARGS+=(--shims)
+  fi
+  if [[ "$WIRE_CARGO" -eq 1 ]]; then
+    AUDIT_ARGS+=(--cargo-shim)
+  fi
+  ZTEST_INSTALL_DIR="$INSTALL_DIR" ZTEST_AGENT_HOME="$AGENT_HOME" \
+    "$INSTALL_DIR/ztest" "${AUDIT_ARGS[@]}"
 fi
-if [[ "$WIRE_CARGO" -eq 1 ]]; then
-  AUDIT_ARGS+=(--cargo-shim)
-fi
-
-ZTEST_INSTALL_DIR="$INSTALL_DIR" ZTEST_AGENT_HOME="$AGENT_HOME" \
-  "$INSTALL_DIR/ztest" "${AUDIT_ARGS[@]}"
 
 echo "Installed ztest -> $INSTALL_DIR/ztest"

@@ -298,6 +298,9 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
                         | 0x00c36400
                         | 0x5346414f
                         | 0x73757245
+                        | 0x786f4256 // vboxsf
+                        | 0x0bd00bd0 // Lustre
+                        | 0x47504653 // GPFS (virtiofs reports the FUSE magic above)
                 )
         }
     }
@@ -321,9 +324,12 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
                 sfs.f_fstypename.len(),
             );
             let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
-            !["nfs", "smb", "cifs", "afp", "fuse", "osxfuse", "macfuse", "webdav"]
-                .iter()
-                .any(|p| name.starts_with(p.as_bytes()))
+            ![
+                "nfs", "smb", "cifs", "afp", "fuse", "osxfuse", "macfuse", "webdav", "virtiofs",
+                "vboxsf", "vboxvfs", "lustre", "gpfs",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p.as_bytes()))
         }
     }
     #[cfg(windows)]
@@ -494,6 +500,7 @@ pub(crate) fn atomic_write_public_file(target: &Path, tag: &str, payload: &[u8])
         return Err(io::Error::new(ErrorKind::InvalidInput, "missing parent dir"));
     };
     let stop_root = user_home_dir();
+    let mut via_symlink = false;
     for anc in parent.ancestors() {
         if anc.as_os_str().is_empty()
             || stop_root.as_deref() == Some(anc)
@@ -501,17 +508,27 @@ pub(crate) fn atomic_write_public_file(target: &Path, tag: &str, payload: &[u8])
         {
             break;
         }
-        if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "refusing symlinked parent directory",
-            ));
+        if let Ok(m) = fs::symlink_metadata(anc)
+            && m.file_type().is_symlink()
+        {
+            // Dotfile managers link `~/.claude` and friends; only the user's own links are trusted.
+            if !owned_by_us(&m) {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "refusing parent directory symlinked by another user",
+                ));
+            }
+            via_symlink = true;
         }
     }
     fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
-        return Err(io::Error::new(ErrorKind::PermissionDenied, "symlinked directory"));
+    // Write through the resolved folder, so a link swapped later cannot redirect the file.
+    let real_parent = if via_symlink { fs::canonicalize(parent)? } else { parent.to_path_buf() };
+    let real_meta = fs::symlink_metadata(&real_parent)?;
+    if real_meta.file_type().is_symlink() || (via_symlink && !owned_by_us(&real_meta)) {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted parent directory"));
     }
+    let target = &real_parent.join(target.file_name().ok_or(ErrorKind::InvalidInput)?);
     if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "refusing symlinked target file"));
     }
@@ -615,7 +632,31 @@ fn env_path(key: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn user_home_dir() -> Option<PathBuf> {
-    env_path("HOME").or_else(|| env_path("USERPROFILE")).filter(|p| p.is_absolute())
+    ["HOME", "USERPROFILE"].iter().find_map(|k| env_path(k).filter(|p| p.is_absolute()))
+}
+
+#[cfg(unix)]
+fn owned_by_us(m: &fs::Metadata) -> bool {
+    m.uid() == euid()
+}
+
+#[cfg(not(unix))]
+fn owned_by_us(_: &fs::Metadata) -> bool {
+    true
+}
+
+/// `~/.cache`, resolved once when the user made it a symlink (say, to a bigger disk).
+fn user_cache_home() -> Option<PathBuf> {
+    let dir = user_home_dir().filter(|p| is_safe_cache_path(p))?.join(".cache");
+    let Ok(link) = fs::symlink_metadata(&dir) else { return Some(dir) };
+    if !link.file_type().is_symlink() {
+        return Some(dir);
+    }
+    let real = strip_windows_verbatim(fs::canonicalize(&dir).ok()?);
+    let trusted = owned_by_us(&link)
+        && fs::metadata(&real).is_ok_and(|m| owned_by_us(&m))
+        && is_safe_cache_path(&real);
+    trusted.then_some(real)
 }
 
 pub(crate) fn user_config_dir() -> Option<PathBuf> {
@@ -684,22 +725,21 @@ fn resolved_cache_dirs() -> Option<&'static CacheDirs> {
         #[cfg(not(unix))]
         let check_owner = |p: PathBuf| -> Option<PathBuf> { Some(p) };
 
-        let base = if let Some(custom) =
-            env_path("ZTEST_CACHE_DIR").filter(|p| is_safe_cache_path(p))
-        {
-            check_owner(custom)?
-        } else if let Some(xdg) = env_path("XDG_CACHE_HOME").filter(|p| is_safe_cache_path(p)) {
-            check_owner(xdg.join("ztest"))?
-        } else {
-            #[cfg(windows)]
-            if let Some(la) = env_path("LOCALAPPDATA").filter(|p| p.is_absolute()) {
-                let base = la.join("ztest");
-                let v1 = base.join("v1");
-                let runs = base.join("runs");
-                return Some(CacheDirs { base, v1, runs });
-            }
-            check_owner(user_home_dir().filter(|p| is_safe_cache_path(p))?.join(".cache/ztest"))?
-        };
+        let base =
+            if let Some(custom) = env_path("ZTEST_CACHE_DIR").filter(|p| is_safe_cache_path(p)) {
+                check_owner(custom)?
+            } else if let Some(xdg) = env_path("XDG_CACHE_HOME").filter(|p| is_safe_cache_path(p)) {
+                check_owner(xdg.join("ztest"))?
+            } else {
+                #[cfg(windows)]
+                if let Some(la) = env_path("LOCALAPPDATA").filter(|p| p.is_absolute()) {
+                    let base = la.join("ztest");
+                    let v1 = base.join("v1");
+                    let runs = base.join("runs");
+                    return Some(CacheDirs { base, v1, runs });
+                }
+                check_owner(user_cache_home()?.join("ztest"))?
+            };
         let v1 = base.join("v1");
         let runs = base.join("runs");
         Some(CacheDirs { base, v1, runs })

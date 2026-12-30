@@ -344,17 +344,25 @@ impl LanguageParser for GoParser {
 
         // Package summary lines (strictly unindented so `t.Log("PASS")` never collides!):
         // `ok  	example.com/pkg	0.012s`, `?   	example.com/cmd	[no test files]`, `FAIL	example.com/pkg	0.014s`
+        // Never discard active slots on `ok` or `?`: under `go test ./... -v` with `-p > 1`,
+        // another package's tests are still buffered in flight; passing `-v` tests discard on `--- PASS:`.
         if line.starts_with("ok  \t") || line.starts_with("ok \t") {
             self.in_post_fail_detail = false;
             self.in_panic_or_build_err = false;
-            self.discard_all_active(acc);
             acc.go_pkgs_passed += 1;
             acc.folded_lines += 1;
             acc.saw_structured_summary = true;
             return;
         }
+        if line.starts_with("?   \t") {
+            self.in_post_fail_detail = false;
+            self.in_panic_or_build_err = false;
+            acc.folded_lines += 1;
+            acc.saw_structured_summary = true;
+            return;
+        }
         // Bare `PASS` is the suite verdict only when no test is running or paused; otherwise a test printed it.
-        if line.starts_with("?   \t") || (line == "PASS" && self.by_name.is_empty()) {
+        if line == "PASS" && self.by_name.is_empty() {
             self.in_post_fail_detail = false;
             self.in_panic_or_build_err = false;
             self.discard_all_active(acc);
@@ -419,7 +427,9 @@ impl LanguageParser for GoParser {
         if self.kind == RunnerKind::GoCheck {
             acc.saw_structured_summary = true;
         }
-        if exit_code != 0 {
+        if exit_code == 0 {
+            self.discard_all_active(acc);
+        } else {
             self.flush_all_active_as_failed(acc);
         }
         acc.flush_stack();

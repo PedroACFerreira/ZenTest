@@ -1,5 +1,6 @@
-//! Swarm singleflight execution coalescer (V3 — zero-spin kernel `flock`, zero-follower-walk,
-//! Windows/macOS/Linux lock-identity verification, and session/IDE/thread-budget-invariant 128-bit identity).
+//! Swarm singleflight execution coalescer (V3 — zero-spin kernel `flock`, whole-worktree stamps checked
+//! by leader and follower, Windows/macOS/Linux lock-identity verification, and a session/IDE-invariant
+//! 128-bit command identity).
 
 use std::{
     env,
@@ -14,6 +15,7 @@ use crate::{
     auth::{
         CommutativeHash128, fast_hash64_seeded, fast_hash128, sign_domain_body, verify_domain_body,
     },
+    cache::WorkspaceIdentity,
     guard::{
         orphan::{received_signal, stdout_pipe_reader_closed},
         slots::RIGHT_SIZED_THREAD_ENVS,
@@ -164,7 +166,7 @@ pub(crate) fn acquire_singleflight(
         let Some(pre_stamp) = compute_worktree_stamp(eff_cwd) else {
             return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
         };
-        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, Some(pre_stamp), true) {
+        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, pre_stamp) {
             crate::stats::record_singleflight_follower(hit.leader_duration_ms);
             return SingleflightAcquire::Coalesced(hit);
         }
@@ -195,23 +197,24 @@ pub(crate) fn acquire_singleflight(
         }
         drop(want_guard);
 
-        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, None, false) {
+        // Stamped after the wait: the result counts only if it was measured on the tree as it is now.
+        let Some(my_stamp) = compute_worktree_stamp(eff_cwd) else {
+            return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
+        };
+        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, my_stamp) {
             let saved_ms = hit.leader_duration_ms.max(wait_started.elapsed().as_millis() as u64);
             crate::stats::record_singleflight_follower(saved_ms);
             return SingleflightAcquire::Coalesced(hit);
         }
 
         if let Some(lock_file) = try_lock_live_path(&lock_path) {
-            let Some(pre_stamp) = compute_worktree_stamp(eff_cwd) else {
-                return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
-            };
             return SingleflightAcquire::Leader(SingleflightLeader {
                 lock_file: Some(lock_file),
                 want_path: Some(want_path),
                 flight_path: Some(flight_path),
                 cwd: eff_cwd.map(Path::to_path_buf),
                 started_mono: monotonic_nanos(),
-                pre_stamp: Some(pre_stamp),
+                pre_stamp: Some(my_stamp),
             });
         }
     }
@@ -451,35 +454,54 @@ const EPHEMERAL_PREFIXES: &[&[u8]] = &[
     b"DBUS_SESSION_",
 ];
 
+/// Settings that change what a test run does: serial or parallel tests, and sandbox limits.
+const RESULT_AFFECTING_EXACT: &[&[u8]] =
+    &[b"RUST_TEST_THREADS", b"NEXTEST_TEST_THREADS", b"PYTEST_XDIST_AUTO_NUM_WORKERS"];
+const RESULT_AFFECTING_PREFIXES: &[&[u8]] = &[b"SANDBOX", b"CODEX_SANDBOX", b"CURSOR_SANDBOX"];
+
 #[inline]
 fn is_ephemeral_agent_or_tty_env(kb: &[u8]) -> bool {
+    if RESULT_AFFECTING_EXACT.contains(&kb)
+        || RESULT_AFFECTING_PREFIXES.iter().any(|p| kb.starts_with(p))
+    {
+        return false;
+    }
     RIGHT_SIZED_THREAD_ENVS.contains(&kb)
         || EPHEMERAL_EXACT.contains(&kb)
         || EPHEMERAL_PREFIXES.iter().any(|p| kb.starts_with(p))
 }
 
-const STAMP_SKIP_DIRS: &[&[u8]] = &[
+/// Tool state that is never source, wherever it appears.
+const STAMP_SKIP_ALWAYS: &[&[u8]] = &[
     b".git",
-    b"target",
     b"node_modules",
-    b".venv",
-    b"venv",
     b"__pycache__",
     b".pytest_cache",
     b".mypy_cache",
     b".ruff_cache",
     b".next",
     b".turbo",
-    b"dist",
-    b"coverage",
 ];
 
+/// Usually build output, but also plausible source folder names (`src/target`, `src/build`).
+const STAMP_SKIP_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"venv", b".venv"];
+
+fn is_skipped_dir(ent: &fs::DirEntry, name: &[u8], at_root: bool) -> bool {
+    STAMP_SKIP_ALWAYS.contains(&name)
+        || (STAMP_SKIP_DIRS.contains(&name)
+            && (at_root
+                || ["CACHEDIR.TAG", "pyvenv.cfg"].iter().any(|tag| ent.path().join(tag).exists())))
+}
+
+/// Hashes file metadata across the whole worktree, not just `cwd`: a test in one workspace crate
+/// depends on its siblings.
 fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
-    let root = match cwd {
-        Some(p) => p.to_path_buf(),
-        None => env::current_dir().ok()?,
+    let root = match WorkspaceIdentity::resolve(cwd) {
+        Some(ws) => ws.worktree_root,
+        None => cwd.map(Path::to_path_buf).or_else(|| env::current_dir().ok())?,
     };
     let mut stack = vec![(root, 0u64)];
+    let mut at_root = true;
     let mut acc = CommutativeHash128::default();
     let mut file_count = 0usize;
 
@@ -493,11 +515,11 @@ fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
             let Ok(ent) = ent else { continue };
             let name = ent.file_name();
             let nb = name.as_encoded_bytes();
-            if STAMP_SKIP_DIRS.contains(&nb) {
-                continue;
-            }
             let Ok(ft) = ent.file_type() else { continue };
             if ft.is_dir() {
+                if is_skipped_dir(&ent, nb, at_root) {
+                    continue;
+                }
                 stack.push((
                     ent.path(),
                     fast_hash64_seeded(nb, parent_hash ^ 0x4449_525f_5341_4c54),
@@ -537,6 +559,7 @@ fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
                 acc.insert_fs_entry(parent_hash, nb, kind_tag, lmeta.len(), t_a, t_b);
             }
         }
+        at_root = false;
     }
     let h128 = acc.finish(0x5754_5354_414d_5033 ^ (file_count as u64));
     let (lo, hi) = (h128 as u64, (h128 >> 64) as u64);
@@ -578,12 +601,7 @@ fn write_signed_flight(
     let _ = atomic_write_private(path, "flt", &full);
 }
 
-fn read_fresh_flight(
-    path: &Path,
-    arrival_mono: u64,
-    caller_stamp: Option<u64>,
-    require_stamp_match: bool,
-) -> Option<CoalescedResult> {
+fn read_fresh_flight(path: &Path, arrival_mono: u64, caller_stamp: u64) -> Option<CoalescedResult> {
     let (mut f, meta) = open_private_ro_meta(path)?;
     if !(46..=(MAX_COALESCED_OUTPUT_BYTES as u64 + 256 * 1024)).contains(&meta.len()) {
         return None;
@@ -610,11 +628,8 @@ fn read_fresh_flight(
     }
     let arrived_during_leader =
         arrival_mono <= completed && now.saturating_sub(completed) <= 10_000_000_000;
-    let within_burst_window =
-        require_stamp_match && now.saturating_sub(completed) <= FRESH_REUSE_WINDOW_NS;
-    if (!arrived_during_leader && !within_burst_window)
-        || (require_stamp_match && caller_stamp != Some(leader_stamp))
-    {
+    let within_burst_window = now.saturating_sub(completed) <= FRESH_REUSE_WINDOW_NS;
+    if (!arrived_during_leader && !within_burst_window) || caller_stamp != leader_stamp {
         return None;
     }
 

@@ -47,12 +47,14 @@ const MAX_RUNS_RING_BYTES: u64 = 512 * 1024 * 1024;
 const RUNS_TTL_SECS: u64 = 24 * 3600;
 const MAX_PARTIAL_LINE_BYTES: usize = 256 * 1024;
 const MAX_DIAG_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-const CRASH_TAIL_RING_LINES: usize = 64;
-const CRASH_TAIL_MAX_BYTES: usize = 128 * 1024;
+const OVERFLOW_ANCHORS_MAX_BYTES: usize = 64 * 1024;
+const CRASH_TAIL_RING_LINES: usize = 256;
+const CRASH_TAIL_MAX_BYTES: usize = 256 * 1024;
 const PASSTHROUGH_HEAD_MAX_LINES: usize = 2_048;
 const PASSTHROUGH_HEAD_MAX_BYTES: usize = 512 * 1024;
 const PASSTHROUGH_TAIL_MAX_LINES: usize = 1_024;
 const PASSTHROUGH_TAIL_MAX_BYTES: usize = 256 * 1024;
+const GENERIC_MID_FAILURES_MAX_BYTES: usize = 256 * 1024;
 
 static RUN_SEQ: AtomicU16 = AtomicU16::new(1);
 
@@ -96,11 +98,16 @@ pub(crate) struct DistillAccumulator {
     pub stack: StackCondenser,
     pub crash_tail: VecDeque<String>,
     pub crash_tail_bytes: usize,
+    pub overflow_anchors: VecDeque<String>,
+    pub overflow_anchors_bytes: usize,
     pub passthrough_head: Vec<String>,
     pub passthrough_head_bytes: usize,
     pub passthrough_tail: VecDeque<String>,
     pub passthrough_tail_bytes: usize,
     pub passthrough_omitted: usize,
+    pub generic_mid_failures: Vec<String>,
+    pub generic_mid_bytes: usize,
+    pub generic_mid_ctx_rem: u8,
     pub saw_structured_summary: bool,
 }
 
@@ -133,6 +140,9 @@ impl DistillAccumulator {
                     "... [diagnostic buffer cap reached; inspect full raw log via `ztest log`]\n",
                 );
                 self.diag_line_count += 1;
+                if is_overflow_anchor(line) {
+                    self.push_overflow_anchor(line);
+                }
             }
         } else {
             if !self.diag_capped {
@@ -142,7 +152,40 @@ impl DistillAccumulator {
                 );
                 self.diag_line_count += 1;
             }
+            if is_overflow_anchor(line) {
+                self.push_overflow_anchor(line);
+            }
             self.note_non_passing_tail(line);
+        }
+    }
+
+    #[cold]
+    fn push_overflow_anchor(&mut self, line: &str) {
+        let capped = if line.len() > 8_192 {
+            let mut end = 8_192;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        } else {
+            line
+        };
+        let incoming_primary = is_primary_overflow_anchor(capped);
+        while self.overflow_anchors_bytes + capped.len() > OVERFLOW_ANCHORS_MAX_BYTES
+            && !self.overflow_anchors.is_empty()
+        {
+            if !incoming_primary
+                && self.overflow_anchors.front().is_some_and(|f| is_primary_overflow_anchor(f))
+            {
+                return;
+            }
+            if let Some(old) = self.overflow_anchors.pop_front() {
+                self.overflow_anchors_bytes = self.overflow_anchors_bytes.saturating_sub(old.len());
+            }
+        }
+        if self.overflow_anchors_bytes + capped.len() <= OVERFLOW_ANCHORS_MAX_BYTES {
+            self.overflow_anchors_bytes += capped.len();
+            self.overflow_anchors.push_back(capped.to_string());
         }
     }
 
@@ -262,6 +305,7 @@ impl DistillAccumulator {
             while let Some(old) = self.passthrough_tail.pop_front() {
                 self.passthrough_tail_bytes = self.passthrough_tail_bytes.saturating_sub(old.len());
                 self.passthrough_omitted += 1;
+                self.note_evicted_generic_mid(&old);
             }
             self.passthrough_tail_bytes += slice.len();
             self.passthrough_tail.push_back(slice.to_string());
@@ -275,6 +319,7 @@ impl DistillAccumulator {
                 self.passthrough_tail_bytes =
                     self.passthrough_tail_bytes.saturating_sub(recycled.len());
                 self.passthrough_omitted += 1;
+                self.note_evicted_generic_mid(&recycled);
                 if self.passthrough_tail.len() < PASSTHROUGH_TAIL_MAX_LINES
                     && self.passthrough_tail_bytes + line.len() <= PASSTHROUGH_TAIL_MAX_BYTES
                 {
@@ -292,6 +337,75 @@ impl DistillAccumulator {
         self.passthrough_tail_bytes += line.len();
         self.passthrough_tail.push_back(line.to_string());
     }
+
+    fn note_evicted_generic_mid(&mut self, line: &str) {
+        let trimmed = line.trim_ascii();
+        if is_generic_failure_marker(trimmed) {
+            self.generic_mid_ctx_rem = 6;
+        } else if self.generic_mid_ctx_rem > 0 {
+            self.generic_mid_ctx_rem -= 1;
+        } else {
+            return;
+        }
+        if self.generic_mid_bytes + line.len() <= GENERIC_MID_FAILURES_MAX_BYTES {
+            self.generic_mid_bytes += line.len();
+            self.generic_mid_failures.push(line.to_string());
+        }
+    }
+}
+
+#[inline]
+fn is_overflow_anchor(line: &str) -> bool {
+    let t = line.trim_ascii_start();
+    t.starts_with("E   ")
+        || t.starts_with("--- FAIL:")
+        || t.starts_with("FAILED ")
+        || t.starts_with("ERROR ")
+        || t.starts_with("error[")
+        || t.starts_with("error:")
+        || t.starts_with("panic:")
+        || t.starts_with("fatal error:")
+        || t.contains("AssertionError")
+        || t.contains("panicked at ")
+}
+
+#[inline]
+fn is_primary_overflow_anchor(line: &str) -> bool {
+    let t = line.trim_ascii_start();
+    t.starts_with("--- FAIL:")
+        || t.starts_with("FAILED ")
+        || t.starts_with("ERROR ")
+        || t.starts_with("error[")
+        || t.starts_with("panic:")
+        || t.starts_with("fatal error:")
+        || t.contains("AssertionError")
+        || t.contains("panicked at ")
+}
+
+#[inline]
+fn is_generic_failure_marker(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.starts_with("(pass) ")
+        || trimmed.starts_with("✓ ")
+        || trimmed.starts_with("√ ")
+        || trimmed.starts_with("PASS ")
+    {
+        return false;
+    }
+    trimmed.contains("FAIL")
+        || trimmed.contains("(fail)")
+        || trimmed.contains("ERROR")
+        || trimmed.contains("error:")
+        || trimmed.contains("Error:")
+        || trimmed.contains("error[")
+        || trimmed.contains("AssertionError")
+        || trimmed.contains("Expected:")
+        || trimmed.contains("panicked at")
+        || trimmed.contains("Traceback (most recent call last)")
+        || trimmed.starts_with("not ok ")
+        || trimmed.starts_with("✗ ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ")
 }
 
 /// Deduplicates identical warning messages (`[x47] DeprecationWarning: ...`) with an O(1) pre-hash
@@ -556,11 +670,25 @@ impl LanguageParser for GenericParser {
                 acc.push_diag(&l);
             }
             if acc.passthrough_omitted > 0 {
-                acc.push_diag(&format!(
-                    "... [{} intermediate lines omitted; see raw log]",
-                    acc.passthrough_omitted
-                ));
-                acc.folded_lines += acc.passthrough_omitted;
+                let mid = std::mem::take(&mut acc.generic_mid_failures);
+                let omitted_rest = acc.passthrough_omitted.saturating_sub(mid.len());
+                if !mid.is_empty() {
+                    acc.push_diag(&format!(
+                        "... [{} intermediate lines omitted; {} failure/context lines preserved]",
+                        omitted_rest,
+                        mid.len()
+                    ));
+                    for ml in mid {
+                        acc.push_diag(&ml);
+                    }
+                }
+                if omitted_rest > 0 {
+                    acc.push_diag(&format!(
+                        "... [{} intermediate lines omitted; see raw log]",
+                        omitted_rest
+                    ));
+                    acc.folded_lines += omitted_rest;
+                }
             }
             for l in std::mem::take(&mut acc.passthrough_tail) {
                 acc.push_diag(&l);
@@ -928,7 +1056,7 @@ fn run_distilled_command_inner(
     let f0 = Instant::now();
     let finalized_log = spill.and_then(|s| s.finalize(cwd));
     let run_id = finalized_log.as_ref().map(|(id, _)| id.clone());
-    let base_lbl = kind.label(tool_label);
+    let base_lbl = kind.label_for_invocation(tool_label, args);
     let owned_lbl;
     let full_lbl: &str = match header_note {
         Some(n) if !n.is_empty() => {
@@ -1137,6 +1265,14 @@ impl StreamDistillEngine {
 
         let mut out = std::mem::take(&mut self.acc.diag_buf);
         out.reserve(512);
+
+        for l in &self.acc.overflow_anchors {
+            let lh = fast_hash64(l.as_bytes());
+            if self.acc.diag_line_hashes.insert(lh) {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
 
         for l in &self.acc.crash_tail {
             let lh = fast_hash64(l.as_bytes());

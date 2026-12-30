@@ -188,6 +188,10 @@ jobs:
           if grep -q "[^[:space:]]" RELEASE_NOTES.md; then
             NOTES_ARGS=(--notes-file RELEASE_NOTES.md)
           fi
+          # A tag such as v0.2.0-rc.1 must never become "latest", which the auto-updater follows.
+          case "$GITHUB_REF_NAME" in
+            *-*) NOTES_ARGS+=(--prerelease) ;;
+          esac
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "ZenTest $GITHUB_REF_NAME" \

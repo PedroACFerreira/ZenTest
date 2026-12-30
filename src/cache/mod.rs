@@ -9,14 +9,16 @@ use std::{
 };
 
 use crate::{
-    auth::{fast_hash64, sign_domain_body, verify_domain_body},
+    auth::{fast_hash64, fast_hash64_seeded, sign_domain_body, verify_domain_body},
     sys::{
         atomic_write_private, cache_v1_dir_ref, ensure_private_dir_cached, open_private_ro_meta,
         open_private_rw, runs_dir_ref, try_lock_bounded,
     },
 };
 
-const FORMAT_VERSION: u8 = 2;
+/// Bumped whenever a stored blob's layout OR meaning changes: import lists written by an older
+/// extractor and check passes earned under a weaker stamp must never be served again.
+const FORMAT_VERSION: u8 = 3;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceIdentity {
@@ -44,9 +46,16 @@ impl WorkspaceIdentity {
         };
 
         if let Some((wt_root, common_dir)) = resolve_git_dirs_fast(&canon_cwd) {
-            let wt_id = format!("{:016x}", fast_hash64(wt_root.as_os_str().as_encoded_bytes()));
-            let common_id =
-                format!("{:016x}", fast_hash64(common_dir.as_os_str().as_encoded_bytes()));
+            let common_id = path_id(&common_dir);
+            // The checkout's birth is part of its identity, so a different repository (or a
+            // re-added worktree) at the same path never inherits the old one's failed tests.
+            let wt_id = format!(
+                "{:016x}",
+                fast_hash64_seeded(
+                    format!("{}|{common_id}", path_id(&wt_root)).as_bytes(),
+                    checkout_birth_id(&wt_root),
+                )
+            );
             return Some(Self {
                 worktree_root: wt_root,
                 worktree_id: wt_id,
@@ -55,7 +64,7 @@ impl WorkspaceIdentity {
             });
         }
 
-        let wt_id = format!("{:016x}", fast_hash64(canon_cwd.as_os_str().as_encoded_bytes()));
+        let wt_id = path_id(&canon_cwd);
         Some(Self {
             worktree_root: canon_cwd,
             worktree_id: wt_id.clone(),
@@ -63,6 +72,40 @@ impl WorkspaceIdentity {
             is_git: false,
         })
     }
+}
+
+/// Hashes a path so every spelling of one Windows folder (`C:\Repo`, `c:/Repo`) gets the same ID.
+fn path_id(p: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let mut s = p.to_string_lossy().replace('\\', "/");
+        if s.as_bytes().get(1) == Some(&b':')
+            && let Some(drive) = s.get_mut(..1)
+        {
+            drive.make_ascii_lowercase();
+        }
+        format!("{:016x}", fast_hash64(s.as_bytes()))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{:016x}", fast_hash64(p.as_os_str().as_encoded_bytes()))
+    }
+}
+
+/// When the checkout's own `.git` entry was created (or its inode where the filesystem has no
+/// birth time). Stable for the life of a clone or worktree, and never shared by its replacement.
+fn checkout_birth_id(wt_root: &Path) -> u64 {
+    let dot_git = wt_root.join(".git");
+    let born = fs::symlink_metadata(&dot_git)
+        .and_then(|m| m.created())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64);
+    // NTFS hands a deleted folder's creation time to a quick same-named replacement.
+    let need_file_id = cfg!(windows) || born.is_none();
+    let file_id =
+        if need_file_id { crate::sys::path_unique_id(&dot_git).map_or(0, |(_, i)| i) } else { 0 };
+    born.unwrap_or(0) ^ file_id.rotate_left(32)
 }
 
 /// Resolves `(project_key_hash, project_label)` once per process, rolling linked Git worktrees
@@ -287,7 +330,13 @@ fn resolve_git_dirs_fast(canon_start: &Path) -> Option<(PathBuf, PathBuf)> {
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
             let wt_root = cur.to_path_buf();
             if meta.is_dir() {
-                return Some((wt_root, dot_git));
+                // A stray or backup `.git` folder is not a repository, so keep looking upwards.
+                // (`HEAD` may be a dangling symlink in an old repository with no commits yet.)
+                if dot_git.join("HEAD").is_file() || dot_git.join("HEAD").is_symlink() {
+                    return Some((wt_root, dot_git));
+                }
+                cur = cur.parent()?;
+                continue;
             }
             if meta.is_file()
                 && let Ok(txt) = fs::read_to_string(&dot_git)
@@ -331,6 +380,11 @@ fn git_lockfree_cmd(cwd: &Path) -> Command {
         .current_dir(cwd)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // The folder decides the repository; an inherited override would describe another one.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     c
@@ -345,30 +399,40 @@ pub(crate) enum GitChanges {
 
 pub(crate) fn current_git_changes(worktree_root: &Path) -> GitChanges {
     match dirty_worktree_changes(worktree_root) {
-        GitChanges::Clean => {
-            if let Ok(diff_out) = git_lockfree_cmd(worktree_root)
-                .args(["diff", "--name-only", "-z", "HEAD~1..HEAD"])
-                .output()
-                && diff_out.status.success()
-            {
-                let Some(mut paths) = diff_out
-                    .stdout
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| std::str::from_utf8(s).ok().map(str::to_string))
-                    .collect::<Option<Vec<String>>>()
-                else {
-                    return GitChanges::ForceFullSuite;
-                };
-                if !paths.is_empty() {
-                    paths.sort_unstable();
-                    paths.dedup();
-                    return GitChanges::Changed(paths);
-                }
-            }
-            GitChanges::Clean
-        }
+        GitChanges::Clean => head_last_commit_changes(worktree_root),
         other => other,
+    }
+}
+
+/// Files changed by the last commit (`HEAD~1..HEAD`). `Clean` when `HEAD` is the first commit.
+pub(crate) fn head_last_commit_changes(worktree_root: &Path) -> GitChanges {
+    // `--no-renames` lists a moved file under its old name too: whatever imported that is affected.
+    let Ok(out) = git_lockfree_cmd(worktree_root)
+        .args(["diff", "--name-only", "--no-renames", "-z", "HEAD~1..HEAD"])
+        .output()
+    else {
+        return GitChanges::ForceFullSuite;
+    };
+    if !out.status.success() {
+        // A shallow clone (typical CI checkout) hides the parent commit, so its diff is unknown.
+        let is_shallow = resolve_git_dirs_fast(worktree_root)
+            .is_some_and(|(_, common)| common.join("shallow").is_file());
+        return if is_shallow { GitChanges::ForceFullSuite } else { GitChanges::Clean };
+    }
+    let paths: Option<Vec<String>> = out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+        .collect();
+    match paths {
+        None => GitChanges::ForceFullSuite,
+        Some(p) if p.is_empty() => GitChanges::Clean,
+        Some(mut p) => {
+            p.sort_unstable();
+            p.dedup();
+            GitChanges::Changed(p)
+        }
     }
 }
 
@@ -862,25 +926,46 @@ fn load_cofail_map(p: &Path) -> HashMap<String, HashMap<String, u32>> {
 // 5. Worktree-Local Last-Failed State (`state/<worktree_id>.ztfail`)
 // -------------------------------------------------------------------------
 
-#[derive(Default)]
+/// Failed tests of one runner. A polyglot repository keeps one entry per language, so a passing
+/// `pytest` run never forgets a failing `cargo test`.
 pub(crate) struct LastFailedState {
     pub runner_tag: String,
     pub targets: Vec<String>,
 }
 
-pub(crate) fn load_last_failed(worktree_id: &str) -> Option<LastFailedState> {
-    let p = sub_cache_path_ro("state", worktree_id, "ztfail")?;
-    with_verified_blob(&p, *b"ZTFAIL02", |r| {
-        let runner_tag = r.str()?;
-        let count = r.u32().filter(|&c| c <= 16_384)? as usize;
-        let mut targets = Vec::with_capacity(count);
-        for _ in 0..count {
-            targets.push(r.str()?);
-        }
-        Some(LastFailedState { runner_tag, targets })
-    })
+/// Runners that replace each other for one language share an entry (`cargo test` and `nextest`).
+pub(crate) fn runner_ecosystem(runner_tag: &str) -> &str {
+    match runner_tag {
+        "pytest" | "unittest" => "python",
+        "vitest" | "jest" => "js",
+        t if t.starts_with("cargo") => "rust",
+        t => t,
+    }
 }
 
+pub(crate) fn load_last_failed(worktree_id: &str) -> Vec<LastFailedState> {
+    sub_cache_path_ro("state", worktree_id, "ztfail")
+        .map_or_else(Vec::new, |p| load_ztfail_entries(&p))
+}
+
+fn load_ztfail_entries(p: &Path) -> Vec<LastFailedState> {
+    with_verified_blob(p, *b"ZTFAIL02", |r| {
+        let mut entries = Vec::new();
+        for _ in 0..r.u8()? {
+            let runner_tag = r.str()?;
+            let count = r.u32().filter(|&c| c <= 16_384)? as usize;
+            let mut targets = Vec::with_capacity(count);
+            for _ in 0..count {
+                targets.push(r.str()?);
+            }
+            entries.push(LastFailedState { runner_tag, targets });
+        }
+        Some(entries)
+    })
+    .unwrap_or_default()
+}
+
+/// Replaces the entry of `runner_tag`'s language; empty `targets` clears it.
 pub(crate) fn save_last_failed(worktree_id: &str, runner_tag: &str, targets: &[String]) {
     if targets.is_empty() {
         let Some(ro_p) = sub_cache_path_ro("state", worktree_id, "ztfail") else { return };
@@ -889,15 +974,25 @@ pub(crate) fn save_last_failed(worktree_id: &str, runner_tag: &str, targets: &[S
         }
     }
     with_locked_cache_rw("state", worktree_id, "ztfail", true, |p| {
-        if targets.is_empty() {
+        let mut entries = load_ztfail_entries(p);
+        entries.retain(|e| runner_ecosystem(&e.runner_tag) != runner_ecosystem(runner_tag));
+        if !targets.is_empty() {
+            let (runner_tag, targets) = (runner_tag.to_string(), targets.to_vec());
+            entries.push(LastFailedState { runner_tag, targets });
+        }
+        if entries.is_empty() {
             let _ = fs::remove_file(p);
             return;
         }
+        entries.drain(..entries.len().saturating_sub(usize::from(u8::MAX)));
         write_signed_blob(p, *b"ZTFAIL02", targets.len() * 32 + 32, |buf| {
-            write_str(buf, runner_tag);
-            buf.extend_from_slice(&(targets.len() as u32).to_le_bytes());
-            for t in targets {
-                write_str(buf, t);
+            buf.push(entries.len() as u8);
+            for e in &entries {
+                write_str(buf, &e.runner_tag);
+                buf.extend_from_slice(&(e.targets.len() as u32).to_le_bytes());
+                for t in &e.targets {
+                    write_str(buf, t);
+                }
             }
         });
     });

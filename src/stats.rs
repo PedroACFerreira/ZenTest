@@ -255,19 +255,19 @@ fn encode_stats(cur: &StatsSnapshot) -> [u8; STATS_LEN] {
             continue;
         }
         let start = (p.key_hash as usize) % PROJ_SLOTS;
-        for step in 0..PROJ_PROBES {
-            let slot = (start + step) % PROJ_SLOTS;
-            let base = WORD_PROJECTS_BASE + slot * 8;
-            if words[base] == 0 || words[base] == p.key_hash {
-                words[base] = p.key_hash;
-                words[base + 1] = words[base + 1].saturating_add(p.runs);
-                words[base + 2] = words[base + 2].saturating_add(p.shim_runs);
-                words[base + 3] = words[base + 3].saturating_add(p.saved_bytes);
-                let nw = pack_name_words(&p.name);
-                words[base + 4..base + 8].copy_from_slice(&nw);
-                break;
-            }
-        }
+        let free = (0..PROJ_PROBES)
+            .map(|step| WORD_PROJECTS_BASE + (start + step) % PROJ_SLOTS * 8)
+            .find(|&base| words[base] == 0 || words[base] == p.key_hash);
+        let Some(base) = free else {
+            words[WORD_OVERFLOW_RUNS] = words[WORD_OVERFLOW_RUNS].saturating_add(p.runs);
+            words[WORD_OVERFLOW_SAVED] = words[WORD_OVERFLOW_SAVED].saturating_add(p.saved_bytes);
+            continue;
+        };
+        words[base] = p.key_hash;
+        words[base + 1] = words[base + 1].saturating_add(p.runs);
+        words[base + 2] = words[base + 2].saturating_add(p.shim_runs);
+        words[base + 3] = words[base + 3].saturating_add(p.saved_bytes);
+        words[base + 4..base + 8].copy_from_slice(&pack_name_words(&p.name));
     }
     let mut out = [0u8; STATS_LEN];
     for (i, &w) in words.iter().enumerate() {
@@ -512,7 +512,10 @@ pub(crate) fn flush_pending_stats() {
         return;
     }
 
-    let _ = mutate_stats_locked(false, |s| {
+    let _ = rewrite_stats_locked(|s| {
+        if !s.enabled {
+            return;
+        }
         for (slot, &d) in s.c.iter_mut().zip(&deltas) {
             *slot = slot.saturating_add(d);
         }
@@ -564,6 +567,11 @@ fn with_shared_stats_words<R>(
             return None;
         }
         let res = f(core::slice::from_raw_parts(ptr.cast::<AtomicU64>(), STATS_WORDS));
+        // No unified buffer cache: without this, `pread` and other processes could see old counters.
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+        if writable {
+            let _ = libc::msync(ptr, STATS_LEN, libc::MS_SYNC);
+        }
         let _ = libc::munmap(ptr, STATS_LEN);
         Some(res)
     }
@@ -634,26 +642,42 @@ fn load_stats() -> StatsSnapshot {
     decode_stats_file(&f)
 }
 
-fn mutate_stats_locked<F: FnOnce(&mut StatsSnapshot)>(force_write: bool, f: F) -> bool {
-    if !force_write && env::var_os("ZTEST_NO_STATS").is_some() {
-        return false;
+/// Opens `stats.bin` under the exclusive lock that every whole-file rewrite holds.
+fn open_stats_locked() -> Option<(File, PathBuf, File)> {
+    let v1 = cache_v1_dir_ref()?;
+    let lock = open_private_rw(&v1.join("stats.lock"), false).ok()?;
+    if !try_lock_bounded(&lock, Duration::from_secs(2)) {
+        return None;
     }
-    let Some(v1) = cache_v1_dir_ref() else { return false };
-    let (p, lp) = (v1.join("stats.bin"), v1.join("stats.lock"));
-    let Ok(lock_file) = open_private_rw(&lp, false) else { return false };
-    if !try_lock_bounded(&lock_file, Duration::from_secs(2)) {
-        return false;
-    }
-    let Ok(file) = open_private_rw(&p, false) else { return false };
-    let mut cur = decode_stats_file(&file);
-    if !force_write && !cur.enabled {
-        return false;
-    }
+    let path = v1.join("stats.bin");
+    Some((open_private_rw(&path, false).ok()?, path, lock))
+}
+
+fn rewrite_stats(file: &File, f: impl FnOnce(&mut StatsSnapshot)) -> bool {
+    let mut cur = decode_stats_file(file);
     f(&mut cur);
-    let ok = write_all_at_file(&file, &encode_stats(&cur), 0).is_ok();
-    drop(file);
-    drop(lock_file);
-    ok
+    write_all_at_file(file, &encode_stats(&cur), 0).is_ok()
+}
+
+fn rewrite_stats_locked(f: impl FnOnce(&mut StatsSnapshot)) -> bool {
+    open_stats_locked().is_some_and(|(file, _, _lock)| rewrite_stats(&file, f))
+}
+
+/// Applies a settings change through the shared atomics when the file can be mapped, because runs
+/// record there without the lock and a whole-file rewrite would undo theirs.
+fn change_stats(
+    on_words: impl FnOnce(&[AtomicU64]),
+    on_snapshot: impl FnOnce(&mut StatsSnapshot),
+) -> bool {
+    let Some((file, path, _lock)) = open_stats_locked() else { return false };
+    let mut magic = [0u8; 8];
+    let mapped = cfg!(target_endian = "little")
+        && file.metadata().is_ok_and(|m| m.len() >= STATS_LEN as u64)
+        && read_exact_at_file(&file, &mut magic, 0).is_ok()
+        && &magic == STATS_MAGIC
+        && is_local_mmap_safe_fs(&file, &path)
+        && with_shared_stats_words(&file, true, on_words).is_some();
+    mapped || rewrite_stats(&file, on_snapshot)
 }
 
 #[cold]
@@ -661,7 +685,7 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
     flush_pending_stats();
     match cmd {
         StatsCmd::Enable => {
-            if !mutate_stats_locked(true, |s| s.enabled = true) {
+            if !change_stats(|w| w[1].store(1, Ordering::Release), |s| s.enabled = true) {
                 let _ = writeln!(std::io::stderr(), "ztest stats: failed writing stats.bin");
                 return 1;
             }
@@ -669,7 +693,7 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             0
         }
         StatsCmd::Disable => {
-            if !mutate_stats_locked(true, |s| s.enabled = false) {
+            if !change_stats(|w| w[1].store(0, Ordering::Release), |s| s.enabled = false) {
                 let _ = writeln!(std::io::stderr(), "ztest stats: failed updating stats.bin");
                 return 1;
             }
@@ -677,10 +701,12 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             0
         }
         StatsCmd::Reset => {
-            if !mutate_stats_locked(true, |s| {
-                let en = s.enabled;
-                *s = StatsSnapshot { enabled: en, ..StatsSnapshot::default() };
-            }) {
+            if !change_stats(
+                |words| {
+                    words[WORD_COUNTERS_BASE..].iter().for_each(|w| w.store(0, Ordering::Release))
+                },
+                |s| *s = StatsSnapshot { enabled: s.enabled, ..StatsSnapshot::default() },
+            ) {
                 let _ = writeln!(std::io::stderr(), "ztest stats: failed resetting stats.bin");
                 return 1;
             }

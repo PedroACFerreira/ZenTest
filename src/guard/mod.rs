@@ -17,11 +17,16 @@ use std::{
 pub(crate) use orphan::install_signal_forwarders;
 
 use crate::wrapper::apply_child_wrapper_env;
-
-const DEFAULT_IDLE_HANG_SECS: u64 = 180;
 #[cfg(unix)]
-const STDOUT_WRITE_STALL_SECS: u64 = 30;
+use crate::wrapper::backup_original_path;
+
+/// Silence allowed before a run with no output, CPU, or I/O counts as hung.
+/// `ZTEST_IDLE_TIMEOUT_SECS` overrides it, and `0` turns the check off.
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 900;
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
+/// Time a signalled child gets for fixtures and `finally` blocks before it is killed.
+#[cfg(unix)]
+const TEARDOWN_GRACE: Duration = Duration::from_millis(2_000);
 
 pub(crate) struct SupervisedRun {
     pub exit_code: i32,
@@ -62,7 +67,13 @@ fn configured_idle_timeout() -> (Option<Duration>, bool) {
     {
         return ((n > 0).then(|| Duration::from_secs(n)), true);
     }
-    (Some(Duration::from_secs(DEFAULT_IDLE_HANG_SECS)), false)
+    (Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)), false)
+}
+
+/// Silence before CPU and I/O are first sampled: always well inside `limit`, so that even a short
+/// timeout sees a busy child as busy.
+fn activity_probe_delay(limit: Duration) -> Duration {
+    (limit / 2).min(Duration::from_secs(5)).max(Duration::from_millis(100))
 }
 
 /// Replaces the current `ztest` process via `execvp` on Unix (zero overhead, exact TTY/signal semantics)
@@ -76,6 +87,9 @@ pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::f
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        if let Some(original) = backup_original_path(bin) {
+            cmd.arg0(original);
+        }
         unsafe {
             let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
@@ -133,6 +147,18 @@ where
 
     let mut cmd = Command::new(bin);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Some(original) = backup_original_path(bin) {
+            cmd.arg0(original);
+        }
+        // The child leads a background process group, where reading the terminal means being
+        // stopped by `SIGTTIN` until the idle timeout. End-of-file is the honest answer.
+        if io::IsTerminal::is_terminal(&io::stdin()) {
+            cmd.stdin(Stdio::null());
+        }
+    }
     if let Some(dir) = cwd {
         #[cfg(windows)]
         {
@@ -194,6 +220,7 @@ where
 
     loop {
         if let Some(sig) = orphan::received_signal() {
+            await_teardown(child_pid, [out_fd, err_fd], &mut buf);
             orphan::terminate_process_group(child_pid, Duration::from_millis(250));
             orphan::clear_active_child(child_pid);
             let _ = child.wait();
@@ -271,9 +298,9 @@ where
                 break;
             }
         } else if !read_any && let Some(limit) = idle_limit {
-            let silent_dur = now.duration_since(last_activity);
-            if silent_dur >= Duration::from_secs(5)
-                && now.duration_since(last_proc_probe) >= Duration::from_secs(1)
+            let probe_delay = activity_probe_delay(limit);
+            if now.duration_since(last_activity) >= probe_delay
+                && now.duration_since(last_proc_probe) >= probe_delay.min(Duration::from_secs(1))
             {
                 last_proc_probe = now;
                 if let Some(sample) = orphan::sample_process_group_activity(child_pid)
@@ -284,7 +311,7 @@ where
                     last_activity = now;
                 }
             }
-            // Only kill on the default 180s timeout when the OS CPU/IO sampler is supported
+            // Only kill on the default timeout when the OS CPU/IO sampler is supported
             // (`have_proc_baseline`), OR when the user explicitly set `ZTEST_IDLE_TIMEOUT_SECS`!
             let can_idle_reap = explicit_idle
                 || have_proc_baseline
@@ -310,6 +337,53 @@ where
     orphan::clear_active_child(child_pid);
     let status = child.wait()?;
     Ok(SupervisedRun::completed(exit_code_from_status(status)))
+}
+
+/// Waits for a child that was just forwarded a signal to finish on its own. Returns early when a
+/// second signal arrives. Its output is read and dropped, so a full pipe never blocks the teardown.
+#[cfg(unix)]
+fn await_teardown(child_pid: u32, mut fds: [i32; 2], buf: &mut [u8]) {
+    let started = Instant::now();
+    let mut signals = orphan::signals_received();
+    while started.elapsed() < TEARDOWN_GRACE && !orphan::peek_child_exited_nowait(child_pid) {
+        let received = orphan::signals_received();
+        // `timeout` and some terminals deliver one request twice, back to back.
+        if started.elapsed() < Duration::from_millis(100) {
+            signals = received;
+        } else if received != signals {
+            return;
+        }
+        for fd in fds.iter_mut().filter(|fd| **fd >= 0) {
+            if matches!(
+                drain_fd_nonblocking(*fd, buf, |_| {}),
+                DrainOutcome::Eof | DrainOutcome::DataAndEof
+            ) {
+                *fd = -1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Hands over output still in flight for at most `limit`. The reader threads are never joined: a
+/// process that escaped the job can hold a pipe open for as long as it likes.
+#[cfg(windows)]
+fn drain_readers(
+    rx: std::sync::mpsc::Receiver<(bool, Vec<u8>)>,
+    limit: Duration,
+    on_chunk: &mut impl FnMut(bool, &[u8]),
+) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match rx.recv_timeout(left) {
+            Ok((is_err, bytes)) => on_chunk(is_err, &bytes),
+            Err(_) => return,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -355,8 +429,8 @@ where
         })
     };
 
-    let h_out = spawn_reader(out_pipe, tx.clone())?;
-    let h_err = spawn_err(err_pipe, tx)?;
+    spawn_reader(out_pipe, tx.clone())?;
+    spawn_err(err_pipe, tx)?;
 
     let (idle_limit, explicit_idle) = configured_idle_timeout();
     let mut last_activity = Instant::now();
@@ -370,24 +444,16 @@ where
 
     let status = loop {
         if let Some(sig) = orphan::received_signal() {
-            tree_guard.terminate_tree((128 + (sig & 0x7f)) as u32);
-            orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+            tree_guard.kill_tree(child_pid, (128 + (sig & 0x7f)) as u32);
             orphan::clear_active_child(child_pid);
             let _ = child.wait();
-            drop(rx);
-            let _ = h_out.join();
-            let _ = h_err.join();
             return Ok(SupervisedRun::aborted(128 + (sig & 0x7f)));
         }
 
         if orphan::stdout_pipe_reader_closed() {
-            tree_guard.terminate_tree(143);
-            orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+            tree_guard.kill_tree(child_pid, 143);
             orphan::clear_active_child(child_pid);
             let _ = child.wait();
-            drop(rx);
-            let _ = h_out.join();
-            let _ = h_err.join();
             crate::stats::record_orphan_reap();
             return Ok(SupervisedRun::aborted(143));
         }
@@ -440,9 +506,9 @@ where
                 break st;
             }
         } else if !read_any && let Some(limit) = idle_limit {
-            let silent_dur = now.duration_since(last_activity);
-            if silent_dur >= Duration::from_secs(5)
-                && now.duration_since(last_job_probe) >= Duration::from_secs(1)
+            let probe_delay = activity_probe_delay(limit);
+            if now.duration_since(last_activity) >= probe_delay
+                && now.duration_since(last_job_probe) >= probe_delay.min(Duration::from_secs(1))
             {
                 last_job_probe = now;
                 if let Some(sample) = tree_guard.sample_job_activity()
@@ -454,13 +520,10 @@ where
                 }
             }
             if (explicit_idle || have_job_baseline) && now.duration_since(last_activity) >= limit {
-                tree_guard.terminate_tree(124);
-                orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+                tree_guard.kill_tree(child_pid, 124);
                 orphan::clear_active_child(child_pid);
                 let _ = child.wait();
-                drop(rx);
-                let _ = h_out.join();
-                let _ = h_err.join();
+                drain_readers(rx, Duration::from_millis(500), on_chunk);
                 crate::stats::record_orphan_reap();
                 let _ = writeln!(
                     io::stderr(),
@@ -475,12 +538,7 @@ where
     // The leader has exited: reap lingering grandchildren (they may still hold the pipes), then
     // drain any final in-flight channel messages.
     tree_guard.terminate_tree(1);
-    while let Ok((ie, b)) = rx.try_recv() {
-        on_chunk(ie, &b);
-    }
-    drop(rx);
-    let _ = h_out.join();
-    let _ = h_err.join();
+    drain_readers(rx, Duration::from_millis(500), on_chunk);
     orphan::clear_active_child(child_pid);
     Ok(SupervisedRun::completed(exit_code_from_status(status)))
 }
@@ -569,9 +627,29 @@ pub(crate) fn exit_code_from_status(st: std::process::ExitStatus) -> i32 {
     1
 }
 
-/// Writes final distilled bytes to `stdout` without mutating shared `O_NONBLOCK` flags on
-/// inherited `STDOUT_FILENO` open file descriptions and without hanging forever on wedged readers!
+/// Writes final distilled bytes to `stdout` without mutating shared `O_NONBLOCK` flags on the
+/// inherited open file description. Waits for as long as the reader is alive; output that is lost
+/// for any reason but a closed pipe is reported on `stderr`, with the raw log that still has it.
 pub(crate) fn write_stdout_patient(bytes: &[u8]) -> io::Result<()> {
+    let res = write_stdout_all(bytes);
+    if let Err(ref e) = res
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        let tail = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]);
+        let id = tail
+            .rsplit_once("ztest log ")
+            .and_then(|(_, rest)| rest.split([']', '`', ' ', '\n']).next())
+            .filter(|id| !id.is_empty())
+            .unwrap_or("latest");
+        let _ = writeln!(
+            io::stderr(),
+            "ztest: output is incomplete ({e}); read the full log with `ztest log {id}`"
+        );
+    }
+    res
+}
+
+fn write_stdout_all(bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -579,7 +657,7 @@ pub(crate) fn write_stdout_patient(bytes: &[u8]) -> io::Result<()> {
     {
         let kind = crate::sys::stdout_pipe_or_socket_kind();
         if kind >= 2 {
-            return write_polled_bounded(bytes, kind == 3);
+            return write_polled(bytes, kind == 3);
         }
     }
     let mut out = io::stdout().lock();
@@ -588,9 +666,7 @@ pub(crate) fn write_stdout_patient(bytes: &[u8]) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
-    let mut last_progress = Instant::now();
-    let mut last_queued = orphan::stdout_pipe_queued_bytes();
+fn write_polled(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
     while !bytes.is_empty() {
         if let Some(sig) = orphan::received_signal() {
             return Err(io::Error::new(
@@ -600,6 +676,12 @@ fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
         }
         let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
         if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
@@ -644,8 +726,6 @@ fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
             };
             if n > 0 {
                 bytes = &bytes[n as usize..];
-                last_progress = Instant::now();
-                last_queued = orphan::stdout_pipe_queued_bytes();
                 continue;
             }
             if n < 0 {
@@ -656,19 +736,6 @@ fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
                     return Err(err);
                 }
             }
-        }
-        if let Some(cur_q) = orphan::stdout_pipe_queued_bytes()
-            && last_queued != Some(cur_q)
-        {
-            last_queued = Some(cur_q);
-            last_progress = Instant::now();
-            continue;
-        }
-        if last_progress.elapsed() >= Duration::from_secs(STDOUT_WRITE_STALL_SECS) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "stdout pipe stalled for >30s without reader progress",
-            ));
         }
     }
     Ok(())

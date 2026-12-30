@@ -700,3 +700,165 @@ fn v012_fleet_telemetry_upgrades_root_cause_dedup_nextest_scaffolding_scratch_cl
         "generic `repo` label must never leak: {st_json}"
     );
 }
+
+#[test]
+fn round1_wrapper_singleflight_quick_failed_and_check_soundness() {
+    let scratch = TestScratchDir::new("r1-soundness");
+    let zbin = ztest_bin();
+
+    // 1. Cross-build copied-shim recursion immunity + backup tool precedence + uninstall restore!
+    let dir_a = scratch.path().join("bin-a");
+    let dir_b = scratch.path().join("bin-b");
+    let dir_sys = scratch.path().join("bin-sys");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::create_dir_all(&dir_sys).unwrap();
+
+    // Copy ztest to two distinct inodes (simulating two different installations / Windows copied shims)
+    let zcopy_a = dir_a.join("ztest-copy-a");
+    let zcopy_b = dir_b.join("pytest");
+    fs::copy(&zbin, &zcopy_a).unwrap();
+    fs::copy(&zbin, &zcopy_b).unwrap();
+
+    // User had a custom `pytest` in `dir_a` backed up by `--shims`, while `dir_sys` has an older system `pytest`
+    write_executable(
+        &dir_a.join("pytest.bak-pre-ztest"),
+        "#!/usr/bin/env bash\nif [ \"$1\" = \"--version\" ]; then echo 'USER_PYTEST_9'; exit 0; fi\necho '1 passed in 0.01s'\n",
+    );
+    std::os::unix::fs::symlink(&zcopy_a, dir_a.join("pytest")).unwrap();
+    write_executable(
+        &dir_sys.join("pytest"),
+        "#!/usr/bin/env bash\necho 'WRONG_SYSTEM_PYTEST_6'\nexit 1\n",
+    );
+
+    let path_ab = format!(
+        "{}:{}:{}:{}",
+        dir_a.display(),
+        dir_b.display(),
+        dir_sys.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let ver_out = std::process::Command::new(dir_a.join("pytest"))
+        .arg("--version")
+        .env("PATH", &path_ab)
+        .env("ZTEST_CACHE_DIR", &scratch.cache_dir)
+        .env_remove("ZTEST_SEEN_BINS")
+        .output()
+        .unwrap();
+    assert!(ver_out.status.success(), "copied ztest shims must not loop: {:?}", ver_out);
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "USER_PYTEST_9");
+
+    // `uninstall-wrappers` must restore `pytest.bak-pre-ztest` back to `pytest`!
+    let uninst = scratch
+        .cmd()
+        .args(["uninstall-wrappers", "--dir", dir_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(uninst.status.success());
+    assert!(dir_a.join("pytest").is_file() && !dir_a.join("pytest.bak-pre-ztest").exists());
+
+    // 2. `ztest quick`: dirty README must not mask committed breakage (`Q1`), and `tsconfig.json` `paths` must resolve (`Q3`)!
+    let ts_repo = scratch.path().join("ts-monorepo");
+    init_git_repo(&ts_repo);
+    fs::create_dir_all(ts_repo.join("packages/core/src")).unwrap();
+    fs::create_dir_all(ts_repo.join("packages/app/tests")).unwrap();
+    fs::write(
+        ts_repo.join("package.json"),
+        "{\"name\":\"root\",\"devDependencies\":{\"vitest\":\"1.0.0\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("tsconfig.json"),
+        "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@acme/core/*\":[\"packages/core/src/*\"]}}}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("packages/core/src/math.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("packages/app/tests/app.test.ts"),
+        "import { add } from '@acme/core/math';\n",
+    )
+    .unwrap();
+    git_commit_all(&ts_repo, "initial clean ts repo");
+
+    // Commit a breaking edit to `packages/core/src/math.ts`, then dirty ONLY `README.md`!
+    fs::write(ts_repo.join("packages/core/src/math.ts"), "export const add = () => 999;\n")
+        .unwrap();
+    git_commit_all(&ts_repo, "break core math");
+    fs::write(ts_repo.join("README.md"), "docs edit\n").unwrap();
+
+    let fake_vitest_dir = scratch.path().join("fake-vitest");
+    let vitest_args_log = scratch.path().join("vitest_args.txt");
+    write_executable(
+        &fake_vitest_dir.join("vitest"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"$*\" > '{}'\necho ' Test Files  1 failed (1)'\nexit 1\n",
+            vitest_args_log.display()
+        ),
+    );
+    let q_out = scratch
+        .cmd()
+        .current_dir(&ts_repo)
+        .env("PATH", prepend_path(&fake_vitest_dir))
+        .arg("quick")
+        .output()
+        .unwrap();
+    assert_eq!(
+        q_out.status.code(),
+        Some(1),
+        "quick must catch committed @acme/core edit even with dirty README: {}",
+        String::from_utf8_lossy(&q_out.stdout)
+    );
+    let v_args = fs::read_to_string(&vitest_args_log).unwrap_or_default();
+    assert!(
+        v_args.contains("app.test.ts"),
+        "expected app.test.ts via tsconfig paths, got: {v_args}"
+    );
+
+    // 3. `ztest failed`: when a recorded Go test is renamed so `-run ^TestOld$` runs 0 tests,
+    //    `ztest failed` must NOT report green — it must re-run the suite and catch `TestNew`!
+    let go_repo = scratch.path().join("go-rename");
+    init_git_repo(&go_repo);
+    fs::write(go_repo.join("go.mod"), "module example.com/gorename\n\ngo 1.22\n").unwrap();
+    fs::write(go_repo.join("calc_test.go"), "package gorename\n").unwrap();
+    git_commit_all(&go_repo, "init go");
+
+    let fake_go_dir = scratch.path().join("fake-go");
+    let go_phase = scratch.path().join("go_phase.txt");
+    fs::write(&go_phase, "fail_old").unwrap();
+    write_executable(
+        &fake_go_dir.join("go"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             phase=$(cat '{}')\n\
+             if [ \"$phase\" = \"fail_old\" ]; then\n\
+               printf '=== RUN   TestOld\\n    calc_test.go:8: broken\\n--- FAIL: TestOld (0.00s)\\nFAIL\\nFAIL\\texample.com/gorename\\t0.01s\\n'\n\
+               exit 1\n\
+             fi\n\
+             if [[ \"$*\" == *\"-run\"* ]] && [[ \"$*\" == *\"TestOld\"* ]]; then\n\
+               printf 'testing: warning: no tests to run\\nPASS\\nok  \\texample.com/gorename\\t0.002s [no tests to run]\\n'\n\
+               exit 0\n\
+             fi\n\
+             printf '=== RUN   TestNew\\n    calc_test.go:8: still broken after rename\\n--- FAIL: TestNew (0.00s)\\nFAIL\\nFAIL\\texample.com/gorename\\t0.01s\\n'\n\
+             exit 1\n",
+            go_phase.display()
+        ),
+    );
+    let go_path = prepend_path(&fake_go_dir);
+    let g1 =
+        scratch.cmd().current_dir(&go_repo).env("PATH", &go_path).arg("test").output().unwrap();
+    assert_eq!(g1.status.code(), Some(1));
+
+    fs::write(&go_phase, "renamed").unwrap();
+    let g2 =
+        scratch.cmd().current_dir(&go_repo).env("PATH", &go_path).arg("failed").output().unwrap();
+    assert_eq!(
+        g2.status.code(),
+        Some(1),
+        "renamed Go test matching 0 tests must fall back to full suite and fail on TestNew: {}",
+        String::from_utf8_lossy(&g2.stdout)
+    );
+}

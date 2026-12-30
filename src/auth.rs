@@ -119,8 +119,9 @@ impl CommutativeHash128 {
     fn insert_u128(&mut self, item: u128) {
         let lo = mix64(item as u64 ^ K0);
         let hi = mix64(((item >> 64) as u64) ^ K1);
-        self.sum_lo = self.sum_lo.wrapping_add(lo);
-        self.sum_hi = self.sum_hi.wrapping_add(hi.wrapping_add(u64::from(self.sum_lo < lo)));
+        let (new_lo, carry) = self.sum_lo.overflowing_add(lo);
+        self.sum_lo = new_lo;
+        self.sum_hi = self.sum_hi.wrapping_add(hi).wrapping_add(u64::from(carry));
         self.xor_lo ^= lo.rotate_left(17) ^ hi;
         self.xor_hi ^= hi.rotate_left(41) ^ lo;
         self.count = self.count.wrapping_add(1);

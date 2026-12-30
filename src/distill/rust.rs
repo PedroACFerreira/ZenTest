@@ -22,11 +22,14 @@ pub(crate) struct RustParser {
     kind: RunnerKind,
     state: State,
     saw_libtest_failures_banner: bool,
+    in_libtest_captured_stdout: bool,
     saw_nextest_summary: bool,
     in_nextest_stdout: bool,
     nextest_stdout_buf: Vec<String>,
     cur_nextest_target: String,
     nextest_targets_with_body: HashSet<String>,
+    compiled_fail_crates: Vec<String>,
+    first_compile_fail_line: Option<String>,
     cur_bin_passed: usize,
     cur_bin_failed: usize,
     cur_bin_skipped: usize,
@@ -38,11 +41,14 @@ impl RustParser {
             kind,
             state: State::Normal,
             saw_libtest_failures_banner: false,
+            in_libtest_captured_stdout: false,
             saw_nextest_summary: false,
             in_nextest_stdout: false,
             nextest_stdout_buf: Vec::new(),
             cur_nextest_target: String::new(),
             nextest_targets_with_body: HashSet::new(),
+            compiled_fail_crates: Vec::new(),
+            first_compile_fail_line: None,
             cur_bin_passed: 0,
             cur_bin_failed: 0,
             cur_bin_skipped: 0,
@@ -178,6 +184,7 @@ impl RustParser {
                 self.cur_bin_failed = 0;
                 self.cur_bin_skipped = 0;
                 self.saw_libtest_failures_banner = false;
+                self.in_libtest_captured_stdout = false;
             }
             acc.folded_lines += 1;
             return;
@@ -368,7 +375,18 @@ impl RustParser {
 
         // 4. `libtest` (`cargo test`) banners & footers
         if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap) {
-            if b0 == b'r'
+            if self.state == State::LibtestFailures
+                && b0 == b'-'
+                && line.starts_with("---- ")
+                && (line.ends_with(" stdout ----") || line.ends_with(" stderr ----"))
+            {
+                acc.flush_stack();
+                self.in_libtest_captured_stdout = true;
+                acc.push_diag(line);
+                return;
+            }
+            if !self.in_libtest_captured_stdout
+                && b0 == b'r'
                 && ((trimmed.starts_with("running ") && trimmed.ends_with(" tests"))
                     || trimmed.starts_with("running 1 test"))
             {
@@ -386,12 +404,16 @@ impl RustParser {
             }
             if b0 == b'f' && line == "failures:" {
                 acc.flush_stack();
+                if self.saw_libtest_failures_banner {
+                    self.in_libtest_captured_stdout = false;
+                }
                 self.state = State::LibtestFailures;
                 self.saw_libtest_failures_banner = true;
                 acc.push_diag(line);
                 return;
             }
-            if line.as_bytes().first() == Some(&b't')
+            if !self.in_libtest_captured_stdout
+                && line.as_bytes().first() == Some(&b't')
                 && let Some(rest) = line.strip_prefix("test result: ")
                 && (rest.starts_with("ok.") || rest.starts_with("FAILED."))
                 && rest.contains(" passed;")
@@ -405,6 +427,7 @@ impl RustParser {
                 acc.flush_stack();
                 self.state = State::Normal;
                 self.saw_libtest_failures_banner = false;
+                self.in_libtest_captured_stdout = false;
                 let (bp, bf, bs) = parse_libtest_counts(rest);
                 acc.saw_structured_summary = true;
                 acc.passed += bp.saturating_sub(self.cur_bin_passed);
@@ -440,9 +463,29 @@ impl RustParser {
             && ((b0 == b'e' && (trimmed.starts_with("error[") || trimmed.starts_with("error:")))
                 || is_short_rustc_error(trimmed))
         {
-            if trimmed.starts_with("error: could not compile ") && acc.has_diag() {
-                acc.folded_lines += 1;
+            if trimmed.starts_with("error: could not compile ") {
                 self.state = State::Normal;
+                let crate_key = extract_failed_crate_name(trimmed).unwrap_or(trimmed);
+                if self.compiled_fail_crates.iter().any(|c| c == crate_key) {
+                    if acc.has_diag() {
+                        acc.folded_lines += 1;
+                        return;
+                    }
+                } else {
+                    self.compiled_fail_crates.push(crate_key.to_string());
+                    if self.compiled_fail_crates.len() == 1 && acc.has_diag() {
+                        self.first_compile_fail_line = Some(line.to_string());
+                        acc.folded_lines += 1;
+                        return;
+                    }
+                    if let Some(first) = self.first_compile_fail_line.take() {
+                        acc.folded_lines = acc.folded_lines.saturating_sub(1);
+                        acc.flush_stack();
+                        acc.push_diag(&first);
+                    }
+                }
+                acc.flush_stack();
+                acc.push_diag(line);
                 return;
             }
             if trimmed.starts_with("error: test failed, to rerun pass ") && acc.has_diag() {
@@ -463,6 +506,7 @@ impl RustParser {
             return;
         }
         if b0 == b'e'
+            && !self.in_libtest_captured_stdout
             && matches!(self.state, State::LibtestFailures | State::NextestFailure)
             && (trimmed.starts_with("error: test failed, to rerun pass ")
                 || (self.saw_nextest_summary
@@ -533,6 +577,7 @@ impl LanguageParser for RustParser {
         let bytes = line.as_bytes();
         if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap)
             && !self.saw_libtest_failures_banner
+            && !self.in_libtest_captured_stdout
             && bytes.len() >= 12
             && eq_5(bytes, 0, b"test ")
         {
@@ -581,6 +626,7 @@ impl LanguageParser for RustParser {
     ) -> bool {
         if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap)
             && !self.saw_libtest_failures_banner
+            && !self.in_libtest_captured_stdout
             && first_esc >= 10
             && eq_5(raw_line, 0, b"test ")
             && eq_5(raw_line, first_esc - 5, b" ... ")
@@ -757,6 +803,13 @@ fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<Stri
         }
     }
     Some(after_bracket.to_string())
+}
+
+#[inline]
+fn extract_failed_crate_name(trimmed: &str) -> Option<&str> {
+    let rest = trimmed.strip_prefix("error: could not compile `")?;
+    let (name, _) = rest.split_once('`')?;
+    (!name.is_empty()).then_some(name)
 }
 
 #[inline]

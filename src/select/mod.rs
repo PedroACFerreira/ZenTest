@@ -3,25 +3,29 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
     path::Path,
     sync::OnceLock,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crate::{
     cache::{
-        CoFailureMatrix, GitChanges, SharedImportIndex, WorkspaceIdentity, WorktreeStatCache,
-        current_git_changes, load_last_failed, now_unix_secs, save_last_failed,
+        CoFailureMatrix, GitChanges, LastFailedState, SharedImportIndex, WorkspaceIdentity,
+        WorktreeStatCache, current_git_changes, dirty_worktree_changes, head_last_commit_changes,
+        load_last_failed, now_unix_secs, runner_ecosystem, save_last_failed,
     },
     cli::{
         Lang, RunnerKind, detect_runner, is_python_exe, prepare_distilled_args,
         unwrap_polyglot_launcher,
     },
-    distill::{DistillOutcome, run_distilled_command, run_distilled_command_with_header},
-    sys::{path_unique_id, write_fixed_1dp},
+    distill::{
+        DistillOutcome, StreamDistillEngine, run_distilled_command,
+        run_distilled_command_with_header,
+    },
+    sys::{path_unique_id, runs_dir_ref, write_fixed_1dp},
     wrapper::resolve_real_tool,
 };
 
@@ -39,6 +43,7 @@ pub(crate) const CHECKER_CONFIG_NAMES: &[&str] = &[
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
+    "rust-toolchain",
     "clippy.toml",
     ".clippy.toml",
     ".cargo/config.toml",
@@ -69,6 +74,14 @@ pub(crate) fn is_named_config(rel: &str, names: &[&str]) -> bool {
     names.iter().any(|n| {
         rel.strip_suffix(n).is_some_and(|parent| parent.is_empty() || parent.ends_with('/'))
     })
+}
+
+/// JS/TS tool configs come in families (`tsconfig.base.json`, `.oxlintrc.jsonc`), not fixed names.
+pub(crate) fn is_js_tool_config(rel: &str) -> bool {
+    let base = base_name(rel);
+    ((base.starts_with("tsconfig") || base.starts_with("jsconfig")) && base.ends_with(".json"))
+        || base.starts_with(".oxlintrc")
+        || base.starts_with("oxlint.config.")
 }
 
 /// Whether `path` is `dir` or inside it. `""`, `"."`, and `"./"` all mean the root, so match all.
@@ -152,19 +165,29 @@ pub(crate) fn run_smart_quick(explicit_cmd: &[OsString]) -> i32 {
         return fallback_explicit_or_err(explicit_cmd, "ztest quick: workspace not found");
     };
     if !explicit_cmd.is_empty() {
-        return run_explicit_distilled_scoped(&ws, explicit_cmd, None, false, &[]);
+        return run_explicit_distilled_scoped(&ws, explicit_cmd, None, &[], None).unwrap_or(0);
     }
-    let Some(suite) = detect_primary_suite(&ws.worktree_root) else {
-        eprintln!("ztest quick: no test suite detected in {}", ws.worktree_root.display());
+    let root = &ws.worktree_root;
+    if detect_primary_suite(root).is_none() {
+        eprintln!("ztest quick: no test suite detected in {}", root.display());
         return 1;
-    };
+    }
     if !ws.is_git {
-        return execute_suite(&ws, &suite, Vec::new(), None, &[], true, &[]);
+        return run_every_suite(&ws, &detect_suites(root, &walk_source_files_with_meta(root)));
     }
 
-    let changed = match current_git_changes(&ws.worktree_root) {
+    let mut git = dirty_worktree_changes(root);
+    let last_commit_included = matches!(git, GitChanges::Clean);
+    if last_commit_included {
+        git = head_last_commit_changes(root);
+    }
+    let mut changed = match git {
+        GitChanges::Changed(c) => c,
+        GitChanges::ForceFullSuite => {
+            return run_every_suite(&ws, &detect_suites(root, &walk_source_files_with_meta(root)));
+        }
         GitChanges::Clean => {
-            if load_last_failed(&ws.worktree_id).is_some_and(|lf| !lf.targets.is_empty()) {
+            if !load_last_failed(&ws.worktree_id).is_empty() {
                 return run_last_failed(&[]);
             }
             return emit_zero_tests_needed(
@@ -172,32 +195,143 @@ pub(crate) fn run_smart_quick(explicit_cmd: &[OsString]) -> i32 {
                 "clean worktree & 0 prior failures -> 0 tests needed",
             );
         }
-        GitChanges::ForceFullSuite => {
-            return execute_suite(&ws, &suite, Vec::new(), None, &[], true, &[]);
-        }
-        GitChanges::Changed(c) => c,
     };
 
-    let graph = build_or_load_repo_graph(&ws, None, None);
-    match select_affected_tests(&ws, &suite, &graph, &changed) {
-        SelectionPlan::RunNothing => {
-            if load_last_failed(&ws.worktree_id).is_some_and(|lf| !lf.targets.is_empty()) {
-                return run_last_failed(&[]);
+    let walked = walk_source_files_with_meta(root);
+    let suites = detect_suites(root, &walked);
+    let mut graph = build_or_load_repo_graph(&ws, Some(&walked), None, &changed);
+    let mut plans = plan_suites(&ws, &suites, &graph, &changed);
+    // A stray untested edit (scratch file, README) must not hide the commit underneath it.
+    if !last_commit_included && plans.iter().all(|p| matches!(p, SelectionPlan::RunNothing)) {
+        match head_last_commit_changes(root) {
+            GitChanges::Clean => {}
+            GitChanges::ForceFullSuite => return run_every_suite(&ws, &suites),
+            GitChanges::Changed(committed) => {
+                changed.extend(committed);
+                changed.sort_unstable();
+                changed.dedup();
+                graph = build_or_load_repo_graph(&ws, Some(&walked), None, &changed);
+                plans = plan_suites(&ws, &suites, &graph, &changed);
             }
-            emit_zero_tests_needed(
-                t0,
-                &format!("{} changed non-code file(s) affect 0 tests", changed.len()),
-            )
         }
-        SelectionPlan::FullSuite => {
-            execute_suite(&ws, &suite, Vec::new(), None, &changed, true, &[])
+    }
+    warn_untestable_languages(&suites, &graph, &changed);
+
+    if plans.iter().all(|p| matches!(p, SelectionPlan::RunNothing)) {
+        if !load_last_failed(&ws.worktree_id).is_empty() {
+            return run_last_failed(&[]);
         }
-        SelectionPlan::Narrowed { extra_args, skipped_count } => {
-            crate::stats::record_quick_selection(skipped_count as u64);
-            let scope: Vec<String> =
-                extra_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-            let note = format!("{skipped_count} unaffected skipped");
-            execute_suite(&ws, &suite, extra_args, Some(&note), &changed, false, &scope)
+        return emit_zero_tests_needed(
+            t0,
+            &format!("{} changed file(s) affect 0 tests", changed.len()),
+        );
+    }
+    let mut first_fail = 0;
+    for (suite, plan) in suites.iter().zip(plans) {
+        let rc = match plan {
+            SelectionPlan::RunNothing => continue,
+            SelectionPlan::FullSuite => execute_full_suite(&ws, suite, None, &changed),
+            SelectionPlan::Narrowed { extra_args, skipped_count } => {
+                crate::stats::record_quick_selection(skipped_count as u64);
+                let scope: Vec<String> =
+                    extra_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let note = format!("{skipped_count} unaffected skipped");
+                execute_suite(&ws, suite, extra_args, Some(&note), &changed, false, &scope)
+            }
+        };
+        if first_fail == 0 {
+            first_fail = rc;
+        }
+    }
+    first_fail
+}
+
+fn run_every_suite(ws: &WorkspaceIdentity, suites: &[PrimarySuite]) -> i32 {
+    suites.iter().map(|s| execute_full_suite(ws, s, None, &[])).fold(
+        0,
+        |a, rc| {
+            if a == 0 { rc } else { a }
+        },
+    )
+}
+
+fn execute_full_suite(
+    ws: &WorkspaceIdentity,
+    suite: &PrimarySuite,
+    note: Option<&str>,
+    changed: &[String],
+) -> i32 {
+    let args = full_suite_args(&ws.worktree_root, suite);
+    execute_suite(ws, suite, args, note, changed, true, &[])
+}
+
+/// Bare `go test` covers one folder, and bare `cargo test` in a workspace whose root is itself a
+/// package covers only that package. A full run has to say so explicitly.
+fn full_suite_args(root: &Path, suite: &PrimarySuite) -> Vec<OsString> {
+    match suite.lang {
+        Lang::Go => vec!["./...".into()],
+        Lang::Rust => {
+            let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+            let has = |k: &str| manifest.lines().any(|l| l.trim_start().starts_with(k));
+            if has("[workspace") && has("[package]") && !has("default-members") {
+                vec!["--workspace".into()]
+            } else {
+                Vec::new()
+            }
+        }
+        Lang::Python | Lang::JsTs => Vec::new(),
+    }
+}
+
+/// One plan per suite. In a polyglot repository each suite only answers for its own language;
+/// files no suite owns go to the primary one, and shared inputs (fixtures, data) go to all.
+fn plan_suites(
+    ws: &WorkspaceIdentity,
+    suites: &[PrimarySuite],
+    graph: &RepoGraph,
+    changed: &[String],
+) -> Vec<SelectionPlan> {
+    let plan = |i: usize| {
+        if suites.len() == 1 {
+            return select_affected_tests(ws, &suites[i], graph, changed);
+        }
+        let mine: Vec<String> = changed
+            .iter()
+            .filter(|c| match owner_lang(c).filter(|_| !in_fixture_dir(c)) {
+                None => true,
+                Some(l) => suites.iter().position(|s| s.lang == l).unwrap_or(0) == i,
+            })
+            .cloned()
+            .collect();
+        select_affected_tests(ws, &suites[i], graph, &mine)
+    };
+    (0..suites.len()).map(plan).collect()
+}
+
+/// The language a source or project-config file belongs to. `None` when any suite may depend on it.
+fn owner_lang(rel: &str) -> Option<Lang> {
+    let base = base_name(rel);
+    detect_file_lang(rel).or(match base {
+        "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml" | "rust-toolchain" => Some(Lang::Rust),
+        "go.mod" | "go.sum" | "go.work" | "go.work.sum" => Some(Lang::Go),
+        "pyproject.toml" | "pytest.ini" | "tox.ini" | "setup.cfg" | "uv.lock" | "poetry.lock"
+        | "requirements.txt" => Some(Lang::Python),
+        "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" => Some(Lang::JsTs),
+        _ if is_js_tool_config(base) => Some(Lang::JsTs),
+        _ => None,
+    })
+}
+
+/// Says so when changed code has tests here but no runner for them is installed or configured.
+fn warn_untestable_languages(suites: &[PrimarySuite], graph: &RepoGraph, changed: &[String]) {
+    for lang in SUITE_PRIORITY {
+        if !suites.iter().any(|s| s.lang == lang)
+            && changed.iter().any(|c| detect_file_lang(c) == Some(lang))
+            && graph.files.iter().any(|f| is_test_file(lang, f))
+        {
+            eprintln!(
+                "ztest quick: warning: {lang:?} files changed and have tests, but no {lang:?} test runner was found at the repository root, so those tests were not run"
+            );
         }
     }
 }
@@ -211,7 +345,8 @@ pub(crate) fn run_smart_test(explicit_cmd: &[OsString]) -> i32 {
         _ => Vec::new(),
     };
     if !explicit_cmd.is_empty() {
-        return run_explicit_distilled_scoped(&ws, explicit_cmd, Some(&changed), false, &[]);
+        return run_explicit_distilled_scoped(&ws, explicit_cmd, Some(&changed), &[], None)
+            .unwrap_or(0);
     }
     let Some(suite) = detect_primary_suite(&ws.worktree_root) else {
         eprintln!("ztest test: no test suite detected in {}", ws.worktree_root.display());
@@ -223,92 +358,217 @@ pub(crate) fn run_smart_test(explicit_cmd: &[OsString]) -> i32 {
         let extra: Vec<OsString> = ordered_files.into_iter().map(|p| safe_rel_arg(&p)).collect();
         return execute_suite(&ws, &suite, extra, Some("fail-fast ordered"), &changed, true, &[]);
     }
-    execute_suite(&ws, &suite, Vec::new(), None, &changed, true, &[])
+    execute_full_suite(&ws, &suite, None, &changed)
 }
 
 pub(crate) fn run_last_failed(explicit_cmd: &[OsString]) -> i32 {
     let Some(ws) = WorkspaceIdentity::resolve(None) else {
         return fallback_explicit_or_err(explicit_cmd, "ztest failed: workspace not found");
     };
-    let Some(lf) = load_last_failed(&ws.worktree_id).filter(|lf| !lf.targets.is_empty()) else {
+    let recorded = load_last_failed(&ws.worktree_id);
+    if recorded.is_empty() {
         let _ = io::stdout()
             .lock()
             .write_all(b"ztest failed: no failed tests recorded in this worktree\n");
         return 0;
-    };
-    let is_wildcard = lf.targets.iter().any(|t| t == WILDCARD_FAILED_SENTINEL);
-
+    }
     if !explicit_cmd.is_empty() {
-        let (head, tail) = explicit_cmd.split_first().unwrap();
-        let head_s = head.to_string_lossy();
-        let (eff_tool, eff_tail) = unwrap_polyglot_launcher(&head_s, tail);
-        let kind = detect_runner(eff_tool, eff_tail);
-        let mut augmented = explicit_cmd.to_vec();
-        if !is_wildcard {
-            append_failed_target_args(kind, &lf.targets, &mut augmented);
-        }
-        return run_explicit_distilled_scoped(&ws, &augmented, None, true, &lf.targets);
+        return rerun_failed_with_command(&ws, explicit_cmd, &recorded);
     }
-
-    if let Some(suite) = suite_for_runner_tag(&ws.worktree_root, &lf.runner_tag)
-        .or_else(|| detect_primary_suite(&ws.worktree_root))
-    {
-        if is_wildcard || lf.runner_tag != suite.runner_tag {
-            return execute_suite(
-                &ws,
-                &suite,
-                Vec::new(),
-                Some("re-running after build/collection failure"),
-                &[],
-                true,
-                &[],
-            );
-        }
-        if suite.kind == RunnerKind::GoTest {
-            return run_chunked_go_failed(&ws, &suite, &lf.targets);
-        }
-        let mut extra = Vec::new();
-        append_failed_target_args(suite.kind, &lf.targets, &mut extra);
-        let note = format!("re-running {} failed target(s)", lf.targets.len());
-        return execute_suite(&ws, &suite, extra, Some(&note), &[], false, &lf.targets);
-    }
-
-    eprintln!("ztest failed: unable to resolve test runner for worktree");
-    1
-}
-
-fn run_chunked_go_failed(ws: &WorkspaceIdentity, suite: &PrimarySuite, targets: &[String]) -> i32 {
-    let Ok(resolved) = resolve_real_tool(suite.tool_name) else {
-        eprintln!("ztest failed: `go` binary not found");
-        return 127;
-    };
-    let max_bytes = platform_max_argv_bytes(&resolved.path);
-    let mut batches: Vec<(String, Vec<String>)> = Vec::new();
-    let (mut cur, mut cur_targets) = (String::new(), Vec::new());
-    for t in targets {
-        let piece = format!("^{}$", regex_escape(t));
-        if !cur.is_empty() && cur.len() + piece.len() + 1 > max_bytes {
-            batches.push((std::mem::take(&mut cur), std::mem::take(&mut cur_targets)));
-        }
-        if !cur.is_empty() {
-            cur.push('|');
-        }
-        cur.push_str(&piece);
-        cur_targets.push(t.clone());
-    }
-    if !cur.is_empty() {
-        batches.push((cur, cur_targets));
-    }
-    let total_batches = batches.len();
-    let mut first_fail = 0i32;
-    for (batch_re, batch_targets) in batches {
-        let extra = vec!["./...".into(), "-run".into(), OsString::from(batch_re)];
-        let rc = execute_suite(ws, suite, extra, None, &[], total_batches == 1, &batch_targets);
-        if rc != 0 && first_fail == 0 {
+    let mut first_fail = 0;
+    for lf in &recorded {
+        let rc = rerun_failed_entry(&ws, lf);
+        if first_fail == 0 {
             first_fail = rc;
         }
     }
     first_fail
+}
+
+const STALE_TARGET_NOTE: &str =
+    "ztest failed: a recorded test did not run (renamed or deleted?) -> running everything instead";
+
+fn rerun_failed_with_command(
+    ws: &WorkspaceIdentity,
+    explicit_cmd: &[OsString],
+    recorded: &[LastFailedState],
+) -> i32 {
+    let (head, tail) = explicit_cmd.split_first().unwrap();
+    let head_s = head.to_string_lossy();
+    let (eff_tool, eff_tail) = unwrap_polyglot_launcher(&head_s, tail);
+    let kind = detect_runner(eff_tool, eff_tail);
+    let tag = runner_tag_for(kind, eff_tool);
+    // Another runner's test names mean nothing to this command, so it then runs exactly as typed.
+    let usable = recorded.iter().find(|lf| {
+        targets_interchangeable(&lf.runner_tag, &tag)
+            && !lf.targets.iter().any(|t| t == WILDCARD_FAILED_SENTINEL)
+            && !has_missing_test_file(ws, kind, &lf.targets)
+    });
+    if let Some(lf) = usable {
+        let mut augmented = explicit_cmd.to_vec();
+        append_failed_target_args(kind, &lf.targets, &mut augmented);
+        let must_run = (augmented.len() > explicit_cmd.len()).then_some(lf.targets.as_slice());
+        if let Some(rc) = run_explicit_distilled_scoped(ws, &augmented, None, &lf.targets, must_run)
+        {
+            return rc;
+        }
+        eprintln!("{STALE_TARGET_NOTE}");
+    }
+    run_explicit_distilled_scoped(ws, explicit_cmd, None, &[], None).unwrap_or(0)
+}
+
+fn rerun_failed_entry(ws: &WorkspaceIdentity, lf: &LastFailedState) -> i32 {
+    let root = &ws.worktree_root;
+    let same_language = || {
+        SUITE_PRIORITY
+            .into_iter()
+            .filter_map(|l| suite_for_lang(root, l))
+            .find(|s| runner_ecosystem(s.runner_tag) == runner_ecosystem(&lf.runner_tag))
+    };
+    let Some(suite) = suite_for_runner_tag(root, &lf.runner_tag)
+        .or_else(same_language)
+        .or_else(|| detect_primary_suite(root))
+    else {
+        eprintln!("ztest failed: unable to resolve test runner for worktree");
+        return 1;
+    };
+    if lf.targets.iter().any(|t| t == WILDCARD_FAILED_SENTINEL) || lf.runner_tag != suite.runner_tag
+    {
+        let note = Some("re-running after build/collection failure");
+        let rc = execute_full_suite(ws, &suite, note, &[]);
+        if rc == 0 {
+            // A stand-in runner of another language clears only its own entry, so drop this one too.
+            save_last_failed(&ws.worktree_id, &lf.runner_tag, &[]);
+        }
+        return rc;
+    }
+    let narrowed = if has_missing_test_file(ws, suite.kind, &lf.targets) {
+        None
+    } else if suite.kind == RunnerKind::GoTest {
+        run_chunked_go_failed(ws, &suite, &lf.targets)
+    } else {
+        let mut extra = Vec::new();
+        append_failed_target_args(suite.kind, &lf.targets, &mut extra);
+        let must_run = (!extra.is_empty()).then_some(lf.targets.as_slice());
+        let note = format!("re-running {} failed target(s)", lf.targets.len());
+        try_execute_suite(ws, &suite, extra, Some(&note), &[], false, &lf.targets, must_run)
+    };
+    narrowed.unwrap_or_else(|| {
+        eprintln!("{STALE_TARGET_NOTE}");
+        execute_full_suite(ws, &suite, None, &[])
+    })
+}
+
+/// Whether test names recorded under one runner tag can be handed to the other runner.
+fn targets_interchangeable(a: &str, b: &str) -> bool {
+    a == b
+        || (matches!(runner_ecosystem(a), "rust" | "js")
+            && runner_ecosystem(a) == runner_ecosystem(b))
+}
+
+/// Vitest and Jest ignore a file filter that matches nothing as long as another one matches.
+fn has_missing_test_file(ws: &WorkspaceIdentity, kind: RunnerKind, targets: &[String]) -> bool {
+    matches!(kind, RunnerKind::Vitest | RunnerKind::Jest)
+        && targets.iter().map(|t| t.split("::").next().unwrap_or(t)).any(|f| {
+            detect_file_lang(f).is_some()
+                && !ws.worktree_root.join(f).exists()
+                && !Path::new(f).exists()
+        })
+}
+
+/// Which tests a passing run really executed, read back from its raw log.
+#[derive(Default)]
+struct RanTests {
+    count: usize,
+    names: HashSet<String>,
+}
+
+impl RanTests {
+    fn absorb(&mut self, kind: RunnerKind, run_id: Option<&str>) {
+        let log = run_id.zip(runs_dir_ref()).map(|(id, dir)| dir.join(format!("{id}.log")));
+        let Some(raw) = log.and_then(|p| fs::read(p).ok()) else { return };
+        let mut engine = StreamDistillEngine::new(kind);
+        engine.feed_chunk(false, &raw);
+        engine.finish_and_format(0, "", Duration::ZERO, None);
+        self.count += engine.acc.passed;
+        // Elsewhere "skipped" means filtered out; for these two the test was reached and opted out.
+        if matches!(kind, RunnerKind::Pytest | RunnerKind::Unittest) {
+            self.count += engine.acc.skipped;
+        }
+        let mut scratch = Vec::new();
+        for line in raw.split(|&b| b == b'\n') {
+            let clean = crate::simd::sanitize_line(line, true, &mut scratch);
+            let Ok(text) = std::str::from_utf8(clean) else { continue };
+            if let Some(name) = passed_test_name(kind, text.trim()) {
+                self.names.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Runners that name each test must have named every target; the others must have run something.
+    fn covers(&self, kind: RunnerKind, targets: &[String]) -> bool {
+        if self.names.is_empty() {
+            self.count > 0
+        } else {
+            targets.iter().all(|t| self.names.contains(rust_or_go_test_name(kind, t)))
+        }
+    }
+}
+
+fn passed_test_name(kind: RunnerKind, line: &str) -> Option<&str> {
+    match kind {
+        RunnerKind::GoTest => line
+            .strip_prefix("--- PASS: ")
+            .or_else(|| line.strip_prefix("--- SKIP: "))
+            .map(|r| r.rsplit_once(" (").map_or(r, |(name, _)| name)),
+        RunnerKind::CargoTest => line
+            .strip_prefix("test ")
+            .and_then(|r| r.strip_suffix(" ... ok"))
+            .map(|n| rust_or_go_test_name(kind, n)),
+        RunnerKind::CargoNextest => {
+            let (status, rest) = line.split_once('[')?;
+            (status.contains("PASS") || status.contains("FLAKY") || status.contains("LEAK"))
+                .then(|| rest.split_once(']').map(|(_, n)| rust_or_go_test_name(kind, n)))?
+        }
+        _ => None,
+    }
+}
+
+/// The bare name a runner filters by: `cargo test` prints a ` - should panic` suffix, and nextest
+/// puts a counter and the binary first (`(3/9) my-crate parser::works`).
+fn rust_or_go_test_name(kind: RunnerKind, recorded: &str) -> &str {
+    match kind {
+        RunnerKind::CargoTest => recorded.strip_suffix(" - should panic").unwrap_or(recorded),
+        RunnerKind::CargoNextest => recorded.split_whitespace().next_back().unwrap_or(recorded),
+        _ => recorded,
+    }
+}
+
+/// `None` when a recorded test no longer exists, exactly like `try_execute_suite`.
+fn run_chunked_go_failed(
+    ws: &WorkspaceIdentity,
+    suite: &PrimarySuite,
+    targets: &[String],
+) -> Option<i32> {
+    let Ok(resolved) = resolve_real_tool(suite.tool_name) else {
+        eprintln!("ztest failed: `go` binary not found");
+        return Some(127);
+    };
+    let batches = collect_argv_batches(targets, platform_max_argv_bytes(&resolved.path), |t| {
+        OsString::from(regex_escape(t))
+    });
+    let (mut first_fail, mut start) = (0i32, 0usize);
+    for batch in batches {
+        let names = &targets[start..start + batch.len()];
+        start += batch.len();
+        let mut extra = Vec::new();
+        append_failed_target_args(suite.kind, names, &mut extra);
+        let rc = try_execute_suite(ws, suite, extra, None, &[], false, names, Some(names))?;
+        if rc != 0 && first_fail == 0 {
+            first_fail = rc;
+        }
+    }
+    Some(first_fail)
 }
 
 fn resolve_python_tool() -> Option<&'static str> {
@@ -405,63 +665,102 @@ fn suite_for_runner_tag(root: &Path, runner_tag: &str) -> Option<PrimarySuite> {
     }
 }
 
+const SUITE_PRIORITY: [Lang; 4] = [Lang::Rust, Lang::Go, Lang::Python, Lang::JsTs];
+
 fn detect_primary_suite(root: &Path) -> Option<PrimarySuite> {
-    if root.join("Cargo.toml").is_file() {
-        return if resolve_real_tool("cargo-nextest").is_ok() {
-            make_suite(RunnerKind::CargoNextest)
+    SUITE_PRIORITY.into_iter().find_map(|l| suite_for_lang(root, l))
+}
+
+fn suite_for_lang(root: &Path, lang: Lang) -> Option<PrimarySuite> {
+    let has = |f: &str| root.join(f).is_file();
+    let installed = |t: &str| resolve_real_tool(t).is_ok();
+    match lang {
+        Lang::Rust if has("Cargo.toml") => make_suite(if installed("cargo-nextest") {
+            RunnerKind::CargoNextest
         } else {
-            make_suite(RunnerKind::CargoTest)
-        };
-    }
-    if root.join("go.mod").is_file() {
-        return make_suite(RunnerKind::GoTest);
-    }
-    if ["pyproject.toml", "pytest.ini", "setup.py"].iter().any(|f| root.join(f).is_file())
-        || root.join("tests").is_dir()
-    {
-        if resolve_real_tool("pytest").is_ok() {
-            return make_suite(RunnerKind::Pytest);
-        }
-        if let Some(s) = make_suite(RunnerKind::Unittest) {
-            return Some(s);
-        }
-    }
-    if root.join("package.json").is_file() {
-        let pkg_txt = fs::read_to_string(root.join("package.json")).unwrap_or_default();
-        if (pkg_txt.contains("vitest") || root.join("vitest.config.ts").is_file())
-            && resolve_real_tool("vitest").is_ok()
+            RunnerKind::CargoTest
+        }),
+        Lang::Go if has("go.mod") => make_suite(RunnerKind::GoTest),
+        Lang::Python
+            if ["pyproject.toml", "pytest.ini", "setup.py"].into_iter().any(has)
+                || root.join("tests").is_dir() =>
         {
-            return make_suite(RunnerKind::Vitest);
+            make_suite(if installed("pytest") { RunnerKind::Pytest } else { RunnerKind::Unittest })
         }
-        if resolve_real_tool("jest").is_ok() {
-            return make_suite(RunnerKind::Jest);
+        Lang::JsTs if has("package.json") => {
+            let pkg_txt = fs::read_to_string(root.join("package.json")).unwrap_or_default();
+            if (pkg_txt.contains("vitest") || has("vitest.config.ts")) && installed("vitest") {
+                make_suite(RunnerKind::Vitest)
+            } else if installed("jest") {
+                make_suite(RunnerKind::Jest)
+            } else {
+                None
+            }
         }
+        _ => None,
     }
-    None
+}
+
+/// Every suite this repository really has, primary first. A marker alone (a `tests/` folder in a
+/// Rust repository, a `package.json` that only holds tooling) does not make a second suite.
+fn detect_suites(root: &Path, walked: &[(String, fs::Metadata)]) -> Vec<PrimarySuite> {
+    let mut found: Vec<PrimarySuite> =
+        SUITE_PRIORITY.into_iter().filter_map(|l| suite_for_lang(root, l)).collect();
+    if found.len() <= 1 {
+        return found;
+    }
+    let has_tests = |lang| walked.iter().any(|(f, _)| is_test_file(lang, f));
+    let uses_js_runner = || {
+        walked.iter().any(|(f, _)| match base_name(f) {
+            "package.json" => fs::read_to_string(root.join(f))
+                .is_ok_and(|t| t.contains("vitest") || t.contains("jest")),
+            b => b.starts_with("vitest.config.") || b.starts_with("jest.config."),
+        })
+    };
+    let is_real = |s: &PrimarySuite| match s.lang {
+        Lang::Rust | Lang::Go => true,
+        Lang::Python => root.join("pytest.ini").is_file() || has_tests(Lang::Python),
+        Lang::JsTs => has_tests(Lang::JsTs) && uses_js_runner(),
+    };
+    if found.iter().any(is_real) {
+        found.retain(is_real);
+    } else {
+        found.truncate(1);
+    }
+    found
 }
 
 fn append_failed_target_args(kind: RunnerKind, targets: &[String], out: &mut Vec<OsString>) {
     match kind {
-        RunnerKind::Pytest => out.extend(targets.iter().map(|t| safe_rel_arg(t))),
-        RunnerKind::Unittest => out.extend(targets.iter().map(OsString::from)),
+        RunnerKind::Pytest | RunnerKind::Unittest => {
+            out.extend(targets.iter().map(|t| safe_rel_arg(t)));
+        }
         RunnerKind::CargoNextest => {
             let expr = targets
                 .iter()
-                .map(|t| format!("test(={})", t.replace(')', "\\)")))
+                .map(|t| {
+                    // Filtersets have no quoting: `test(='x')` looks for a test named `'x'`.
+                    let name = rust_or_go_test_name(kind, t);
+                    let esc = name.replace('\\', "\\\\").replace(')', "\\)").replace(',', "\\,");
+                    format!("test(={esc})")
+                })
                 .collect::<Vec<_>>()
                 .join(" | ");
             if !expr.is_empty() {
                 out.extend([OsString::from("-E"), OsString::from(expr)]);
             }
         }
-        RunnerKind::CargoTest if targets.len() == 1 => out.push(OsString::from(&targets[0])),
+        RunnerKind::CargoTest if targets.len() == 1 => {
+            out.push(safe_rel_arg(rust_or_go_test_name(kind, &targets[0])));
+        }
         RunnerKind::GoTest => {
             let joined = targets
                 .iter()
                 .map(|t| format!("^{}$", regex_escape(t)))
                 .collect::<Vec<_>>()
                 .join("|");
-            out.extend(["./...".into(), "-run".into(), OsString::from(joined)]);
+            // `-v` names each test that ran; without it a pattern matching nothing looks like a pass.
+            out.extend(["./...".into(), "-v".into(), "-run".into(), OsString::from(joined)]);
         }
         RunnerKind::Vitest | RunnerKind::Jest => {
             let (mut files, mut names) = (Vec::new(), Vec::new());
@@ -499,13 +798,45 @@ fn execute_suite(
     full_scope: bool,
     executed_scope: &[String],
 ) -> i32 {
+    try_execute_suite(
+        ws,
+        suite,
+        extra_args,
+        header_note,
+        changed_files,
+        full_scope,
+        executed_scope,
+        None,
+    )
+    .unwrap_or(0)
+}
+
+/// pytest and nextest both exit 4 when a requested test cannot be found.
+fn is_missing_test_exit(kind: RunnerKind, code: i32) -> bool {
+    code == 4 && matches!(kind, RunnerKind::Pytest | RunnerKind::CargoNextest)
+}
+
+/// Runs a suite and records what it learned. Returns `None`, recording nothing, when `must_run`
+/// names tests and the run cannot show that they were executed.
+#[allow(clippy::too_many_arguments)]
+fn try_execute_suite(
+    ws: &WorkspaceIdentity,
+    suite: &PrimarySuite,
+    extra_args: Vec<OsString>,
+    header_note: Option<&str>,
+    changed_files: &[String],
+    full_scope: bool,
+    executed_scope: &[String],
+    must_run: Option<&[String]>,
+) -> Option<i32> {
     let resolved = match resolve_real_tool(suite.tool_name) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
-            return 127;
+            return Some(127);
         }
     };
+    let mut ran = RanTests::default();
     let is_file_list =
         matches!(suite.kind, RunnerKind::Pytest | RunnerKind::Vitest | RunnerKind::Jest)
             && !extra_args.is_empty()
@@ -532,6 +863,16 @@ fn execute_suite(
             suite.kind,
             header_note,
         );
+        if let Some(targets) = must_run {
+            if out.exit_code == 0 {
+                ran.absorb(suite.kind, out.run_id.as_deref());
+            }
+            if is_missing_test_exit(suite.kind, out.exit_code)
+                || (out.exit_code == 0 && !ran.covers(suite.kind, targets))
+            {
+                return None;
+            }
+        }
         // A coalesced result updates this worktree's last-failed list too, but only its leader
         // counts the co-failure, so one failing run is never scored once per waiter.
         if !out.coalesced
@@ -548,7 +889,7 @@ fn execute_suite(
                 executed_scope,
             );
         }
-        return out.exit_code;
+        return Some(out.exit_code);
     }
 
     let (mut overall_exit, mut all_failed, mut unnamed_fail) = (0, Vec::new(), false);
@@ -565,6 +906,12 @@ fn execute_suite(
             suite.kind,
             (idx == 0).then_some(header_note).flatten(),
         );
+        if must_run.is_some() {
+            if is_missing_test_exit(suite.kind, out.exit_code) {
+                return None;
+            }
+            ran.absorb(suite.kind, out.run_id.as_deref());
+        }
         if out.exit_code != 0 {
             if overall_exit == 0 {
                 overall_exit = out.exit_code;
@@ -581,6 +928,9 @@ fn execute_suite(
         }
     }
 
+    if overall_exit == 0 && must_run.is_some_and(|t| !ran.covers(suite.kind, t)) {
+        return None;
+    }
     // A batch that failed without naming a test must still force a full `ztest failed` rerun.
     if unnamed_fail {
         all_failed.push(WILDCARD_FAILED_SENTINEL.into());
@@ -594,7 +944,7 @@ fn execute_suite(
         coalesced: false,
     };
     persist_run_learnings(ws, suite.runner_tag, &synth, changed_files, full_scope, executed_scope);
-    overall_exit
+    Some(overall_exit)
 }
 
 const NON_NARROWING_FLAGS: &[&str] = &[
@@ -616,20 +966,21 @@ fn has_narrowing_args(args: &[OsString]) -> bool {
     args.iter().any(|a| !NON_NARROWING_FLAGS.contains(&a.to_string_lossy().as_ref()))
 }
 
+/// Runs a typed command as is. `None` has the same meaning as in `try_execute_suite`.
 fn run_explicit_distilled_scoped(
     ws: &WorkspaceIdentity,
     cmd_and_args: &[OsString],
     changed_opt: Option<&[String]>,
-    force_full_scope: bool,
     explicit_scope: &[String],
-) -> i32 {
-    let Some((head, tail)) = cmd_and_args.split_first() else { return 1 };
+    must_run: Option<&[String]>,
+) -> Option<i32> {
+    let Some((head, tail)) = cmd_and_args.split_first() else { return Some(1) };
     let tool_name = head.to_string_lossy();
     let resolved = match resolve_real_tool(&tool_name) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
-            return 127;
+            return Some(127);
         }
     };
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(&tool_name, tail);
@@ -643,9 +994,20 @@ fn run_explicit_distilled_scoped(
         &resolved.next_seen,
         kind,
     );
+    if let Some(targets) = must_run {
+        let mut ran = RanTests::default();
+        if out.exit_code == 0 {
+            ran.absorb(kind, out.run_id.as_deref());
+        }
+        if is_missing_test_exit(kind, out.exit_code)
+            || (out.exit_code == 0 && !ran.covers(kind, targets))
+        {
+            return None;
+        }
+    }
     if !out.coalesced {
         let rtag = runner_tag_for(kind, eff_tool);
-        let full = force_full_scope || !has_narrowing_args(eff_args);
+        let full = explicit_scope.is_empty() && !has_narrowing_args(eff_args);
         let derived: Vec<String>;
         let scope_ref: &[String] = if !explicit_scope.is_empty() || full {
             explicit_scope
@@ -655,7 +1017,7 @@ fn run_explicit_distilled_scoped(
         };
         persist_run_learnings(ws, &rtag, &out, changed_opt.unwrap_or(&[]), full, scope_ref);
     }
-    out.exit_code
+    Some(out.exit_code)
 }
 
 fn fallback_explicit_or_err(explicit_cmd: &[OsString], err_msg: &str) -> i32 {
@@ -725,6 +1087,14 @@ fn target_in_scope(target: &str, executed_scope: &[String]) -> bool {
     })
 }
 
+/// The failures still recorded for `runner_tag` itself (not another runner of its language).
+fn load_failed_targets(ws: &WorkspaceIdentity, runner_tag: &str) -> Vec<String> {
+    load_last_failed(&ws.worktree_id)
+        .into_iter()
+        .find(|lf| lf.runner_tag == runner_tag)
+        .map_or_else(Vec::new, |lf| lf.targets)
+}
+
 fn persist_run_learnings(
     ws: &WorkspaceIdentity,
     runner_tag: &str,
@@ -736,22 +1106,20 @@ fn persist_run_learnings(
     if out.exit_code == 0 {
         if full_scope {
             save_last_failed(&ws.worktree_id, runner_tag, &[]);
-        } else if let Some(prev) = load_last_failed(&ws.worktree_id)
-            && prev.runner_tag == runner_tag
-        {
-            let rem: Vec<String> =
-                prev.targets.into_iter().filter(|t| !target_in_scope(t, executed_scope)).collect();
-            save_last_failed(&ws.worktree_id, runner_tag, &rem);
+        } else {
+            let prev = load_failed_targets(ws, runner_tag);
+            if !prev.is_empty() {
+                let rem: Vec<String> =
+                    prev.into_iter().filter(|t| !target_in_scope(t, executed_scope)).collect();
+                save_last_failed(&ws.worktree_id, runner_tag, &rem);
+            }
         }
         return;
     }
     if !out.failed_targets.is_empty() {
         let mut combined = out.failed_targets.clone();
-        if !full_scope
-            && let Some(prev) = load_last_failed(&ws.worktree_id)
-            && prev.runner_tag == runner_tag
-        {
-            for old in prev.targets {
+        if !full_scope {
+            for old in load_failed_targets(ws, runner_tag) {
                 if old != WILDCARD_FAILED_SENTINEL
                     && !target_in_scope(&old, executed_scope)
                     && !combined.contains(&old)
@@ -776,10 +1144,23 @@ fn persist_run_learnings(
 // -------------------------------------------------------------------------
 
 struct RepoGraph {
+    /// Every walked source file, sorted.
     files: Vec<String>,
     reverse_deps: HashMap<String, Vec<String>>,
-    cargo_packages: Vec<(String, String)>,
-    cargo_excludes: Vec<String>,
+    cargo: CargoLayout,
+    go_modules: Vec<(String, String)>,
+    js_package_dirs: Vec<String>,
+    /// Documents named by a test or compiled into a crate; `*` stands for any of them.
+    doc_mentions: HashSet<String>,
+    /// Imports exist that this scanner cannot follow, so "nothing imports it" proves nothing.
+    python_opaque: bool,
+    js_opaque: bool,
+}
+
+impl RepoGraph {
+    fn has_file(&self, rel: &str) -> bool {
+        self.files.binary_search_by(|f| f.as_str().cmp(rel)).is_ok()
+    }
 }
 
 enum SelectionPlan {
@@ -794,14 +1175,16 @@ pub(crate) fn compute_reverse_reachable_with_files(
     stat_cache: Option<&mut WorktreeStatCache>,
     seeds: &[String],
 ) -> HashSet<String> {
-    let graph = build_or_load_repo_graph(ws, prewalked, stat_cache);
+    let graph = build_or_load_repo_graph(ws, prewalked, stat_cache, seeds);
     bfs_reverse_reachability(&graph, seeds)
 }
 
+/// `changed` files that are gone from disk still resolve, so whatever imported them is found.
 fn build_or_load_repo_graph(
     ws: &WorkspaceIdentity,
     prewalked: Option<&[(String, fs::Metadata)]>,
     caller_stat_cache: Option<&mut WorktreeStatCache>,
+    changed: &[String],
 ) -> RepoGraph {
     let root = &ws.worktree_root;
     let mut owned_stat_cache;
@@ -825,9 +1208,8 @@ fn build_or_load_repo_graph(
     };
 
     let mut file_entries: Vec<(&str, Lang, u64)> = Vec::with_capacity(walked.len());
-    let mut all_files_set: HashSet<String> = HashSet::with_capacity(walked.len());
-    let mut py_src_roots: HashSet<String> =
-        [String::new(), "src".to_string()].into_iter().collect();
+    let mut all_files_set: HashSet<String> =
+        changed.iter().filter(|c| detect_file_lang(c).is_some()).cloned().collect();
 
     for (rel, meta) in walked {
         let Some(lang) = detect_file_lang(rel) else { continue };
@@ -846,15 +1228,6 @@ fn build_or_load_repo_graph(
             index.insert(bhash, lang.as_u8(), extract_imports_for_lang(lang, &bytes));
         }
 
-        if lang == Lang::Python
-            && rel.ends_with("/__init__.py")
-            && let Some((parent, _)) = rel.rsplit_once('/')
-            && let Some((grand, _)) = parent.rsplit_once('/')
-            && (grand == "src" || grand.ends_with("/src"))
-        {
-            py_src_roots.insert(grand.to_string());
-        }
-
         all_files_set.insert(rel.clone());
         file_entries.push((rel.as_str(), lang, bhash));
     }
@@ -863,54 +1236,90 @@ fn build_or_load_repo_graph(
         stat_cache.save_if_dirty(&ws.worktree_id);
     }
 
-    let py_roots_vec: Vec<String> = py_src_roots.into_iter().collect();
     let mut go_dir_files: HashMap<String, Vec<String>> = HashMap::new();
-    for &(rel, lang, _) in &file_entries {
-        if lang == Lang::Go {
-            go_dir_files.entry(parent_dir_str(rel).to_string()).or_default().push(rel.to_string());
-        }
+    for rel in all_files_set.iter().filter(|f| f.ends_with(".go")) {
+        go_dir_files.entry(parent_dir_str(rel).to_string()).or_default().push(rel.clone());
     }
-
-    let (cargo_packages, cargo_excludes) = if root.join("Cargo.toml").is_file() {
-        discover_cargo_packages_from_walked(root, walked)
+    let has_lang = |l| file_entries.iter().any(|&(_, lang, _)| lang == l);
+    let cargo = if root.join("Cargo.toml").is_file() {
+        discover_cargo_layout(root, walked)
     } else {
-        (Vec::new(), Vec::new())
+        CargoLayout::default()
     };
-
+    let js =
+        if has_lang(Lang::JsTs) { JsLayout::discover(root, walked) } else { JsLayout::default() };
+    let go_modules =
+        if has_lang(Lang::Go) { discover_go_modules(root, walked) } else { Vec::new() };
     let resolver = ImportResolver {
         all_files: &all_files_set,
         lower_map: OnceLock::new(),
-        py_src_roots: &py_roots_vec,
+        py_tops: index_python_roots(root, walked, &all_files_set),
         go_dir_files: &go_dir_files,
-        cargo_packages: &cargo_packages,
+        go_modules: &go_modules,
+        cargo_packages: &cargo.packages,
+        js: &js,
     };
 
     let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::with_capacity(file_entries.len());
     let mut files = Vec::with_capacity(file_entries.len());
+    let mut doc_mentions = HashSet::new();
+    let (mut python_opaque, mut js_opaque) = (false, js.unreadable_config);
 
     for &(importer, lang, bhash) in &file_entries {
         files.push(importer.to_string());
         if lang == Lang::Python {
             let mut pdir = parent_dir_str(importer);
             while !pdir.is_empty() {
-                let init_cand = format!("{pdir}/__init__.py");
-                if init_cand != importer && all_files_set.contains(&init_cand) {
-                    reverse_deps.entry(init_cand).or_default().push(importer.to_string());
+                for init_cand in [format!("{pdir}/__init__.py"), format!("{pdir}/__init__.pyi")] {
+                    if init_cand != importer && all_files_set.contains(&init_cand) {
+                        reverse_deps.entry(init_cand).or_default().push(importer.to_string());
+                    }
                 }
                 pdir = parent_dir_str(pdir);
             }
         }
-        if let Some(specs) = index.get(bhash, lang.as_u8()) {
-            for spec in specs {
-                for target in resolver.resolve(lang, importer, spec) {
-                    reverse_deps.entry(target).or_default().push(importer.to_string());
+        if lang == Lang::JsTs
+            && js.packages.len() > 1
+            && let Some(pkg) = js.named_package_of(importer)
+        {
+            // Importing a workspace package by name can reach any of its files.
+            reverse_deps.entry(importer.to_string()).or_default().push(js_package_node(&pkg.dir));
+        }
+        let is_test = is_test_file(lang, importer) || in_test_dir(importer);
+        for spec in index.get(bhash, lang.as_u8()).unwrap_or_default() {
+            if let Some(doc) = spec.strip_prefix(DOC_MENTION) {
+                if is_test || (lang == Lang::Rust && !matches!(doc, "*" | "docs/")) {
+                    doc_mentions.insert(doc.to_string());
                 }
+                continue;
+            }
+            let targets = if spec == DYNAMIC_IMPORT {
+                Vec::new()
+            } else {
+                resolver.resolve(lang, importer, spec)
+            };
+            if targets.is_empty() {
+                python_opaque |= lang == Lang::Python && spec == DYNAMIC_IMPORT;
+                js_opaque |= lang == Lang::JsTs && js.looks_internal(spec);
+            }
+            for target in targets {
+                reverse_deps.entry(target).or_default().push(importer.to_string());
             }
         }
     }
 
     index.save_if_dirty(&ws.common_id);
-    RepoGraph { files, reverse_deps, cargo_packages, cargo_excludes }
+    let js_package_dirs = js.packages.into_iter().map(|p| p.dir).collect();
+    RepoGraph {
+        files,
+        reverse_deps,
+        cargo,
+        go_modules,
+        js_package_dirs,
+        doc_mentions,
+        python_opaque,
+        js_opaque,
+    }
 }
 
 fn select_affected_tests(
@@ -931,9 +1340,15 @@ fn select_affected_tests(
             code_changed.push(c.clone());
         } else if detect_file_lang(c).is_some() || c.ends_with("Cargo.toml") {
             code_changed.push(c.clone());
-        } else if !is_pure_doc_or_asset(c) {
+        } else if !is_untested_doc(graph, c) {
             return SelectionPlan::FullSuite;
         }
+    }
+    // A source file the walk skipped (inside `dist/`, a dot folder...) has no known dependents.
+    let is_unscanned =
+        |c: &String| detect_file_lang(c).is_some() && !graph.has_file(c) && root.join(c).exists();
+    if code_changed.iter().any(is_unscanned) {
+        return SelectionPlan::FullSuite;
     }
     if code_changed.is_empty() {
         return SelectionPlan::RunNothing;
@@ -941,7 +1356,7 @@ fn select_affected_tests(
 
     match suite.lang {
         Lang::Rust => select_rust_crates(root, graph, &code_changed),
-        Lang::Go => select_go_packages(graph, &code_changed),
+        Lang::Go => select_go_packages(root, graph, &code_changed),
         Lang::Python | Lang::JsTs => {
             let all_tests: Vec<String> =
                 graph.files.iter().filter(|f| is_test_file(suite.lang, f)).cloned().collect();
@@ -976,6 +1391,30 @@ fn select_affected_tests(
                 .collect();
             affected.extend(cofail_boost);
 
+            let opaque = match suite.lang {
+                Lang::Python => graph.python_opaque,
+                _ => graph.js_opaque || graph.js_package_dirs.len() > 1,
+            };
+            if opaque {
+                let tested = files_reaching(graph, &all_tests);
+                let untraced = code_changed.iter().filter(|c| {
+                    detect_file_lang(c) == Some(suite.lang) && !tested.contains(c.as_str())
+                });
+                for c in untraced {
+                    // `ends_with("conftest.py")` files were already mapped to their folder's tests.
+                    if base_name(c) == "conftest.py" {
+                        continue;
+                    }
+                    let pkg = graph.js_package_dirs.iter().find(|d| path_in_dir(c, d));
+                    let before = affected.len();
+                    if let Some(dir) = pkg.filter(|d| !d.is_empty()) {
+                        affected.extend(all_tests.iter().filter(|t| path_in_dir(t, dir)).cloned());
+                    }
+                    if affected.len() == before {
+                        return SelectionPlan::FullSuite;
+                    }
+                }
+            }
             if affected.is_empty() {
                 if code_changed
                     .iter()
@@ -1005,21 +1444,19 @@ fn prioritize_all_test_files(
     suite: &PrimarySuite,
     changed: &[String],
 ) -> Option<Vec<String>> {
-    let graph = build_or_load_repo_graph(ws, None, None);
+    let graph = build_or_load_repo_graph(ws, None, None, changed);
     let mut all_tests: Vec<String> =
         graph.files.iter().filter(|f| is_test_file(suite.lang, f)).cloned().collect();
     if all_tests.len() <= 1 {
         return None;
     }
     let last_failed_files: HashSet<String> = load_last_failed(&ws.worktree_id)
-        .map(|lf| {
-            lf.targets
-                .into_iter()
-                .filter(|t| t != WILDCARD_FAILED_SENTINEL)
-                .map(|t| t.split("::").next().unwrap_or(&t).to_string())
-                .collect()
-        })
-        .unwrap_or_default();
+        .into_iter()
+        .filter(|lf| lf.runner_tag == suite.runner_tag)
+        .flat_map(|lf| lf.targets)
+        .filter(|t| t != WILDCARD_FAILED_SENTINEL)
+        .map(|t| t.split("::").next().unwrap_or(&t).to_string())
+        .collect();
     let reachable =
         if changed.is_empty() { HashSet::new() } else { bfs_reverse_reachability(&graph, changed) };
     let cofail = CoFailureMatrix::load(&ws.common_id);
@@ -1054,14 +1491,40 @@ fn bfs_reverse_reachability(graph: &RepoGraph, seeds: &[String]) -> HashSet<Stri
             }
         }
     }
+    visited.retain(|v| !v.starts_with(JS_PACKAGE_NODE));
     visited
 }
 
+/// Everything `tests` depend on, directly or not (the tests themselves included).
+fn files_reaching<'a>(graph: &'a RepoGraph, tests: &'a [String]) -> HashSet<&'a str> {
+    let mut imports: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (target, importers) in &graph.reverse_deps {
+        for imp in importers {
+            imports.entry(imp).or_default().push(target);
+        }
+    }
+    let mut seen: HashSet<&str> = tests.iter().map(String::as_str).collect();
+    let mut stack: Vec<&str> = seen.iter().copied().collect();
+    while let Some(cur) = stack.pop() {
+        for &next in imports.get(cur).into_iter().flatten() {
+            if seen.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    seen
+}
+
 fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> SelectionPlan {
-    if changed.iter().any(|c| c == "Cargo.toml" || c == "Cargo.lock") {
+    if changed.iter().any(|c| {
+        c == "Cargo.toml"
+            || c == "Cargo.lock"
+            || graph.cargo.opaque_dirs.iter().any(|d| path_in_dir(c, d))
+    }) {
         return SelectionPlan::FullSuite;
     }
-    if graph.cargo_packages.len() <= 1 {
+    let packages = &graph.cargo.packages;
+    if packages.len() <= 1 {
         if !changed.is_empty()
             && !fs::read_to_string(root.join("Cargo.toml")).is_ok_and(|t| t.contains("[[test]]"))
         {
@@ -1110,61 +1573,160 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
         return SelectionPlan::FullSuite;
     }
 
-    // Nothing imports a manifest, so a changed one is traced through its crate's root files.
-    let mut seeds = changed.to_vec();
-    for pkg_dir in changed.iter().filter_map(|c| c.strip_suffix("/Cargo.toml")) {
-        let roots = [format!("{pkg_dir}/src/lib.rs"), format!("{pkg_dir}/src/main.rs")];
-        seeds.extend(roots.into_iter().filter(|r| graph.files.contains(r)));
-    }
-    let reachable = bfs_reverse_reachability(graph, &seeds);
-    let mut affected_pkgs = Vec::new();
+    let reachable = bfs_reverse_reachability(graph, changed);
+    let mut affected_pkgs: Vec<&str> = Vec::new();
     for path in reachable.iter().chain(changed.iter()) {
-        if graph.cargo_excludes.iter().any(|ex| path_in_dir(path, ex)) {
+        if graph.cargo.excludes.iter().any(|ex| path_in_dir(path, ex)) {
             continue;
         }
-        let Some((_, pkg)) = lookup_cargo_pkg_entry(&graph.cargo_packages, path) else {
+        let Some((_, pkg)) = lookup_cargo_pkg_entry(packages, path) else {
             return SelectionPlan::FullSuite;
         };
-        affected_pkgs.push(pkg.to_string());
+        if !affected_pkgs.contains(&pkg) {
+            affected_pkgs.push(pkg);
+        }
+    }
+    // Macros, re-exports and fully qualified paths need no `use`, so manifests decide who depends.
+    let mut next = 0;
+    while next < affected_pkgs.len() {
+        for dep in graph.cargo.dependents.get(affected_pkgs[next]).into_iter().flatten() {
+            if !affected_pkgs.contains(&dep.as_str()) {
+                affected_pkgs.push(dep);
+            }
+        }
+        next += 1;
     }
     affected_pkgs.sort_unstable();
-    affected_pkgs.dedup();
-    if affected_pkgs.is_empty() || affected_pkgs.len() >= graph.cargo_packages.len() {
+    if affected_pkgs.is_empty() || affected_pkgs.len() >= packages.len() {
         return SelectionPlan::FullSuite;
     }
-    let skipped = graph.cargo_packages.len().saturating_sub(affected_pkgs.len());
-    let mut extra_args = Vec::with_capacity(affected_pkgs.len() * 2);
-    for pkg in affected_pkgs {
-        extra_args.extend(["-p".into(), OsString::from(pkg)]);
-    }
+    let skipped = packages.len() - affected_pkgs.len();
+    let extra_args =
+        affected_pkgs.into_iter().flat_map(|p| ["-p".into(), OsString::from(p)]).collect();
     SelectionPlan::Narrowed { extra_args, skipped_count: skipped }
 }
 
+#[derive(Default)]
+struct CargoLayout {
+    /// `(folder, package name)`, deepest folder first.
+    packages: Vec<(String, String)>,
+    excludes: Vec<String>,
+    /// Folders whose crates may or may not belong to the workspace; a change there runs everything.
+    opaque_dirs: Vec<String>,
+    /// Package name -> packages whose manifest depends on it.
+    dependents: HashMap<String, Vec<String>>,
+}
+
 /// Discovers Cargo workspace members directly from pre-walked `Cargo.toml` entries (`0` extra walk!).
-fn discover_cargo_packages_from_walked(
-    root: &Path,
-    walked: &[(String, fs::Metadata)],
-) -> (Vec<(String, String)>, Vec<String>) {
-    let excludes = fs::read_to_string(root.join("Cargo.toml"))
-        .map_or_else(|_| Vec::new(), |t| parse_cargo_workspace_excludes(&t));
-    let mut pkgs = Vec::new();
+fn discover_cargo_layout(root: &Path, walked: &[(String, fs::Metadata)]) -> CargoLayout {
+    let root_txt = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let list = |key| -> Vec<String> {
+        toml_string_list(&root_txt, "[workspace]", key)
+            .iter()
+            .map(|p| p.trim_start_matches("./").trim_matches('/').to_string())
+            .filter(|p| !p.is_empty())
+            .collect()
+    };
+    let members = list("members");
+    let (glob_excludes, excludes): (Vec<_>, Vec<_>) =
+        list("exclude").into_iter().partition(|e| e.contains('*'));
+    let mut layout = CargoLayout { excludes, ..CargoLayout::default() };
+    let mut manifests = Vec::new();
     for (rel, _) in walked {
-        let Some(rel_dir) =
+        let Some(dir) =
             (rel == "Cargo.toml").then_some("").or_else(|| rel.strip_suffix("/Cargo.toml"))
         else {
             continue;
         };
-        if excludes.iter().any(|ex| path_in_dir(rel_dir, ex)) {
+        if layout.excludes.iter().any(|ex| path_in_dir(dir, ex)) {
+            continue;
+        }
+        let looks_like_test_data = dir.split('/').any(|seg| {
+            is_fixture_segment(seg) || matches!(seg, "tests" | "test" | "examples" | "benches")
+        });
+        if glob_excludes.iter().any(|g| glob_covers(g, dir))
+            || (looks_like_test_data && !members.iter().any(|m| glob_match(m, dir)))
+        {
+            layout.opaque_dirs.push(dir.to_string());
             continue;
         }
         if let Ok(txt) = fs::read_to_string(root.join(rel))
             && let Some(name) = parse_cargo_pkg_name(&txt)
         {
-            pkgs.push((rel_dir.to_string(), name));
+            manifests.push((name.clone(), manifest_dependency_words(&txt, false)));
+            layout.packages.push((dir.to_string(), name));
         }
     }
-    pkgs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-    (pkgs, excludes)
+    // `[workspace.dependencies] short = { package = "long" }` lets members write just `short`.
+    let renames: Vec<HashSet<String>> = root_txt
+        .lines()
+        .filter(|l| l.contains("package"))
+        .map(|l| manifest_dependency_words(&format!("[dependencies]\n{l}"), true))
+        .collect();
+    for (_, name) in &layout.packages {
+        let id = name.replace('-', "_");
+        let aliases: Vec<&HashSet<String>> = renames.iter().filter(|r| r.contains(&id)).collect();
+        let users: Vec<String> = manifests
+            .iter()
+            .filter(|(user, words)| {
+                user != name
+                    && (words.contains(&id) || aliases.iter().any(|a| !a.is_disjoint(words)))
+            })
+            .map(|(user, _)| user.clone())
+            .collect();
+        layout.dependents.insert(name.clone(), users);
+    }
+    layout.packages.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    layout
+}
+
+/// Every word in a manifest's dependency tables (keys, `package = "..."` renames, paths), with `-`
+/// as `_`. A superset of the real dependencies: an extra word can only select an extra crate.
+fn manifest_dependency_words(toml_txt: &str, names_only: bool) -> HashSet<String> {
+    let mut words = HashSet::new();
+    let mut in_deps = false;
+    for line in toml_txt.lines() {
+        let t = line.split('#').next().unwrap_or(line).trim();
+        if t.starts_with('[') && t.ends_with(']') && !t.contains('=') {
+            in_deps = t.contains("dependencies") && !t.starts_with("[workspace");
+        }
+        if in_deps {
+            words.extend(
+                t.split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_')))
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.replace('-', "_")),
+            );
+        }
+    }
+    if names_only {
+        for generic in
+            ["dependencies", "package", "path", "version", "features", "workspace", "true", "false"]
+        {
+            words.remove(generic);
+        }
+        words.retain(|w| !w.starts_with(|c: char| c.is_ascii_digit()));
+    }
+    words
+}
+
+/// `*` matches within one path segment, `**` across segments.
+fn glob_match(pat: &str, path: &str) -> bool {
+    let Some((head, rest)) = pat.split_once('*') else { return pat == path };
+    let Some(tail) = path.strip_prefix(head) else { return false };
+    let (rest, crosses) = rest.strip_prefix('*').map_or((rest, false), |r| (r, true));
+    tail.char_indices()
+        .map(|(i, c)| (i, c == '/'))
+        .chain([(tail.len(), true)])
+        .scan(false, |stop, (i, is_sep)| {
+            let done = std::mem::replace(stop, *stop || (is_sep && !crosses));
+            (!done).then_some(i)
+        })
+        .any(|i| glob_match(rest, &tail[i..]))
+}
+
+/// Whether `dir` or one of its parent folders matches `pat`.
+fn glob_covers(pat: &str, dir: &str) -> bool {
+    dir.match_indices('/').map(|(i, _)| i).chain([dir.len()]).any(|i| glob_match(pat, &dir[..i]))
 }
 
 fn lookup_cargo_pkg_entry<'a>(
@@ -1195,44 +1757,33 @@ fn parse_cargo_pkg_name(toml_txt: &str) -> Option<String> {
     None
 }
 
-fn parse_cargo_workspace_excludes(toml_txt: &str) -> Vec<String> {
-    let (mut in_ws, mut collecting, mut buf) = (false, false, String::new());
+/// The strings of `key = ["a", "b"]` (or `key = "a"`) inside one TOML table, over any line breaks.
+fn toml_string_list(toml_txt: &str, table: &str, key: &str) -> Vec<String> {
+    let (mut in_table, mut collecting, mut out) = (false, false, Vec::new());
     for line in toml_txt.lines() {
         let t = line.split('#').next().unwrap_or(line).trim();
-        if t.starts_with('[') {
-            in_ws = t == "[workspace]";
+        let values = if collecting {
+            t
+        } else if t.starts_with('[') {
+            in_table = t == table;
+            continue;
+        } else if in_table
+            && let Some(rhs) = t.strip_prefix(key).and_then(|r| r.trim_start().strip_prefix('='))
+        {
+            collecting = rhs.contains('[');
+            rhs
+        } else {
+            continue;
+        };
+        out.extend(values.split(['"', '\'']).skip(1).step_by(2).map(str::to_string));
+        if values.contains(']') {
             collecting = false;
-        } else if in_ws {
-            if !collecting {
-                if let Some(rhs) = t.strip_prefix("exclude")
-                    && let Some((_, val)) = rhs.split_once('=')
-                {
-                    buf.push_str(val);
-                    if val.contains(']') {
-                        break;
-                    }
-                    collecting = true;
-                }
-            } else {
-                buf.push(' ');
-                buf.push_str(t);
-                if t.contains(']') {
-                    break;
-                }
-            }
         }
     }
-    let Some((_, inside)) = buf.split_once('[') else { return Vec::new() };
-    let Some((items, _)) = inside.split_once(']') else { return Vec::new() };
-    items
-        .split(',')
-        .map(|p| p.trim().trim_matches(['"', '\'']).trim_matches('/'))
-        .filter(|s| !s.is_empty() && !s.contains('*'))
-        .map(str::to_string)
-        .collect()
+    out
 }
 
-fn select_go_packages(graph: &RepoGraph, changed: &[String]) -> SelectionPlan {
+fn select_go_packages(root: &Path, graph: &RepoGraph, changed: &[String]) -> SelectionPlan {
     if changed.iter().any(|c| c == "go.mod" || c == "go.sum") {
         return SelectionPlan::FullSuite;
     }
@@ -1244,10 +1795,28 @@ fn select_go_packages(graph: &RepoGraph, changed: &[String]) -> SelectionPlan {
     let reachable = bfs_reverse_reachability(graph, changed);
     let mut affected_dirs = Vec::new();
     for f in reachable.iter().chain(changed.iter()) {
-        if f.ends_with(".go") {
-            affected_dirs.push(parent_dir_str(f).to_string());
-        } else {
+        if !f.ends_with(".go") {
             return SelectionPlan::FullSuite;
+        }
+        let dir = parent_dir_str(f);
+        // A folder that lost its last Go file is no longer a package.
+        if all_go_dirs.contains(dir) {
+            affected_dirs.push(dir.to_string());
+        }
+    }
+    if !root.join("go.work").is_file() {
+        // `go test` in the root module refuses packages of a nested one.
+        let is_nested = |d: &str| {
+            graph.go_modules.iter().any(|(_, m)| {
+                !m.is_empty() && path_in_dir(d, m) && root.join(m).join("go.mod").is_file()
+            })
+        };
+        let before = affected_dirs.len();
+        affected_dirs.retain(|d| !is_nested(d));
+        if affected_dirs.len() < before {
+            eprintln!(
+                "ztest quick: warning: changes reach a nested Go module; run its tests from its own folder"
+            );
         }
     }
     affected_dirs.sort_unstable();
@@ -1280,30 +1849,45 @@ pub(crate) fn is_sql_file(rel_path: &str) -> bool {
 pub(crate) fn detect_file_lang(rel_path: &str) -> Option<Lang> {
     const BY_EXT: [(Lang, &[&str]); 4] = [
         (Lang::Rust, &["rs"]),
-        (Lang::Python, &["py"]),
+        (Lang::Python, &["py", "pyi"]),
         (Lang::JsTs, &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]),
         (Lang::Go, &["go"]),
     ];
     BY_EXT.into_iter().find(|(_, exts)| has_ext(rel_path, exts)).map(|(lang, _)| lang)
 }
 
+fn base_name(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
 fn is_test_file(lang: Lang, rel: &str) -> bool {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let base = base_name(rel);
+    let mut dirs = parent_dir_str(rel).split('/');
     match lang {
         Lang::Python => {
-            (base.starts_with("test_") && base.ends_with(".py")) || base.ends_with("_test.py")
+            base.ends_with(".py")
+                && (base.starts_with("test_")
+                    || base.ends_with("_test.py")
+                    || base == "tests.py"
+                    || (base.starts_with("check_") && dirs.any(|d| matches!(d, "test" | "tests"))))
         }
         Lang::JsTs => {
-            let named = base.contains(".test.") || base.contains(".spec.");
-            let in_dunder_tests = parent_dir_str(rel).split('/').any(|seg| seg == "__tests__")
-                && !["helper", "setup", "fixture", "mock", "util"]
-                    .iter()
-                    .any(|k| base.to_ascii_lowercase().contains(k));
-            (named && detect_file_lang(base) == Some(Lang::JsTs))
-                || (in_dunder_tests && has_ext(base, &["ts", "tsx", "js", "jsx", "mjs", "cjs"]))
+            if detect_file_lang(base) != Some(Lang::JsTs) || base.contains(".d.") {
+                return false;
+            }
+            let named = [".test.", ".tests.", ".spec.", ".cy."].iter().any(|k| base.contains(k));
+            let in_dunder_tests = if parent_dir_str(rel).ends_with("__tests__") {
+                !base.starts_with("setup.")
+            } else {
+                dirs.any(|seg| seg == "__tests__")
+                    && !["helper", "setup", "fixture", "mock", "util"]
+                        .iter()
+                        .any(|k| base.to_ascii_lowercase().contains(k))
+            };
+            named || in_dunder_tests
         }
         Lang::Go => base.ends_with("_test.go"),
-        Lang::Rust => rel.starts_with("tests/") || rel.contains("/tests/"),
+        Lang::Rust => dirs.any(|d| d == "tests"),
     }
 }
 
@@ -1312,42 +1896,109 @@ const GLOBAL_CFG_NAMES: &[&str] = &[
     "pyproject.toml",
     "tox.ini",
     "setup.cfg",
+    "setup.py",
+    "sitecustomize.py",
+    "usercustomize.py",
     "package.json",
-    "tsconfig.json",
-    "vitest.config.ts",
-    "vitest.config.js",
-    "vitest.config.mts",
-    "jest.config.js",
-    "jest.config.ts",
-    "jest.config.mjs",
     "build.rs",
     "rust-toolchain.toml",
-    ".env",
+    "rust-toolchain",
 ];
 
+const GLOBAL_SETUP_PREFIXES: &[&str] = &[
+    ".env",
+    "vitest.setup.",
+    "jest.setup.",
+    "setupTests.",
+    "setupFiles",
+    "globalSetup.",
+    "globalTeardown.",
+];
+
+/// Files every test may depend on without importing them. A nested `conftest.py` is not one of
+/// them: it only reaches its own folder.
 fn is_global_config_or_fixture(rel: &str) -> bool {
-    let base = rel.rsplit('/').next().unwrap_or(rel);
+    let base = base_name(rel);
+    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
+    let is_code_config = detect_file_lang(base) == Some(Lang::JsTs)
+        && (stem.ends_with(".config") || stem.ends_with(".conf"));
+    let is_rc_file = base.starts_with('.')
+        && (stem.ends_with("rc") || base.ends_with("rc"))
+        && (base == stem || has_ext(base, &["js", "cjs", "mjs", "ts", "json", "yaml", "yml"]));
     rel == "conftest.py"
         || GLOBAL_CFG_NAMES.contains(&base)
-        || ["vitest.setup.", "jest.setup.", "setupTests."].iter().any(|p| base.starts_with(p))
-        || parent_dir_str(rel).split('/').any(|seg| matches!(seg, "fixtures" | "testdata"))
+        || GLOBAL_SETUP_PREFIXES.iter().any(|p| base.starts_with(p))
+        || is_code_config
+        || is_rc_file
+        || is_js_tool_config(base)
+        || in_fixture_dir(rel)
 }
 
-const DOC_ASSET_EXTS: &[&str] =
-    &["md", "mdx", "rst", "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "pdf"];
+fn is_fixture_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        "fixture"
+            | "fixtures"
+            | "__fixtures__"
+            | "__mocks__"
+            | "testdata"
+            | "snapshots"
+            | "__snapshots__"
+            | "golden"
+    )
+}
 
-fn is_pure_doc_or_asset(rel: &str) -> bool {
-    if parent_dir_str(rel).split('/').any(|seg| {
-        matches!(seg, "tests" | "test" | "fixtures" | "testdata" | "snapshots" | "golden")
-    }) {
+fn in_fixture_dir(rel: &str) -> bool {
+    parent_dir_str(rel).split('/').any(is_fixture_segment)
+}
+
+fn in_test_dir(rel: &str) -> bool {
+    base_name(rel) == "conftest.py"
+        || parent_dir_str(rel)
+            .split('/')
+            .any(|s| matches!(s, "test" | "tests" | "__tests__") || is_fixture_segment(s))
+}
+
+/// Prose no test reads. Images, data files and Markdown inside source folders are often loaded by
+/// the code under test, so they are not in this group.
+fn is_untested_doc(graph: &RepoGraph, rel: &str) -> bool {
+    if in_test_dir(rel) {
         return false;
     }
-    let base = rel.rsplit('/').next().unwrap_or(rel);
-    if matches!(base, "LICENSE" | "README" | "CHANGELOG" | ".gitignore") {
-        return true;
-    }
-    has_ext(base, DOC_ASSET_EXTS)
+    let base = base_name(rel);
+    let in_docs = rel.starts_with("docs/") || rel.starts_with("doc/");
+    let is_doc = base == ".gitignore"
+        || is_project_doc_name(base)
+        || (has_ext(base, &["md", "rst"]) && (in_docs || !rel.contains('/')));
+    is_doc
+        && !graph.doc_mentions.contains(base)
+        && !graph.doc_mentions.contains("*")
+        && !(in_docs && graph.doc_mentions.contains("docs/"))
 }
+
+fn is_project_doc_name(base: &str) -> bool {
+    let (stem, ext) = base.split_once('.').unwrap_or((base, "md"));
+    matches!(ext, "md" | "rst" | "txt")
+        && matches!(
+            stem,
+            "README"
+                | "CHANGELOG"
+                | "CHANGES"
+                | "LICENSE"
+                | "LICENCE"
+                | "COPYING"
+                | "NOTICE"
+                | "AUTHORS"
+                | "CONTRIBUTING"
+                | "SECURITY"
+                | "CODE_OF_CONDUCT"
+        )
+}
+
+/// Marks an import whose target is computed at run time.
+const DYNAMIC_IMPORT: &str = "dyn:";
+/// Prefixes the base name of a document that appears in a string literal.
+const DOC_MENTION: &str = "doc:";
 
 fn extract_imports_for_lang(lang: Lang, bytes: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(bytes);
@@ -1358,167 +2009,254 @@ fn extract_imports_for_lang(lang: Lang, bytes: &[u8]) -> Vec<String> {
         Lang::Rust => extract_rust_imports(&text, &mut out),
         Lang::Go => extract_go_imports(&text, &mut out),
     }
+    extract_doc_mentions(&text, &mut out);
     out.sort_unstable();
     out.dedup();
     out
 }
 
+fn extract_doc_mentions(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        let is_embed = line.starts_with("//go:embed");
+        let is_quote = |c: char| matches!(c, '"' | '\'' | '`') || (is_embed && c == ' ');
+        if !line.contains(is_quote) {
+            continue;
+        }
+        for lit in line.split(is_quote).skip(1) {
+            let base = base_name(lit);
+            if has_ext(base, &["md", "rst"]) && base.contains(['*', '{', '$', '%'])
+                || matches!(base, ".md" | ".rst")
+            {
+                out.push(format!("{DOC_MENTION}*"));
+            } else if has_ext(base, &["md", "rst"]) || is_project_doc_name(base) {
+                out.push(format!("{DOC_MENTION}{base}"));
+            } else if lit == "docs" || lit.starts_with("docs/") {
+                out.push(format!("{DOC_MENTION}docs/"));
+            }
+        }
+    }
+}
+
 fn extract_python_imports(text: &str, out: &mut Vec<String>) {
-    let (mut joined, mut paren_depth) = (String::new(), 0usize);
-    for raw_line in text.lines() {
-        let no_comment = raw_line.split('#').next().unwrap_or(raw_line).trim_end();
-        let (piece, cont) = match no_comment.strip_suffix('\\') {
-            Some(p) => (p, true),
-            None => (no_comment, false),
-        };
-        for b in piece.bytes() {
-            match b {
-                b'(' => paren_depth += 1,
-                b')' => paren_depth = paren_depth.saturating_sub(1),
+    let mut lines = text.lines().map(|l| l.split('#').next().unwrap_or(l).trim());
+    while let Some(line) = lines.next() {
+        // `try: import x` and `a = 1; import x` put the statement after other code.
+        for part in line.split(';') {
+            let part = part.trim();
+            let stmt = part.rsplit_once(": ").map_or(part, |(_, tail)| tail.trim());
+            let is_import = stmt.starts_with("import ")
+                || (stmt.starts_with("from") && find_import_keyword(stmt).is_some())
+                || (stmt.starts_with("from") && stmt.ends_with('\\'));
+            if !is_import {
+                continue;
+            }
+            let mut full = stmt.to_string();
+            while full.ends_with('\\') || (full.contains('(') && !full.contains(')')) {
+                if full.ends_with('\\') {
+                    full.pop();
+                }
+                let Some(more) = lines.next() else { break };
+                full.push(' ');
+                full.push_str(more);
+            }
+            parse_python_import_stmt(&full, out);
+        }
+    }
+    for marker in ["import_module(", "__import__("] {
+        for (i, _) in text.match_indices(marker) {
+            out.push(match extract_quoted_literal(&text[i + marker.len()..]) {
+                Some(m) if !m.starts_with('.') => m,
+                _ => DYNAMIC_IMPORT.to_string(),
+            });
+        }
+    }
+    // `mock.patch("pkg.mod.name")` imports `pkg.mod` by itself.
+    for (i, m) in text.match_indices("patch(") {
+        out.extend(extract_quoted_literal(&text[i + m.len()..]).filter(|p| p.contains('.')));
+    }
+    for (i, m) in text.match_indices("pytest_plugins") {
+        let Some(rhs) = text[i + m.len()..].trim_start().strip_prefix('=') else { continue };
+        let rhs = rhs.trim_start();
+        let end = if rhs.starts_with(['[', '(']) { rhs.find([']', ')']) } else { rhs.find('\n') };
+        let names = rhs[..end.unwrap_or(rhs.len())].split(['"', '\'']).skip(1).step_by(2);
+        let before = out.len();
+        out.extend(names.filter(|n| !n.is_empty()).map(str::to_string));
+        if out.len() == before {
+            out.push(DYNAMIC_IMPORT.to_string());
+        }
+    }
+}
+
+/// Where the `import` keyword of a `from x import y` statement starts.
+fn find_import_keyword(stmt: &str) -> Option<usize> {
+    stmt.match_indices("import").map(|(i, _)| i).find(|&i| {
+        stmt[..i].ends_with([' ', '\t', '.'])
+            && stmt[i + 6..].chars().next().is_none_or(|c| c.is_whitespace() || "(*\\".contains(c))
+    })
+}
+
+fn parse_python_import_stmt(stmt: &str, out: &mut Vec<String>) {
+    if let Some(names) = stmt.strip_prefix("import ") {
+        let first_word = |part: &str| part.split_whitespace().next().map(str::to_string);
+        out.extend(names.split(',').filter_map(first_word));
+        return;
+    }
+    let Some(at) = find_import_keyword(stmt) else { return };
+    let module = stmt["from".len()..at].trim();
+    if module.is_empty() || module.contains(char::is_whitespace) {
+        return;
+    }
+    out.push(module.to_string());
+    for item in stmt[at + 6..].split(['(', ')', ',']) {
+        let sym = item.split_whitespace().next().unwrap_or("");
+        if !sym.is_empty() && sym != "*" {
+            let dot = if module.ends_with('.') { "" } else { "." };
+            out.push(format!("{module}{dot}{sym}"));
+        }
+    }
+}
+
+/// What can stand right before a module path in JS/TS. `ock(` covers `mock(`, `doMock(`, `unmock(`.
+const JS_IMPORT_MARKERS: &[&str] =
+    &["from", "import", "require", "ock(", "Actual(", "resolve(", "URL(", "Worker(", "path="];
+
+/// Works on the whole text, so line breaks, comments and minified code need no special handling. A
+/// match inside a comment or a string only adds an edge.
+fn extract_jsts_imports(text: &str, out: &mut Vec<String>) {
+    for marker in JS_IMPORT_MARKERS {
+        for (i, _) in text.match_indices(marker) {
+            let after = skip_js_space(&text[i + marker.len()..]);
+            let call = matches!(*marker, "import" | "require")
+                .then(|| after.strip_prefix('(').map(skip_js_space))
+                .flatten();
+            match extract_quoted_literal(call.unwrap_or(after)) {
+                Some(s) if !s.contains("${") => out.push(s),
+                _ if call.is_some_and(|c| !c.starts_with(')')) => {
+                    out.push(DYNAMIC_IMPORT.to_string());
+                }
                 _ => {}
             }
         }
-        joined.push_str(piece);
-        if cont || paren_depth > 0 {
-            joined.push(' ');
-            continue;
-        }
-        for stmt in joined.split(';') {
-            parse_single_python_import_stmt(stmt.trim(), out);
-        }
-        joined.clear();
     }
-    for stmt in joined.split(';').filter(|s| !s.trim().is_empty()) {
-        parse_single_python_import_stmt(stmt.trim(), out);
+    if text.contains("import.meta.glob") || text.contains("require.context(") {
+        out.push(DYNAMIC_IMPORT.to_string());
     }
 }
 
-fn parse_single_python_import_stmt(t: &str, out: &mut Vec<String>) {
-    if let Some(rest) = t.strip_prefix("from ") {
-        let split_imp =
-            rest.split_once(" import ").or_else(|| rest.split_once(" import(")).or_else(|| {
-                let dots = rest.bytes().take_while(|&b| b == b'.').count();
-                (dots > 0).then(|| {
-                    rest[dots..]
-                        .strip_prefix("import ")
-                        .or_else(|| rest[dots..].strip_prefix("import("))
-                        .map(|imp| (&rest[..dots], imp))
-                })?
-            });
-        if let Some((mod_part, imp_part)) = split_imp {
-            let m = mod_part.trim();
-            if !m.is_empty() {
-                out.push(m.to_string());
-                for item in imp_part.trim().trim_matches(['(', ')']).split(',') {
-                    let sym = item.split_whitespace().next().unwrap_or("").trim();
-                    if !sym.is_empty() && sym != "*" {
-                        out.push(if m.ends_with('.') {
-                            format!("{m}{sym}")
-                        } else {
-                            format!("{m}.{sym}")
-                        });
-                    }
-                }
-            }
-        }
-    } else if let Some(rest) = t.strip_prefix("import ") {
-        for part in rest.split(',') {
-            let m = part.split_whitespace().next().unwrap_or("").trim();
-            if !m.is_empty() {
-                out.push(m.to_string());
-            }
-        }
-    }
-}
-
-fn extract_jsts_imports(text: &str, out: &mut Vec<String>) {
-    let mut pending_stmt = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
-            continue;
-        }
-        for marker in ["require(", "import("] {
-            let mut rem = t;
-            while let Some(idx) = rem.find(marker) {
-                let after = &rem[idx + marker.len()..];
-                if let Some(s) = extract_quoted_literal(after) {
-                    out.push(s);
-                }
-                rem = after;
-            }
-        }
-        if !pending_stmt.is_empty() {
-            pending_stmt.push(' ');
-            pending_stmt.push_str(t);
-            if let Some((_, rhs)) = pending_stmt.split_once(" from ")
-                && let Some(s) = extract_quoted_literal(rhs)
-            {
-                out.push(s);
-                pending_stmt.clear();
-            } else if pending_stmt.len() > 2048 || t.ends_with(';') {
-                pending_stmt.clear();
-            }
-            continue;
-        }
-        if t.starts_with("import ") || t.starts_with("export ") {
-            if let Some((_, rhs)) = t.split_once(" from ") {
-                if let Some(s) = extract_quoted_literal(rhs) {
-                    out.push(s);
-                }
-            } else if let Some(after_imp) = t.strip_prefix("import ")
-                && let Some(s) = extract_quoted_literal(after_imp)
-            {
-                out.push(s);
-            } else if !t.ends_with(';') {
-                pending_stmt.push_str(t);
-            }
-        }
+/// Skips whitespace and comments (`import(/* webpackChunkName: "x" */ "./x")`).
+fn skip_js_space(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let end = if s.starts_with("/*") {
+            s.find("*/").map(|i| i + 2)
+        } else if s.starts_with("//") {
+            s.find('\n')
+        } else {
+            None
+        };
+        let Some(end) = end else { return s };
+        s = &s[end..];
     }
 }
 
 fn extract_rust_imports(text: &str, out: &mut Vec<String>) {
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t
-            .strip_prefix("mod ")
-            .or_else(|| t.strip_prefix("pub mod "))
-            .or_else(|| t.strip_prefix("pub(crate) mod "))
-            && let Some(name) = rest.strip_suffix(';').map(str::trim)
-            && !name.contains(' ')
-        {
-            out.push(format!("mod:{name}"));
-        } else if let Some(rest) = t
-            .strip_prefix("use ")
-            .or_else(|| t.strip_prefix("pub use "))
-            .or_else(|| t.strip_prefix("pub(crate) use "))
-        {
-            let clean = rest.trim_end_matches(';').trim();
-            let root_seg = clean.split("::").next().unwrap_or("");
-            if !root_seg.is_empty() && !matches!(root_seg, "std" | "core" | "alloc") {
-                out.push(format!("use:{clean}"));
-            }
+    // Comments may sit inside a multi-line `use`.
+    let code: Vec<&str> = text.lines().map(|l| l.split("//").next().unwrap_or(l)).collect();
+    let code = code.join("\n");
+    let after_word = |word: &'static str| {
+        code.match_indices(word).filter_map(|(i, w)| {
+            let glued = code[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+            let rest = &code[i + w.len()..];
+            (!glued && rest.starts_with(|c: char| c.is_whitespace() || c == ':')).then_some(rest)
+        })
+    };
+    for rest in after_word("use") {
+        let Some(tree) = rest.find(';').map(|end| &rest[..end]) else { continue };
+        if tree.chars().all(|c| c.is_alphanumeric() || c.is_whitespace() || "_:{},*#".contains(c)) {
+            let words: Vec<&str> = tree.split_whitespace().collect();
+            expand_use_tree("", &words.join(" "), 0, out);
         }
     }
+    for rest in after_word("mod") {
+        if let Some((name, _)) = rest.split_once(';')
+            && !name.trim().is_empty()
+            && name.trim().chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '#'))
+        {
+            out.push(format!("mod:{}", name.trim().trim_start_matches("r#")));
+        }
+    }
+    for rest in after_word("extern crate") {
+        let name = rest.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next();
+        out.extend(name.filter(|n| !n.is_empty()).map(|n| format!("use:{n}")));
+    }
+    // `#[path = "x.rs"]`, also inside `cfg_attr`.
+    for (i, m) in text.match_indices("path") {
+        if let Some(rhs) = text[i + m.len()..].trim_start().strip_prefix('=') {
+            out.extend(
+                extract_quoted_literal(rhs)
+                    .filter(|p| p.ends_with(".rs"))
+                    .map(|p| format!("file:{p}")),
+            );
+        }
+    }
+    for marker in ["include!(", "include_str!(", "include_bytes!("] {
+        for (i, _) in text.match_indices(marker) {
+            let lit = extract_quoted_literal(&text[i + marker.len()..]);
+            out.extend(lit.map(|p| format!("file:{p}")));
+        }
+    }
+}
+
+/// Splits `a::{b, c::{self, D as E}}` into `a::b`, `a::c`, `a::c::D`.
+fn expand_use_tree(prefix: &str, tree: &str, depth: usize, out: &mut Vec<String>) {
+    let tree = tree.trim();
+    let Some((head, rest)) = tree.split_once('{') else {
+        let leaf = tree.split(" as ").next().unwrap_or(tree);
+        let path = format!("{prefix}{leaf}").replace([' ', '#'], "");
+        let path = path.trim_start_matches("::");
+        let path = path.strip_suffix("::self").unwrap_or(path);
+        let root = path.split("::").next().unwrap_or("");
+        if !leaf.is_empty() && !matches!(root, "" | "std" | "core" | "alloc") {
+            out.push(format!("use:{path}"));
+        }
+        return;
+    };
+    if depth > 16 {
+        return;
+    }
+    let inner = rest.rsplit_once('}').map_or(rest, |(inner, _)| inner);
+    let prefix = format!("{prefix}{}", head.trim());
+    let (mut level, mut start) = (0usize, 0usize);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '{' => level += 1,
+            '}' => level = level.saturating_sub(1),
+            ',' if level == 0 => {
+                expand_use_tree(&prefix, &inner[start..i], depth + 1, out);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    expand_use_tree(&prefix, &inner[start..], depth + 1, out);
 }
 
 fn extract_go_imports(text: &str, out: &mut Vec<String>) {
     let mut in_block = false;
     for line in text.lines() {
         let t = line.trim();
-        if t.starts_with("import (") {
-            in_block = true;
-        } else if in_block {
-            if t == ")" {
-                in_block = false;
-            } else if let Some(s) = extract_quoted_literal(t) {
-                out.push(s);
-            }
-        } else if let Some(rest) = t.strip_prefix("import ")
-            && let Some(s) = extract_quoted_literal(rest)
-        {
-            out.push(s);
-        }
+        let specs = if in_block {
+            in_block = !t.starts_with(')');
+            t
+        } else if let Some(rest) = t.strip_prefix("import") {
+            in_block = rest.trim_start().starts_with('(') && !rest.contains(')');
+            rest
+        } else {
+            continue;
+        };
+        // The path may follow a name: `f "x/y"`, `_ "x/y"`.
+        let code = if specs.starts_with("//") { "" } else { specs };
+        out.extend(code.split(['"', '`']).skip(1).step_by(2).map(str::to_string));
     }
 }
 
@@ -1526,8 +2264,8 @@ fn extract_quoted_literal(s: &str) -> Option<String> {
     let trimmed = s.trim_start();
     let quote = trimmed.chars().next().filter(|&c| matches!(c, '\'' | '"' | '`'))?;
     let rest = &trimmed[quote.len_utf8()..];
-    let val = &rest[..rest.find(quote)?];
-    (!val.is_empty()).then(|| val.to_string())
+    let val = &rest[..rest.find([quote, '\n'])?];
+    (!val.is_empty() && rest[val.len()..].starts_with(quote)).then(|| val.to_string())
 }
 
 #[inline]
@@ -1541,9 +2279,12 @@ fn crate_ident_eq(a: &str, b: &str) -> bool {
 struct ImportResolver<'a> {
     all_files: &'a HashSet<String>,
     lower_map: OnceLock<HashMap<String, String>>,
-    py_src_roots: &'a [String],
+    /// First segment of a Python module -> the source roots that contain it.
+    py_tops: HashMap<String, Vec<String>>,
     go_dir_files: &'a HashMap<String, Vec<String>>,
+    go_modules: &'a [(String, String)],
     cargo_packages: &'a [(String, String)],
+    js: &'a JsLayout,
 }
 
 impl ImportResolver<'_> {
@@ -1580,32 +2321,36 @@ impl ImportResolver<'_> {
                     for _ in 1..dots {
                         prefix = parent_dir_str(prefix);
                     }
-                    let stem = match (prefix.is_empty(), rem.is_empty()) {
-                        (true, _) => rem,
-                        (false, true) => prefix.to_string(),
-                        (false, false) => format!("{prefix}/{rem}"),
-                    };
-                    self.push_py_candidates(&stem, &mut hits);
+                    self.push_py_module(prefix, &rem, &mut hits);
                 } else {
                     let slash = spec.replace('.', "/");
-                    for root_pref in self.py_src_roots {
-                        let stem = if root_pref.is_empty() {
-                            slash.clone()
-                        } else {
-                            format!("{root_pref}/{slash}")
-                        };
-                        self.push_py_candidates(&stem, &mut hits);
+                    let top = slash.split('/').next().unwrap_or("");
+                    for root in self.py_tops.get(top).into_iter().flatten() {
+                        self.push_py_module(root, &slash, &mut hits);
                     }
+                    // A script finds the modules in its own folder.
+                    self.push_py_module(imp_dir, &slash, &mut hits);
                 }
             }
             Lang::JsTs => {
+                // Bundlers accept `./icon.svg?raw`.
+                let spec = spec.split('?').next().unwrap_or(spec);
                 if spec.starts_with('.') {
                     self.push_js_candidates(&normalize_rel_join(imp_dir, spec), &mut hits);
-                } else if let Some(rest) =
-                    spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/"))
-                {
-                    self.push_js_candidates(&format!("src/{rest}"), &mut hits);
-                    self.push_js_candidates(rest, &mut hits);
+                    return hits;
+                }
+                for cand in self.js.alias_targets(spec) {
+                    self.push_js_candidates(&cand, &mut hits);
+                }
+                if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
+                    let pkg = self.js.packages.iter().find(|p| path_in_dir(importer, &p.dir));
+                    for dir in ["", pkg.map_or("", |p| p.dir.as_str())] {
+                        self.push_js_candidates(&join_rel(dir, &format!("src/{rest}")), &mut hits);
+                        self.push_js_candidates(&join_rel(dir, rest), &mut hits);
+                    }
+                }
+                if let Some(pkg) = self.js.package_named(js_package_name(spec)) {
+                    hits.push(js_package_node(&pkg.dir));
                 }
             }
             Lang::Rust => {
@@ -1617,10 +2362,13 @@ impl ImportResolver<'_> {
                     } else {
                         importer.strip_suffix(".rs").unwrap_or(imp_dir)
                     };
-                    let pref =
-                        if base_dir.is_empty() { String::new() } else { format!("{base_dir}/") };
-                    self.push_cand(&format!("{pref}{m}.rs"), &mut hits);
-                    self.push_cand(&format!("{pref}{m}/mod.rs"), &mut hits);
+                    // A file in `tests/` is its own crate root, so its modules are its siblings.
+                    for dir in [base_dir, imp_dir] {
+                        self.push_cand(&join_rel(dir, &format!("{m}.rs")), &mut hits);
+                        self.push_cand(&join_rel(dir, &format!("{m}/mod.rs")), &mut hits);
+                    }
+                } else if let Some(f) = spec.strip_prefix("file:") {
+                    self.push_cand(&normalize_rel_join(imp_dir, f), &mut hits);
                 } else if let Some(u) = spec.strip_prefix("use:crate::") {
                     let crate_dir = lookup_cargo_pkg_entry(self.cargo_packages, importer)
                         .map_or("", |(d, _)| d);
@@ -1667,6 +2415,10 @@ impl ImportResolver<'_> {
                 }
             }
             Lang::Go => {
+                if !self.go_modules.is_empty() {
+                    hits.extend(self.go_package_files(spec).into_iter().flatten().cloned());
+                    return hits;
+                }
                 let mut sub = spec;
                 loop {
                     if let Some(dir_files) = self.go_dir_files.get(sub) {
@@ -1681,58 +2433,406 @@ impl ImportResolver<'_> {
         hits
     }
 
-    fn push_py_candidates(&self, stem: &str, hits: &mut Vec<String>) {
-        if stem.is_empty() {
-            self.push_cand("__init__.py", hits);
-            return;
-        }
-        let mut cur = stem;
+    /// `go_modules` is sorted longest path first, so a nested module wins over its parent.
+    fn go_package_files(&self, spec: &str) -> Option<&Vec<String>> {
+        let lookup = |spec: &str, drop_versions: bool| {
+            self.go_modules.iter().find_map(|(module, dir)| {
+                let module =
+                    if drop_versions { without_go_versions(module) } else { module.clone() };
+                let rest = spec.strip_prefix(module.as_str())?;
+                (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| self.go_dir_files.get(&join_rel(dir, rest.trim_start_matches('/'))))?
+            })
+        };
+        lookup(spec, false).or_else(|| lookup(&without_go_versions(spec), true))
+    }
+
+    /// Pushes `module` (slash-separated) under `root`, or the nearest parent module that exists:
+    /// the last part may be a name inside it.
+    fn push_py_module(&self, root: &str, module: &str, hits: &mut Vec<String>) {
+        let mut cur = module;
         loop {
-            let m1 = self.push_cand(&format!("{cur}.py"), hits);
-            let m2 = self.push_cand(&format!("{cur}/__init__.py"), hits);
-            if m1 || m2 {
-                break;
+            let stem = join_rel(root, cur);
+            let mut found = false;
+            if !stem.is_empty() {
+                found |= self.push_cand(&format!("{stem}.py"), hits);
+                found |= self.push_cand(&format!("{stem}.pyi"), hits);
             }
-            let Some((parent, _)) = cur.rsplit_once('/') else { break };
+            found |= self.push_cand(&join_rel(&stem, "__init__.py"), hits);
+            found |= self.push_cand(&join_rel(&stem, "__init__.pyi"), hits);
+            let Some((parent, _)) = cur.rsplit_once('/').filter(|_| !found) else { break };
             cur = parent;
         }
     }
 
     fn push_js_candidates(&self, stem: &str, hits: &mut Vec<String>) {
+        const EXTS: [&str; 9] = ["ts", "tsx", "d.ts", "js", "jsx", "mjs", "cjs", "mts", "cts"];
         self.push_cand(stem, hits);
-        if let Some(base) = stem.strip_suffix(".js").or_else(|| stem.strip_suffix(".mjs")) {
-            for ext in ["ts", "tsx", "mts"] {
+        // TypeScript sources import each other by their compiled name.
+        if let Some((base, "js" | "jsx" | "mjs" | "cjs")) = stem.rsplit_once('.') {
+            for ext in ["ts", "tsx", "mts", "cts", "d.ts"] {
                 self.push_cand(&format!("{base}.{ext}"), hits);
             }
         }
-        for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
+        for ext in EXTS {
             self.push_cand(&format!("{stem}.{ext}"), hits);
-            self.push_cand(&format!("{stem}/index.{ext}"), hits);
+            self.push_cand(&join_rel(stem, &format!("index.{ext}")), hits);
         }
     }
 }
 
-const SKIP_DIRS: &[&[u8]] = &[
-    b"target",
-    b"node_modules",
-    b"venv",
-    b"__pycache__",
-    b"dist",
-    b"build",
-    b"coverage",
-    b"vendor",
-];
+/// Maps the first segment of every importable module to the source roots it can be found under.
+fn index_python_roots(
+    root: &Path,
+    walked: &[(String, fs::Metadata)],
+    all_files: &HashSet<String>,
+) -> HashMap<String, Vec<String>> {
+    let py_files = || all_files.iter().filter(|f| detect_file_lang(f) == Some(Lang::Python));
+    let mut dirs: HashSet<&str> = HashSet::new();
+    for f in py_files() {
+        let mut d = parent_dir_str(f);
+        while !d.is_empty() && dirs.insert(d) {
+            d = parent_dir_str(d);
+        }
+    }
+    let is_package = |d: &str| all_files.contains(&join_rel(d, "__init__.py"));
+    let mut roots: HashSet<String> = [String::new()].into_iter().collect();
+    for &d in &dirs {
+        if !d.contains('/') || base_name(d) == "src" {
+            roots.insert(d.to_string());
+        }
+        if is_package(d) && !is_package(parent_dir_str(d)) {
+            roots.insert(parent_dir_str(d).to_string());
+        }
+    }
+    // `pythonpath`, `package-dir`, `where`, `packages`...: any folder a project config names.
+    let nested = walked.iter().map(|(f, _)| f.as_str()).filter(|f| f.contains('/'));
+    let configs = nested
+        .filter(|f| matches!(base_name(f), "pyproject.toml" | "setup.cfg"))
+        .chain(["pyproject.toml", "setup.cfg", "setup.py", "pytest.ini", "tox.ini"]);
+    for cfg in configs {
+        let Ok(txt) = fs::read_to_string(root.join(cfg)) else { continue };
+        let cfg_dir = parent_dir_str(cfg);
+        roots.insert(cfg_dir.to_string());
+        for word in txt.split(|c: char| !(c.is_alphanumeric() || "_-./".contains(c))) {
+            let dir = normalize_rel_join(cfg_dir, word);
+            if dirs.contains(dir.as_str()) {
+                roots.insert(dir);
+            }
+        }
+    }
 
-const WALKED_DOTFILES: &[&[u8]] =
-    &[b".clippy.toml", b".ruff.toml", b".ty.toml", b".oxlintrc.json", b".sqruff"];
+    let mut tops: HashMap<String, Vec<String>> = HashMap::new();
+    for f in py_files() {
+        let (mut dir, mut child) = (parent_dir_str(f), base_name(f));
+        loop {
+            if roots.contains(dir) {
+                let top = child.split('.').next().unwrap_or(child);
+                let known = tops.entry(top.to_string()).or_default();
+                if !known.iter().any(|r| r == dir) {
+                    known.push(dir.to_string());
+                }
+            }
+            if dir.is_empty() {
+                break;
+            }
+            (dir, child) = (parent_dir_str(dir), base_name(dir));
+        }
+    }
+    tops
+}
+
+/// `(module path, folder)` for every `go.mod` and every local `replace`, longest path first.
+fn discover_go_modules(root: &Path, walked: &[(String, fs::Metadata)]) -> Vec<(String, String)> {
+    let mut modules = Vec::new();
+    for (rel, _) in walked.iter().filter(|(f, _)| matches!(base_name(f), "go.mod" | "go.work")) {
+        let Ok(txt) = fs::read_to_string(root.join(rel)) else { continue };
+        let dir = parent_dir_str(rel);
+        for line in txt.lines() {
+            let t = line.split("//").next().unwrap_or(line).trim();
+            if let Some(name) = t.strip_prefix("module ") {
+                modules.push((name.trim().trim_matches(['"', '`']).to_string(), dir.to_string()));
+            } else if let Some((from, to)) = t.split_once("=>") {
+                let from = from.trim().strip_prefix("replace ").unwrap_or(from).trim();
+                let from = from.split_whitespace().next().unwrap_or("").trim_matches('"');
+                let to = to.trim().trim_matches('"');
+                if to.starts_with('.') && !from.is_empty() {
+                    modules.push((from.to_string(), normalize_rel_join(dir, to)));
+                }
+            }
+        }
+    }
+    modules.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    modules.dedup();
+    modules
+}
+
+/// `example.com/m/v2/pkg` -> `example.com/m/pkg`.
+fn without_go_versions(path: &str) -> String {
+    let is_version = |s: &&str| {
+        s.strip_prefix('v').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    path.split('/').filter(|s| !is_version(s)).collect::<Vec<_>>().join("/")
+}
+
+/// Starts the graph node that stands for "some file of this workspace package".
+const JS_PACKAGE_NODE: char = '\0';
+
+fn js_package_node(dir: &str) -> String {
+    format!("{JS_PACKAGE_NODE}{dir}")
+}
+
+/// `@scope/pkg/sub` -> `@scope/pkg`, `pkg/sub` -> `pkg`.
+fn js_package_name(spec: &str) -> &str {
+    let name_parts = if spec.starts_with('@') { 2 } else { 1 };
+    spec.match_indices('/').nth(name_parts - 1).map_or(spec, |(i, _)| &spec[..i])
+}
+
+struct JsPackage {
+    dir: String,
+    name: Option<String>,
+}
+
+/// How bare JS/TS imports map onto this repository, merged over all its `package.json` and
+/// `tsconfig*.json` files (an alias from another project can only add an edge).
+#[derive(Default)]
+struct JsLayout {
+    /// Deepest folder first.
+    packages: Vec<JsPackage>,
+    /// `("@app/*", "src/app/*")`, targets relative to the repository root.
+    aliases: Vec<(String, String)>,
+    base_dirs: Vec<String>,
+    declared_deps: HashSet<String>,
+    unreadable_config: bool,
+}
+
+impl JsLayout {
+    fn discover(root: &Path, walked: &[(String, fs::Metadata)]) -> Self {
+        let mut out = Self::default();
+        let mut inherited_paths = Vec::new();
+        for (rel, _) in walked {
+            let base = base_name(rel);
+            let is_package = base == "package.json";
+            if !is_package && !(is_js_tool_config(base) && base.contains("sconfig")) {
+                continue;
+            }
+            let dir = parent_dir_str(rel);
+            let Some(json) = fs::read_to_string(root.join(rel)).ok().and_then(|t| Json::parse(&t))
+            else {
+                out.unreadable_config = true;
+                continue;
+            };
+            if is_package {
+                let name = json.get("name").and_then(Json::as_str).map(str::to_string);
+                out.packages.push(JsPackage { dir: dir.to_string(), name });
+                for table in
+                    ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+                {
+                    let deps = json.get(table).map_or(&[][..], Json::entries);
+                    out.declared_deps.extend(deps.iter().map(|(k, _)| k.clone()));
+                }
+                for (alias, target) in json.get("imports").map_or(&[][..], Json::entries) {
+                    let mut targets = Vec::new();
+                    target.collect_strings(&mut targets);
+                    let joined = targets.iter().map(|t| normalize_rel_join(dir, t));
+                    out.aliases.extend(joined.map(|t| (alias.clone(), t)));
+                }
+                continue;
+            }
+            let Some(opts) = json.get("compilerOptions") else { continue };
+            let base_url = opts.get("baseUrl").and_then(Json::as_str);
+            let base_dir = normalize_rel_join(dir, base_url.unwrap_or("."));
+            if base_url.is_some() {
+                out.base_dirs.push(base_dir.clone());
+            }
+            for (alias, target) in opts.get("paths").map_or(&[][..], Json::entries) {
+                let mut targets = Vec::new();
+                target.collect_strings(&mut targets);
+                for t in targets {
+                    out.aliases.push((alias.clone(), normalize_rel_join(&base_dir, &t)));
+                    if base_url.is_none() {
+                        inherited_paths.push((alias.clone(), t));
+                    }
+                }
+            }
+        }
+        // `paths` may be written in one config and `baseUrl` in the one that extends it.
+        for (alias, t) in inherited_paths {
+            for b in &out.base_dirs {
+                out.aliases.push((alias.clone(), normalize_rel_join(b, &t)));
+            }
+        }
+        out.packages.sort_by(|a, b| b.dir.len().cmp(&a.dir.len()).then_with(|| a.dir.cmp(&b.dir)));
+        out
+    }
+
+    fn named_package_of(&self, rel: &str) -> Option<&JsPackage> {
+        self.packages.iter().find(|p| p.name.is_some() && path_in_dir(rel, &p.dir))
+    }
+
+    fn package_named(&self, name: &str) -> Option<&JsPackage> {
+        self.packages.iter().find(|p| p.name.as_deref() == Some(name))
+    }
+
+    fn alias_targets(&self, spec: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .aliases
+            .iter()
+            .filter_map(|(alias, target)| {
+                let Some((head, tail)) = alias.split_once('*') else {
+                    return (alias == spec).then(|| target.clone());
+                };
+                let star = spec.strip_prefix(head)?.strip_suffix(tail)?;
+                Some(target.replacen('*', star, 1))
+            })
+            .collect();
+        out.extend(self.base_dirs.iter().map(|b| normalize_rel_join(b, spec)));
+        out
+    }
+
+    /// Whether an import that resolved to nothing probably meant a file of this repository.
+    fn looks_internal(&self, spec: &str) -> bool {
+        spec == DYNAMIC_IMPORT
+            || spec.starts_with(['#', '~', '$'])
+            || spec.starts_with("@/")
+            || (spec.starts_with('@') && !self.declared_deps.contains(js_package_name(spec)))
+            || (spec.starts_with('.') && has_ext(spec, &["vue", "svelte", "astro"]))
+    }
+}
+
+/// Just enough JSON-with-comments to read `package.json` and `tsconfig.json`.
+enum Json {
+    Str(String),
+    List(Vec<Json>),
+    Map(Vec<(String, Json)>),
+    Other,
+}
+
+impl Json {
+    fn parse(text: &str) -> Option<Self> {
+        let mut rest = text.trim_start_matches('\u{feff}');
+        Self::value(&mut rest, 0)
+    }
+
+    fn get(&self, key: &str) -> Option<&Self> {
+        self.entries().iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    fn entries(&self) -> &[(String, Self)] {
+        if let Self::Map(m) = self { m } else { &[] }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        if let Self::Str(s) = self { Some(s) } else { None }
+    }
+
+    fn collect_strings(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Str(s) => out.push(s.clone()),
+            Self::List(l) => l.iter().for_each(|v| v.collect_strings(out)),
+            Self::Map(m) => m.iter().for_each(|(_, v)| v.collect_strings(out)),
+            Self::Other => {}
+        }
+    }
+
+    fn eat(rest: &mut &str, c: char) -> bool {
+        *rest = skip_js_space(rest);
+        let hit = rest.strip_prefix(c);
+        *rest = hit.unwrap_or(rest);
+        hit.is_some()
+    }
+
+    fn value(rest: &mut &str, depth: usize) -> Option<Self> {
+        if depth > 64 {
+            return None;
+        }
+        if Self::eat(rest, '{') {
+            let mut map = Vec::new();
+            while !Self::eat(rest, '}') {
+                let key = Self::string(rest)?;
+                if !Self::eat(rest, ':') {
+                    return None;
+                }
+                map.push((key, Self::value(rest, depth + 1)?));
+                if !Self::eat(rest, ',') && !rest.starts_with('}') {
+                    return None;
+                }
+            }
+            return Some(Self::Map(map));
+        }
+        if Self::eat(rest, '[') {
+            let mut list = Vec::new();
+            while !Self::eat(rest, ']') {
+                list.push(Self::value(rest, depth + 1)?);
+                if !Self::eat(rest, ',') && !rest.starts_with(']') {
+                    return None;
+                }
+            }
+            return Some(Self::List(list));
+        }
+        if rest.starts_with('"') {
+            return Self::string(rest).map(Self::Str);
+        }
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .unwrap_or(rest.len());
+        *rest = &rest[end..];
+        (end > 0).then_some(Self::Other)
+    }
+
+    fn string(rest: &mut &str) -> Option<String> {
+        if !Self::eat(rest, '"') {
+            return None;
+        }
+        let mut out = String::new();
+        let mut chars = rest.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => {
+                    *rest = &rest[i + 1..];
+                    return Some(out);
+                }
+                '\\' => match chars.next()?.1 {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).map(|(_, h)| h).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+                    }
+                    other => out.push(other),
+                },
+                _ => out.push(c),
+            }
+        }
+        None
+    }
+}
+
+const SKIP_DIRS: &[&[u8]] = &[b"node_modules", b"venv", b"__pycache__", b"vendor"];
+
+/// Build output by convention, but also ordinary source folder names (`src/build/`).
+const OUTPUT_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage"];
+
+const WALKED_DOTFILES: &[&[u8]] = &[b".clippy.toml", b".ruff.toml", b".ty.toml", b".sqruff"];
 
 /// `Target/` is `target/` on the case-insensitive filesystems Windows and macOS use by default.
-fn is_skipped_dir_name(name: &[u8]) -> bool {
+fn is_dir_named(name: &[u8], names: &[&[u8]]) -> bool {
     if cfg!(any(windows, target_os = "macos", target_os = "ios")) {
-        SKIP_DIRS.iter().any(|d| name.eq_ignore_ascii_case(d))
+        names.iter().any(|d| name.eq_ignore_ascii_case(d))
     } else {
-        SKIP_DIRS.contains(&name)
+        names.contains(&name)
     }
+}
+
+/// Whether an `OUTPUT_DIRS` folder really holds output: it sits at the root or next to a package
+/// manifest, or its tool tagged it.
+fn is_output_dir(parent: &Path, name: &OsStr, at_root: bool) -> bool {
+    at_root
+        || parent.join(name).join("CACHEDIR.TAG").is_file()
+        || ["Cargo.toml", "package.json", "pyproject.toml", "setup.py"]
+            .iter()
+            .any(|m| parent.join(m).is_file())
 }
 
 /// Zero-extra-`stat` source & config tree walker: filters filenames BEFORE `ent.metadata()` (`fstatat`)
@@ -1749,15 +2849,16 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         // `.cargo/` can hold a whole registry; only its config file matters here.
         let in_cargo_home = rel_prefix == ".cargo";
-        let join_rel = |name: &str| {
-            if rel_prefix.is_empty() { name.to_string() } else { format!("{rel_prefix}/{name}") }
-        };
         for ent in rd.flatten() {
             let fname = ent.file_name();
             let nb = fname.as_encoded_bytes();
             let is_root_cargo_dir = nb == b".cargo" && rel_prefix.is_empty();
-            if (nb.starts_with(b".") && !is_root_cargo_dir && !WALKED_DOTFILES.contains(&nb))
-                || is_skipped_dir_name(nb)
+            let is_walked_dotfile =
+                || WALKED_DOTFILES.contains(&nb) || fname.to_str().is_some_and(is_js_tool_config);
+            if (nb.starts_with(b".") && !is_root_cargo_dir && !is_walked_dotfile())
+                || is_dir_named(nb, SKIP_DIRS)
+                || (is_dir_named(nb, OUTPUT_DIRS)
+                    && is_output_dir(&dir, &fname, rel_prefix.is_empty()))
                 || (in_cargo_home && nb != b"config.toml")
             {
                 continue;
@@ -1765,7 +2866,7 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
             let Ok(ft) = ent.file_type() else { continue };
             // A non-UTF-8 folder name is walked under a lossy label, so its files still count.
             if ft.is_dir() {
-                stack.push((ent.path(), join_rel(&fname.to_string_lossy())));
+                stack.push((ent.path(), join_rel(&rel_prefix, &fname.to_string_lossy())));
                 continue;
             }
             let is_wanted = |name: &&str| {
@@ -1773,8 +2874,9 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
                     || detect_file_lang(name).is_some()
                     || is_sql_file(name)
                     || CHECKER_CONFIG_NAMES.contains(name)
+                    || is_js_tool_config(name)
             };
-            let wanted_rel = fname.to_str().filter(is_wanted).map(join_rel);
+            let wanted_rel = fname.to_str().filter(is_wanted).map(|n| join_rel(&rel_prefix, n));
             if ft.is_file() {
                 if let Some(rel) = wanted_rel
                     && let Ok(meta) = ent.metadata()
@@ -1786,7 +2888,7 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
                 let Ok(meta) = fs::metadata(&p) else { continue };
                 if meta.is_dir() {
                     if path_unique_id(&p).is_none_or(|id| visited_dirs.insert(id)) {
-                        stack.push((p, join_rel(&fname.to_string_lossy())));
+                        stack.push((p, join_rel(&rel_prefix, &fname.to_string_lossy())));
                     }
                 } else if meta.is_file()
                     && let Some(rel) = wanted_rel
@@ -1802,6 +2904,14 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
 
 fn parent_dir_str(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn join_rel(dir: &str, name: &str) -> String {
+    match (dir.is_empty(), name.is_empty()) {
+        (true, _) => name.to_string(),
+        (false, true) => dir.to_string(),
+        (false, false) => format!("{dir}/{name}"),
+    }
 }
 
 fn normalize_rel_join(base_dir: &str, rel_spec: &str) -> String {

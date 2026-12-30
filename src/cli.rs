@@ -43,14 +43,54 @@ impl RunnerKind {
         match self {
             Self::CargoTest => "cargo test",
             Self::CargoNextest => "cargo nextest",
-            Self::CargoCheck => "cargo check",
+            Self::CargoCheck => {
+                let base = tool_basename(raw_tool);
+                if base.eq_ignore_ascii_case("clippy") || base.eq_ignore_ascii_case("cargo-clippy")
+                {
+                    "cargo clippy"
+                } else if base.eq_ignore_ascii_case("cargo-build") {
+                    "cargo build"
+                } else {
+                    "cargo check"
+                }
+            }
             Self::Pytest => "pytest",
             Self::Unittest => "unittest",
-            Self::Vitest => "vitest",
-            Self::Jest => "jest",
+            Self::Vitest => {
+                if tool_basename(raw_tool).eq_ignore_ascii_case("bun") {
+                    "bun test"
+                } else {
+                    "vitest"
+                }
+            }
+            Self::Jest => {
+                if tool_basename(raw_tool).eq_ignore_ascii_case("bun") {
+                    "bun test"
+                } else {
+                    "jest"
+                }
+            }
             Self::GoTest => "go test",
             Self::GoCheck => "go vet",
             Self::PythonCheck | Self::JsCheck | Self::Generic => raw_tool,
+        }
+    }
+
+    pub(crate) fn label_for_invocation<'a>(self, raw_tool: &'a str, args: &[OsString]) -> &'a str {
+        let base = tool_basename(raw_tool);
+        let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
+        let mut lb = [0u8; 32];
+        let eff_low = lower_ascii_stack(eff_tool, &mut lb);
+        match self {
+            Self::CargoCheck if eff_low == "cargo" => {
+                match split_cargo_subcommand(eff_args).map(|(sub, _)| sub) {
+                    Some("clippy") => "cargo clippy",
+                    Some("build" | "b") => "cargo build",
+                    _ => "cargo check",
+                }
+            }
+            Self::Vitest | Self::Jest if eff_low == "bun" => "bun test",
+            _ => self.label(raw_tool),
         }
     }
 
@@ -115,12 +155,14 @@ pub(crate) fn detect_runner(tool_name: &str, args: &[OsString]) -> RunnerKind {
     let mut lb = [0u8; 32];
     match lower_ascii_stack(eff_tool, &mut lb) {
         "cargo" => classify_cargo(eff_args),
+        "cargo-clippy" | "clippy-driver" => RunnerKind::CargoCheck,
         "cargo-nextest" | "nextest" => RunnerKind::CargoNextest,
         "pytest" | "py.test" => RunnerKind::Pytest,
         "ruff" | "ty" | "pyright" | "mypy" | "flake8" => RunnerKind::PythonCheck,
         s if is_python_exe(s) => classify_python_dash_m(eff_args),
         "vitest" => RunnerKind::Vitest,
         "jest" => RunnerKind::Jest,
+        "bun" => classify_bun(eff_args),
         "oxlint" | "tsc" | "biome" | "eslint" => RunnerKind::JsCheck,
         "go" => classify_go(eff_args),
         "golangci-lint" | "staticcheck" => RunnerKind::GoCheck,
@@ -399,29 +441,106 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
     }
 }
 
-fn classify_cargo(args: &[OsString]) -> RunnerKind {
-    let mut iter = args.iter().filter_map(|a| a.to_str());
-    while let Some(tok) = iter.next() {
+const CARGO_GLOBAL_VAL_FLAGS: &[&str] =
+    &["--color", "--config", "-Z", "-C", "--manifest-path", "--target-dir"];
+
+const NEXTEST_PRE_SUB_VAL_FLAGS: &[&str] = &[
+    "--profile",
+    "-P",
+    "--cargo-profile",
+    "--archive-file",
+    "--archive-format",
+    "--extract-to",
+    "-p",
+    "--package",
+    "-E",
+    "--filterset",
+    "--config-file",
+    "--tool-config-file",
+    "--manifest-path",
+    "--target-dir",
+    "--color",
+    "--config",
+    "-Z",
+    "-C",
+    "-j",
+    "--test-threads",
+    "--target",
+    "--features",
+    "-F",
+];
+
+fn split_cargo_subcommand(args: &[OsString]) -> Option<(&str, &[OsString])> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let tok = args[i].to_str()?;
         if tok == "--" {
-            break;
+            return None;
         }
         if tok.starts_with('+') {
+            i += 1;
             continue;
         }
-        if matches!(tok, "--color" | "--config" | "-Z" | "-C" | "--manifest-path" | "--target-dir")
-        {
-            let _ = iter.next();
+        if CARGO_GLOBAL_VAL_FLAGS.contains(&tok) {
+            i += 2;
             continue;
         }
         if tok.starts_with('-') {
+            i += 1;
             continue;
         }
-        return match tok {
-            "test" | "t" => RunnerKind::CargoTest,
-            "nextest" => RunnerKind::CargoNextest,
-            "check" | "c" | "clippy" | "build" | "b" => RunnerKind::CargoCheck,
-            _ => RunnerKind::Generic,
-        };
+        return Some((tok, &args[i + 1..]));
+    }
+    None
+}
+
+fn nextest_is_run_subcommand(args: &[OsString]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else { return false };
+        if s == "--" {
+            return false;
+        }
+        if s == "nextest" && i == 0 {
+            i += 1;
+            continue;
+        }
+        if NEXTEST_PRE_SUB_VAL_FLAGS.contains(&s) {
+            i += 2;
+            continue;
+        }
+        if s.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(s, "run" | "r");
+    }
+    false
+}
+
+fn classify_cargo(args: &[OsString]) -> RunnerKind {
+    match split_cargo_subcommand(args).map(|(sub, _)| sub) {
+        Some("test" | "t") => RunnerKind::CargoTest,
+        Some("nextest") => RunnerKind::CargoNextest,
+        Some("check" | "c" | "clippy" | "build" | "b") => RunnerKind::CargoCheck,
+        _ => RunnerKind::Generic,
+    }
+}
+
+fn classify_bun(args: &[OsString]) -> RunnerKind {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else { break };
+        if s == "--" {
+            break;
+        }
+        if matches!(s, "--cwd" | "-c" | "--config" | "--env-file" | "--preload" | "-r") {
+            i += 2;
+        } else if s.starts_with('-') {
+            i += 1;
+        } else {
+            return if s == "test" { RunnerKind::Vitest } else { RunnerKind::Generic };
+        }
     }
     RunnerKind::Generic
 }
@@ -504,30 +623,15 @@ pub(crate) fn should_passthrough(
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
     let mut lb = [0u8; 32];
     match lower_ascii_stack(eff_tool, &mut lb) {
-        "cargo" => match classify_cargo(eff_args) {
-            RunnerKind::Generic => return true,
-            RunnerKind::CargoNextest
-                if !matches!(
-                    eff_args.iter().filter_map(|a| a.to_str()).nth(1),
-                    Some("run" | "r")
-                ) =>
-            {
-                return true;
-            }
-            _ => {}
+        "cargo" => match split_cargo_subcommand(eff_args) {
+            Some(("test" | "t" | "check" | "c" | "clippy" | "build" | "b", _)) => {}
+            Some(("nextest", nx_args)) if nextest_is_run_subcommand(nx_args) => {}
+            _ => return true,
         },
         "npx" | "pnpx" | "bunx" if has_npx_shell_call(eff_args) => return true,
-        "cargo-nextest" | "nextest" => {
-            let sub = eff_args
-                .iter()
-                .filter_map(|a| a.to_str())
-                .find(|s| !s.starts_with('-') && *s != "nextest");
-            if !matches!(sub, Some("run" | "r")) {
-                return true;
-            }
-        }
+        "cargo-nextest" | "nextest" if !nextest_is_run_subcommand(eff_args) => return true,
         "go" if classify_go(eff_args) == RunnerKind::Generic => return true,
-        "ruff" => {
+        "ruff" | "ty" => {
             let sub = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
             if !matches!(sub, Some("check")) {
                 return true;
@@ -658,7 +762,7 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
             .iter()
             .any(|p| s.starts_with(p))
             || (is_checker_tool && s == "-")
-            || (matches!(eff_tool, "vitest" | "jest") && s == "-w")
+            || (eff_tool == "vitest" && s == "-w")
         {
             return true;
         }
