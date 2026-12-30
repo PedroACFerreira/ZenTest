@@ -35,54 +35,8 @@ impl RustParser {
             cur_bin_skipped: 0,
         }
     }
-}
 
-impl LanguageParser for RustParser {
-    fn feed_line(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
-        // ULTRA-FAST PATH #0: Inside `State::CompilerWarning`, fold rustc snippet gutter lines
-        // (`  --> ...`, `   |`, `14 | ...`, `   = note: ...`, empty lines) FIRST in ~3 instructions!
-        if self.state == State::CompilerWarning {
-            if line.is_empty() {
-                acc.folded_lines += 1;
-                return;
-            }
-            let t = line.trim_ascii_start();
-            if is_unambiguous_rustc_gutter_nonempty(t) {
-                acc.folded_lines += 1;
-                return;
-            }
-        }
-
-        // ULTRA-FAST PATH #1: `libtest` (`cargo test`) per-test lines (`test foo ... ok`)
-        // account for >80% of all lines in `cargo test` streams!
-        if self.state != State::NextestFailure
-            && line.as_bytes().first() == Some(&b't')
-            && let Some(rest) = line.strip_prefix("test ")
-        {
-            if rest.ends_with(" ... ok") {
-                self.cur_bin_passed += 1;
-                acc.passed += 1;
-                acc.folded_lines += 1;
-                acc.saw_structured_summary = true;
-                return;
-            }
-            if rest.ends_with(" ... ignored") || rest.contains(" ... ignored, ") {
-                self.cur_bin_skipped += 1;
-                acc.skipped += 1;
-                acc.folded_lines += 1;
-                acc.saw_structured_summary = true;
-                return;
-            }
-            if let Some(name) = rest.strip_suffix(" ... FAILED") {
-                self.cur_bin_failed += 1;
-                acc.failed += 1;
-                acc.saw_structured_summary = true;
-                acc.record_failed_target(name);
-                acc.push_diag(line);
-                return;
-            }
-        }
-
+    fn feed_line_slow(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
         let trimmed = line.trim_ascii_start();
         let Some(&b0) = trimmed.as_bytes().first() else {
             match self.state {
@@ -96,7 +50,37 @@ impl LanguageParser for RustParser {
             return;
         };
 
-        // ULTRA-FAST PATH #2: Cargo build / fetch chatter — first-byte dispatched!
+        // 1. Warnings (`b0 == b'w'`) checked FIRST so warnings never run error/progress/linker checks!
+        if b0 == b'w'
+            && matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
+        {
+            if let Some(wbody) = trimmed.strip_prefix("warning:") {
+                acc.flush_stack();
+                let wtrim = wbody.trim_ascii();
+                if wtrim.ends_with("warnings emitted")
+                    || wtrim.ends_with("warning emitted")
+                    || ((wtrim.ends_with("warning") || wtrim.ends_with("warnings"))
+                        && wtrim.contains("generated "))
+                {
+                    self.state = State::Normal;
+                    acc.folded_lines += 1;
+                    return;
+                }
+                acc.warnings.add(wtrim);
+                self.state = State::CompilerWarning;
+                acc.folded_lines += 1;
+                return;
+            }
+            if trimmed.starts_with("warning[") {
+                acc.flush_stack();
+                acc.warnings.add(trimmed);
+                self.state = State::CompilerWarning;
+                acc.folded_lines += 1;
+                return;
+            }
+        }
+
+        // 2. Cargo build / fetch chatter — first-byte dispatched
         if matches!(self.state, State::Normal | State::CompilerWarning)
             && matches!(b0, b'C' | b'D' | b'F' | b'L' | b'U' | b'R' | b'B')
             && (is_stderr
@@ -124,7 +108,7 @@ impl LanguageParser for RustParser {
             return;
         }
 
-        // `cargo nextest` structured lines (gated on `P|F|L|S|T|A`)
+        // 3. `cargo nextest` structured lines
         if matches!(b0, b'P' | b'F' | b'L' | b'S' | b'T' | b'A') {
             if let Some((status_kw, after_kw)) = strip_nextest_status_prefix(trimmed) {
                 match status_kw {
@@ -188,7 +172,6 @@ impl LanguageParser for RustParser {
                     }
                 }
             }
-
             if b0 == b'S'
                 && let Some(rest) = trimmed.strip_prefix("Summary [")
             {
@@ -203,7 +186,7 @@ impl LanguageParser for RustParser {
             }
         }
 
-        // Remaining `libtest` (`cargo test`) banners & footers
+        // 4. `libtest` (`cargo test`) banners & footers
         if self.state != State::NextestFailure {
             if b0 == b'r'
                 && ((trimmed.starts_with("running ") && trimmed.ends_with(" tests"))
@@ -213,7 +196,6 @@ impl LanguageParser for RustParser {
                 acc.folded_lines += 1;
                 return;
             }
-
             if self.state == State::Normal
                 && matches!(b0, b'.' | b'i')
                 && trimmed.len() >= 2
@@ -222,7 +204,6 @@ impl LanguageParser for RustParser {
                 acc.folded_lines += 1;
                 return;
             }
-
             if b0 == b'f' && line == "failures:" {
                 acc.flush_stack();
                 self.state = State::LibtestFailures;
@@ -230,7 +211,6 @@ impl LanguageParser for RustParser {
                 acc.push_diag(line);
                 return;
             }
-
             if line.as_bytes().first() == Some(&b't')
                 && let Some(rest) = line.strip_prefix("test result: ")
                 && (rest.starts_with("ok.") || rest.starts_with("FAILED."))
@@ -247,15 +227,9 @@ impl LanguageParser for RustParser {
                 self.saw_libtest_failures_banner = false;
                 let (bp, bf, bs) = parse_libtest_counts(rest);
                 acc.saw_structured_summary = true;
-                if bp > self.cur_bin_passed {
-                    acc.passed += bp - self.cur_bin_passed;
-                }
-                if bf > self.cur_bin_failed {
-                    acc.failed += bf - self.cur_bin_failed;
-                }
-                if bs > self.cur_bin_skipped {
-                    acc.skipped += bs - self.cur_bin_skipped;
-                }
+                acc.passed += bp.saturating_sub(self.cur_bin_passed);
+                acc.failed += bf.saturating_sub(self.cur_bin_failed);
+                acc.skipped += bs.saturating_sub(self.cur_bin_skipped);
                 self.cur_bin_passed = 0;
                 self.cur_bin_failed = 0;
                 self.cur_bin_skipped = 0;
@@ -268,15 +242,12 @@ impl LanguageParser for RustParser {
             }
         }
 
-        // `build.rs` custom build command failure
         if b0 == b'e' && trimmed.starts_with("error: failed to run custom build command for ") {
             acc.flush_stack();
             self.state = State::CustomBuildFailure;
             acc.push_diag(line);
             return;
         }
-
-        // Preserve Cargo `Caused by:` process crash / signal lines (`SIGABRT`, `SIGSEGV`, `SIGILL`)
         if is_stderr
             && matches!(b0, b'C' | b'p')
             && (trimmed.starts_with("Caused by:")
@@ -285,8 +256,6 @@ impl LanguageParser for RustParser {
             acc.push_diag(line);
             return;
         }
-
-        // `rustc` / `clippy` / `cargo` error headers
         if matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
             && ((b0 == b'e' && (trimmed.starts_with("error[") || trimmed.starts_with("error:")))
                 || is_short_rustc_error(trimmed))
@@ -315,47 +284,13 @@ impl LanguageParser for RustParser {
             acc.folded_lines += 1;
             return;
         }
-
-        // `rustc` / `clippy` warning headers — gated on `b0 == b'w'`!
-        if b0 == b'w'
-            && matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
-        {
-            if let Some(wbody) = trimmed.strip_prefix("warning:") {
-                acc.flush_stack();
-                let wtrim = wbody.trim_ascii();
-                if wtrim.ends_with("warnings emitted")
-                    || wtrim.ends_with("warning emitted")
-                    || ((wtrim.ends_with("warning") || wtrim.ends_with("warnings"))
-                        && wtrim.contains("generated "))
-                {
-                    self.state = State::Normal;
-                    acc.folded_lines += 1;
-                    return;
-                }
-                acc.warnings.add(wtrim);
-                self.state = State::CompilerWarning;
-                acc.folded_lines += 1;
-                return;
-            }
-            if trimmed.starts_with("warning[") {
-                acc.flush_stack();
-                acc.warnings.add(trimmed);
-                self.state = State::CompilerWarning;
-                acc.folded_lines += 1;
-                return;
-            }
-        }
-
-        // Linker & stack-overflow errors
         if is_linker_or_fatal_line(trimmed) {
             self.state = State::CompilerError;
             acc.push_diag(line);
             return;
         }
-
-        // Direct panic on Rust <=1.88 & Rust 1.89+
         if b0 == b't' && trimmed.starts_with("thread '") && trimmed.contains(" panicked at ") {
-            if self.state == State::Normal || self.state == State::CompilerWarning {
+            if matches!(self.state, State::Normal | State::CompilerWarning) {
                 self.state = State::LibtestFailures;
             }
             acc.push_diag(line);
@@ -366,9 +301,7 @@ impl LanguageParser for RustParser {
             State::CompilerError
             | State::CustomBuildFailure
             | State::LibtestFailures
-            | State::NextestFailure => {
-                acc.push_diag_with_stack_filter(line, self.kind);
-            }
+            | State::NextestFailure => acc.push_diag_with_stack_filter(line, self.kind),
             State::CompilerWarning => {
                 if is_rustc_snippet_continuation(line) {
                     acc.folded_lines += 1;
@@ -379,10 +312,59 @@ impl LanguageParser for RustParser {
                     }
                 }
             }
-            State::Normal => {
-                acc.note_non_passing_tail(line);
+            State::Normal => acc.note_non_passing_tail(line),
+        }
+    }
+}
+
+impl LanguageParser for RustParser {
+    #[inline]
+    fn feed_line(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
+        if self.state == State::CompilerWarning {
+            if line.is_empty() {
+                acc.folded_lines += 1;
+                return;
+            }
+            let t = line.trim_ascii_start();
+            if is_unambiguous_rustc_gutter_nonempty(t) {
+                acc.folded_lines += 1;
+                return;
             }
         }
+
+        // After the `failures:` banner, `test ...` lines are captured output of failing tests, not results.
+        let bytes = line.as_bytes();
+        if self.state != State::NextestFailure
+            && !self.saw_libtest_failures_banner
+            && bytes.len() >= 12
+            && eq_5(bytes, 0, b"test ")
+        {
+            if eq_7_at(bytes, bytes.len() - 7, b" ... ok") {
+                self.cur_bin_passed += 1;
+                acc.passed += 1;
+                acc.folded_lines += 1;
+                acc.saw_structured_summary = true;
+                return;
+            }
+            let rest = &line[5..];
+            if rest.ends_with(" ... ignored") || rest.contains(" ... ignored, ") {
+                self.cur_bin_skipped += 1;
+                acc.skipped += 1;
+                acc.folded_lines += 1;
+                acc.saw_structured_summary = true;
+                return;
+            }
+            if let Some(name) = rest.strip_suffix(" ... FAILED") {
+                self.cur_bin_failed += 1;
+                acc.failed += 1;
+                acc.saw_structured_summary = true;
+                acc.record_failed_target(name);
+                acc.push_diag(line);
+                return;
+            }
+        }
+
+        self.feed_line_slow(is_stderr, line, acc);
     }
 
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
@@ -391,6 +373,120 @@ impl LanguageParser for RustParser {
             acc.saw_structured_summary = true;
         }
     }
+
+    #[inline(always)]
+    fn try_fold_raw_ansi(
+        &mut self,
+        _is_stderr: bool,
+        raw_line: &[u8],
+        first_esc: usize,
+        acc: &mut DistillAccumulator,
+    ) -> bool {
+        if self.state != State::NextestFailure
+            && !self.saw_libtest_failures_banner
+            && first_esc >= 10
+            && eq_5(raw_line, 0, b"test ")
+            && eq_5(raw_line, first_esc - 5, b" ... ")
+        {
+            let tail = &raw_line[first_esc..];
+            let is_ok = match tail.len() {
+                11 => eq_8(tail, 0, b"\x1b[32mok\x1b") && eq_4(tail, 7, b"\x1b[0m"),
+                10 => eq_8(tail, 0, b"\x1b[32mok\x1b") && tail[8] == b'[' && tail[9] == b'm',
+                13 => {
+                    (eq_8(tail, 0, b"\x1b[1;32mo") || eq_8(tail, 0, b"\x1b[32;1mo"))
+                        && eq_5(tail, 8, b"k\x1b[0m")
+                }
+                _ => false,
+            };
+            if is_ok {
+                self.cur_bin_passed += 1;
+                acc.passed += 1;
+                acc.folded_lines += 1;
+                acc.saw_structured_summary = true;
+                return true;
+            }
+            if matches!(
+                tail,
+                b"\x1b[33mignored\x1b[0m" | b"\x1b[33mignored\x1b[m" | b"\x1b[1;33mignored\x1b[0m"
+            ) {
+                self.cur_bin_skipped += 1;
+                acc.skipped += 1;
+                acc.folded_lines += 1;
+                acc.saw_structured_summary = true;
+                return true;
+            }
+        }
+
+        if first_esc == 0
+            && matches!(self.state, State::Normal | State::CompilerWarning)
+            && raw_line.len() >= 24
+        {
+            let rest = if eq_7_at(raw_line, 0, b"\x1b[1;32m") || eq_7_at(raw_line, 0, b"\x1b[1;36m")
+            {
+                &raw_line[7..]
+            } else if eq_5(raw_line, 0, b"\x1b[32m") {
+                &raw_line[5..]
+            } else {
+                return false;
+            };
+            let fast_compiling = rest.len() >= 17
+                && eq_4(rest, 0, b"   C")
+                && eq_8(rest, 3, b"Compilin")
+                && eq_6(rest, 11, b"g\x1b[0m ");
+            if fast_compiling
+                || (rest.starts_with(b"   ") && is_raw_cargo_foldable_kw(rest.trim_ascii_start()))
+            {
+                if self.state == State::CompilerWarning {
+                    acc.flush_stack();
+                    self.state = State::Normal;
+                }
+                acc.folded_lines += 1;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+// Fixed-width compares: the checked range pins the length, so these compile to 1-2 word loads.
+#[inline(always)]
+fn eq_4(s: &[u8], off: usize, pat: &[u8; 4]) -> bool {
+    s.get(off..off + 4).is_some_and(|w| w == pat)
+}
+
+#[inline(always)]
+fn eq_5(s: &[u8], off: usize, pat: &[u8; 5]) -> bool {
+    s.get(off..off + 5).is_some_and(|w| w == pat)
+}
+
+#[inline(always)]
+fn eq_6(s: &[u8], off: usize, pat: &[u8; 6]) -> bool {
+    s.get(off..off + 6).is_some_and(|w| w == pat)
+}
+
+#[inline(always)]
+fn eq_7_at(s: &[u8], off: usize, pat: &[u8; 7]) -> bool {
+    s.get(off..off + 7).is_some_and(|w| w == pat)
+}
+
+#[inline(always)]
+fn eq_8(s: &[u8], off: usize, pat: &[u8; 8]) -> bool {
+    s.get(off..off + 8).is_some_and(|w| w == pat)
+}
+
+#[inline(always)]
+fn is_raw_cargo_foldable_kw(t: &[u8]) -> bool {
+    let kw_rest = match t.first().copied().unwrap_or(0) {
+        b'C' => t.strip_prefix(b"Compiling").or_else(|| t.strip_prefix(b"Checking")),
+        b'F' => t.strip_prefix(b"Fresh").or_else(|| t.strip_prefix(b"Finished")),
+        b'D' => t.strip_prefix(b"Downloading").or_else(|| t.strip_prefix(b"Downloaded")),
+        b'L' => t.strip_prefix(b"Locking"),
+        b'U' => t.strip_prefix(b"Updating").or_else(|| t.strip_prefix(b"Unpacking")),
+        b'B' => t.strip_prefix(b"Blocking"),
+        _ => None,
+    };
+    let Some(after) = kw_rest else { return false };
+    after.starts_with(b"\x1b[0m ") || after.starts_with(b"\x1b[m ") || after.starts_with(b" ")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,11 +510,11 @@ fn strip_nextest_status_prefix(trimmed: &str) -> Option<(NextestStatus, &str)> {
         _ => return None,
     };
     let core = if let Some(rest) = s.strip_prefix("TRY ") {
-        let (_, after_num) = rest.split_once(' ')?;
-        after_num.trim_start()
+        rest.split_once(' ')?.1.trim_start()
     } else if let Some(rest) = s.strip_prefix("FLAKY ") {
-        let (_, after_ratio) = rest.split_once(' ')?;
-        return after_ratio
+        return rest
+            .split_once(' ')?
+            .1
             .trim_start()
             .strip_prefix('[')
             .filter(|r| has_closing_bracket(r))
@@ -457,14 +553,9 @@ fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<Stri
     if after_bracket.is_empty() {
         return None;
     }
-    // Nextest prints `<binary_id> <test_name>` after `[   0.012s]`; when `<binary_id>` and `<test_name>`
-    // are separated by spaces, the `::`-qualified test name or trailing identifier is after the first token
-    // if 2+ tokens exist, or the whole string if 1 token (`app::flaky_abort`).
-    if let Some((bin_tok, test_part)) = after_bracket.split_once(char::is_whitespace) {
+    if let Some((_, test_part)) = after_bracket.split_once(char::is_whitespace) {
         let tp = test_part.trim();
         if !tp.is_empty() {
-            // Preserve `<bin_tok>$<tp>` or `<tp>` cleanly: if `tp` has no spaces, `tp` is exact!
-            let _ = bin_tok;
             return Some(tp.to_string());
         }
     }
@@ -473,8 +564,13 @@ fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<Stri
 
 #[inline]
 fn is_short_rustc_error(trimmed: &str) -> bool {
-    trimmed.len() >= 14
-        && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some()
+    if trimmed.len() < 14 {
+        return false;
+    }
+    let Some(cpos) = crate::simd::find_byte(trimmed.as_bytes(), b':') else {
+        return false;
+    };
+    trimmed.as_bytes().get(cpos + 1).is_some_and(u8::is_ascii_digit)
         && trimmed.contains(".rs:")
         && (trimmed.contains(": error[") || trimmed.contains(": error:"))
 }
@@ -495,7 +591,6 @@ fn is_linker_or_fatal_line(trimmed: &str) -> bool {
     }
 }
 
-/// First-byte dispatched Cargo progress detector (1 branch instead of 17 sequential `starts_with`!).
 #[inline(always)]
 fn is_cargo_progress_line(trimmed: &str) -> bool {
     match trimmed.as_bytes().first().copied().unwrap_or(0) {
@@ -579,12 +674,11 @@ fn parse_libtest_counts(rest: &str) -> (usize, usize, usize) {
 
 fn parse_nextest_summary(rest: &str, acc: &mut DistillAccumulator) {
     acc.saw_structured_summary = true;
-    let Some(rhs) = rest.split_once(']').map(|(_, r)| r) else { return };
+    let Some((_, rhs)) = rest.split_once(']') else { return };
     for seg in rhs.split([',', ':']) {
         let mut prev_num: Option<usize> = None;
         for tok in seg.split_whitespace() {
             if let Some(n) = prev_num.take() {
-                // `Summary [...]` is nextest's authoritative final tally (after retries!).
                 match tok {
                     "passed" => acc.passed = n,
                     "failed" => acc.failed = n,

@@ -1,10 +1,7 @@
 //! Cross-worktree & per-worktree HMAC-authenticated binary caches (`~/.cache/ztest/v1/`).
-//!
-//! Zero-syscall read-only `.load()` path (`sub_cache_path_ro`), zero `BTreeMap` bloat,
-//! hash-spread eviction, bounded non-hanging `try_lock_bounded`, and cross-OS NTFS/Unix file IDs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,7 +11,7 @@ use std::{
 use crate::{
     auth::{fast_hash64, sign_domain_body, verify_domain_body},
     sys::{
-        atomic_write_private, cache_v1_dir_ref, ensure_private_dir_cached, open_private_ro,
+        atomic_write_private, cache_v1_dir_ref, ensure_private_dir_cached, open_private_ro_meta,
         open_private_rw, runs_dir_ref, try_lock_bounded,
     },
 };
@@ -24,34 +21,27 @@ const FORMAT_VERSION: u8 = 2;
 #[derive(Clone, Debug)]
 pub(crate) struct WorkspaceIdentity {
     pub worktree_root: PathBuf,
-    #[allow(dead_code)]
-    pub common_git_dir: PathBuf,
     pub worktree_id: String,
     pub common_id: String,
     pub is_git: bool,
 }
 
 impl WorkspaceIdentity {
-    /// Resolves `(worktree_root, common_git_dir)` in `~2 µs` with **ZERO `git` subprocess spawns**
-    /// and skips redundant `canonicalize` syscalls on non-symlink Linux `getcwd()` + `.git` dirs!
     pub(crate) fn resolve(start: Option<&Path>) -> Option<Self> {
         let cwd = match start {
             Some(p) => p.to_path_buf(),
             None => env::current_dir().ok()?,
         };
-        #[cfg(target_os = "linux")]
-        let canon_cwd = if start.is_none()
+        // Linux `getcwd` already returns a resolved path, so the common case skips `canonicalize`.
+        let already_canon = cfg!(target_os = "linux")
+            && start.is_none()
             && cwd.is_absolute()
-            && fs::symlink_metadata(&cwd).is_ok_and(|m| !m.file_type().is_symlink())
-        {
+            && fs::symlink_metadata(&cwd).is_ok_and(|m| !m.file_type().is_symlink());
+        let canon_cwd = if already_canon {
             cwd
         } else {
-            fs::canonicalize(&cwd).unwrap_or(cwd)
+            crate::sys::strip_windows_verbatim(fs::canonicalize(&cwd).unwrap_or(cwd))
         };
-        #[cfg(not(target_os = "linux"))]
-        let canon_cwd = crate::sys::strip_windows_verbatim(fs::canonicalize(&cwd).unwrap_or(cwd));
-        #[cfg(target_os = "linux")]
-        let canon_cwd = crate::sys::strip_windows_verbatim(canon_cwd);
 
         if let Some((wt_root, common_dir)) = resolve_git_dirs_fast(&canon_cwd) {
             let wt_id = format!("{:016x}", fast_hash64(wt_root.as_os_str().as_encoded_bytes()));
@@ -59,7 +49,6 @@ impl WorkspaceIdentity {
                 format!("{:016x}", fast_hash64(common_dir.as_os_str().as_encoded_bytes()));
             return Some(Self {
                 worktree_root: wt_root,
-                common_git_dir: common_dir,
                 worktree_id: wt_id,
                 common_id,
                 is_git: true,
@@ -68,8 +57,7 @@ impl WorkspaceIdentity {
 
         let wt_id = format!("{:016x}", fast_hash64(canon_cwd.as_os_str().as_encoded_bytes()));
         Some(Self {
-            worktree_root: canon_cwd.clone(),
-            common_git_dir: canon_cwd,
+            worktree_root: canon_cwd,
             worktree_id: wt_id.clone(),
             common_id: wt_id,
             is_git: false,
@@ -84,32 +72,15 @@ fn resolve_git_dirs_fast(canon_start: &Path) -> Option<(PathBuf, PathBuf)> {
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
             let wt_root = cur.to_path_buf();
             if meta.is_dir() {
-                // `cur` is already canonical and `symlink_metadata` proved `.git` is a real directory
-                // (not a symlink!), so `dot_git` is already canonical — saving 6+ `stat` syscalls!
                 return Some((wt_root, dot_git));
             }
             if meta.is_file()
                 && let Ok(txt) = fs::read_to_string(&dot_git)
                 && let Some(raw_gd) = txt.lines().find_map(|l| l.strip_prefix("gitdir:"))
             {
-                let gd_str = raw_gd.trim_ascii();
-                let gd_path = Path::new(gd_str);
-                let resolved_gd = if gd_path.is_absolute() {
-                    gd_path.to_path_buf()
-                } else {
-                    wt_root.join(gd_path)
-                };
-                let common_raw =
-                    if let Ok(cd_txt) = fs::read_to_string(resolved_gd.join("commondir")) {
-                        let cd_rel = cd_txt.trim_ascii();
-                        if Path::new(cd_rel).is_absolute() {
-                            PathBuf::from(cd_rel)
-                        } else {
-                            resolved_gd.join(cd_rel)
-                        }
-                    } else {
-                        resolved_gd
-                    };
+                let resolved_gd = wt_root.join(raw_gd.trim_ascii());
+                let common_raw = fs::read_to_string(resolved_gd.join("commondir"))
+                    .map_or_else(|_| resolved_gd.clone(), |cd| resolved_gd.join(cd.trim_ascii()));
                 if let Ok(canon_common) = fs::canonicalize(&common_raw) {
                     return Some((wt_root, canon_common));
                 }
@@ -130,23 +101,16 @@ fn resolve_git_dirs_subprocess(canon_start: &Path) -> Option<(PathBuf, PathBuf)>
     }
     let text = String::from_utf8(out.stdout).ok()?;
     let mut lines = text.lines();
-    let top_raw = lines.next()?.trim_ascii();
-    let common_raw = lines.next()?.trim_ascii();
+    let (top_raw, common_raw) = (lines.next()?.trim_ascii(), lines.next()?.trim_ascii());
     if top_raw.is_empty() || common_raw.is_empty() {
         return None;
     }
     let wt_root = fs::canonicalize(top_raw).unwrap_or_else(|_| PathBuf::from(top_raw));
-    let common_path = Path::new(common_raw);
-    let resolved_common = if common_path.is_absolute() {
-        common_path.to_path_buf()
-    } else {
-        canon_start.join(common_path)
-    };
-    let canon_common = fs::canonicalize(&resolved_common).unwrap_or(resolved_common);
-    Some((wt_root, canon_common))
+    let resolved_common = canon_start.join(common_raw);
+    Some((wt_root, fs::canonicalize(&resolved_common).unwrap_or(resolved_common)))
 }
 
-pub(crate) fn git_lockfree_cmd(cwd: &Path) -> Command {
+fn git_lockfree_cmd(cwd: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("--no-optional-locks")
         .current_dir(cwd)
@@ -165,43 +129,34 @@ pub(crate) enum GitChanges {
 }
 
 pub(crate) fn current_git_changes(worktree_root: &Path) -> GitChanges {
-    let Ok(out) =
-        git_lockfree_cmd(worktree_root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
-    else {
-        return GitChanges::ForceFullSuite;
-    };
-    if !out.status.success() {
-        return GitChanges::ForceFullSuite;
-    }
-    let Some(mut paths) = parse_git_status_porcelain_z(&out.stdout) else {
-        return GitChanges::ForceFullSuite;
-    };
-    if paths.is_empty() {
-        if let Ok(diff_out) = git_lockfree_cmd(worktree_root)
-            .args(["diff", "--name-only", "-z", "HEAD~1..HEAD"])
-            .output()
-            && diff_out.status.success()
-        {
-            let Some(head_paths) = parse_nul_paths(&diff_out.stdout) else {
-                return GitChanges::ForceFullSuite;
-            };
-            paths = head_paths;
-            if !paths.is_empty() {
-                paths.sort_unstable();
-                paths.dedup();
-                return GitChanges::Changed(paths);
+    match dirty_worktree_changes(worktree_root) {
+        GitChanges::Clean => {
+            if let Ok(diff_out) = git_lockfree_cmd(worktree_root)
+                .args(["diff", "--name-only", "-z", "HEAD~1..HEAD"])
+                .output()
+                && diff_out.status.success()
+            {
+                let Some(mut paths) = diff_out
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| std::str::from_utf8(s).ok().map(str::to_string))
+                    .collect::<Option<Vec<String>>>()
+                else {
+                    return GitChanges::ForceFullSuite;
+                };
+                if !paths.is_empty() {
+                    paths.sort_unstable();
+                    paths.dedup();
+                    return GitChanges::Changed(paths);
+                }
             }
+            GitChanges::Clean
         }
-        return GitChanges::Clean;
+        other => other,
     }
-    paths.sort_unstable();
-    paths.dedup();
-    GitChanges::Changed(paths)
 }
 
-/// Queries ONLY uncommitted staged/unstaged/untracked working-tree paths (never falling back to
-/// `HEAD~1..HEAD`), so `ztest check` verifies 100% of files on a clean commit while narrowing to
-/// uncommitted edits during active editing!
 pub(crate) fn dirty_worktree_changes(worktree_root: &Path) -> GitChanges {
     let Ok(out) =
         git_lockfree_cmd(worktree_root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
@@ -229,25 +184,12 @@ fn parse_git_status_porcelain_z(bytes: &[u8]) -> Option<Vec<String>> {
         if entry.len() < 4 {
             continue;
         }
-        let status_x = entry[0];
-        let status_y = entry[1];
-        let path_bytes = &entry[3..];
-        let s = std::str::from_utf8(path_bytes).ok()?;
-        out.push(s.to_string());
-        if (status_x == b'R' || status_x == b'C' || status_y == b'R' || status_y == b'C')
+        out.push(std::str::from_utf8(&entry[3..]).ok()?.to_string());
+        if (matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C'))
             && let Some(orig) = iter.next()
         {
-            let os = std::str::from_utf8(orig).ok()?;
-            out.push(os.to_string());
+            out.push(std::str::from_utf8(orig).ok()?.to_string());
         }
-    }
-    Some(out)
-}
-
-fn parse_nul_paths(bytes: &[u8]) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for s in bytes.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        out.push(std::str::from_utf8(s).ok()?.to_string());
     }
     Some(out)
 }
@@ -257,17 +199,17 @@ fn parse_nul_paths(bytes: &[u8]) -> Option<Vec<String>> {
 // -------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileStatStamp {
-    pub size: u64,
-    pub mtime_sec: i64,
-    pub mtime_nsec: u32,
-    pub ctime_sec: i64,
-    pub ctime_nsec: u32,
-    pub ino: u64,
+struct FileStatStamp {
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
+    ino: u64,
 }
 
 impl FileStatStamp {
-    pub(crate) fn from_meta(meta: &fs::Metadata) -> Self {
+    fn from_meta(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -313,8 +255,8 @@ impl FileStatStamp {
 pub(crate) struct WorktreeStatCache {
     entries: HashMap<String, (FileStatStamp, u64)>,
     dirty: bool,
-    pub stat_hits: u64,
-    pub blob_reads: u64,
+    stat_hits: u64,
+    blob_reads: u64,
 }
 
 impl WorktreeStatCache {
@@ -322,44 +264,26 @@ impl WorktreeStatCache {
         let Some(p) = sub_cache_path_ro("state", worktree_id, "ztstat") else {
             return Self::default();
         };
-        let Some(body) = read_verified_blob(&p, *b"ZTSTAT02") else {
-            return Self::default();
-        };
-        let mut cur = 0usize;
-        let Some(count) = read_u32(&body, &mut cur) else { return Self::default() };
-        if count > 200_000 {
-            return Self::default();
-        }
-        let mut entries = HashMap::with_capacity((count as usize).min(32_768));
-        for _ in 0..count {
-            let Some(rel) = read_str(&body, &mut cur) else { return Self::default() };
-            let Some(size) = read_u64(&body, &mut cur) else { return Self::default() };
-            let Some(msec) = read_u64(&body, &mut cur) else { return Self::default() };
-            let Some(mnsec) = read_u32(&body, &mut cur) else { return Self::default() };
-            let Some(csec) = read_u64(&body, &mut cur) else { return Self::default() };
-            let Some(cnsec) = read_u32(&body, &mut cur) else { return Self::default() };
-            let Some(ino) = read_u64(&body, &mut cur) else { return Self::default() };
-            let Some(bhash) = read_u64(&body, &mut cur) else { return Self::default() };
-            entries.insert(
-                rel,
-                (
-                    FileStatStamp {
-                        size,
-                        mtime_sec: msec as i64,
-                        mtime_nsec: mnsec,
-                        ctime_sec: csec as i64,
-                        ctime_nsec: cnsec,
-                        ino,
-                    },
-                    bhash,
-                ),
-            );
-        }
-        Self { entries, dirty: false, stat_hits: 0, blob_reads: 0 }
+        with_verified_blob(&p, *b"ZTSTAT02", |r| {
+            let count = r.u32().filter(|&c| c <= 200_000)?;
+            let mut entries = HashMap::with_capacity((count as usize).min(32_768));
+            for _ in 0..count {
+                let rel = r.str()?;
+                let st = FileStatStamp {
+                    size: r.u64()?,
+                    mtime_sec: r.u64()? as i64,
+                    mtime_nsec: r.u32()?,
+                    ctime_sec: r.u64()? as i64,
+                    ctime_nsec: r.u32()?,
+                    ino: r.u64()?,
+                };
+                entries.insert(rel, (st, r.u64()?));
+            }
+            Some(Self { entries, dirty: false, stat_hits: 0, blob_reads: 0 })
+        })
+        .unwrap_or_default()
     }
 
-    /// Defers `root.join(rel_path)` until a cache MISS so warm hits allocate **0 `PathBuf`s**
-    /// and perform **0 file `open`/`read` syscalls**!
     pub(crate) fn resolve_blob_rel(
         &mut self,
         rel_path: &str,
@@ -413,33 +337,29 @@ impl WorktreeStatCache {
         if !self.dirty {
             return;
         }
-        let Some(p) = sub_cache_path_rw("state", worktree_id, "ztstat") else { return };
-        let Some(lp) = sub_cache_path_rw("state", worktree_id, "ztstat.lock") else { return };
-        let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if lock.try_lock().is_err() {
-            return;
-        }
-        if self.entries.len() > 65_536 {
-            let excess = self.entries.len() - 65_536;
-            let drop_keys: Vec<String> = self.entries.keys().take(excess).cloned().collect();
-            for k in drop_keys {
-                self.entries.remove(&k);
+        with_locked_cache_rw("state", worktree_id, "ztstat", false, |p| {
+            if self.entries.len() > 65_536 {
+                let drop_keys: Vec<String> =
+                    self.entries.keys().take(self.entries.len() - 65_536).cloned().collect();
+                for k in drop_keys {
+                    self.entries.remove(&k);
+                }
             }
-        }
-        let mut buf = Vec::with_capacity(self.entries.len() * 72 + 16);
-        buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
-        for (rel, (st, bhash)) in &self.entries {
-            write_str(&mut buf, rel);
-            buf.extend_from_slice(&st.size.to_le_bytes());
-            buf.extend_from_slice(&(st.mtime_sec as u64).to_le_bytes());
-            buf.extend_from_slice(&st.mtime_nsec.to_le_bytes());
-            buf.extend_from_slice(&(st.ctime_sec as u64).to_le_bytes());
-            buf.extend_from_slice(&st.ctime_nsec.to_le_bytes());
-            buf.extend_from_slice(&st.ino.to_le_bytes());
-            buf.extend_from_slice(&bhash.to_le_bytes());
-        }
-        write_signed_blob(&p, *b"ZTSTAT02", &buf);
-        self.dirty = false;
+            write_signed_blob(p, *b"ZTSTAT02", self.entries.len() * 72 + 16, |buf| {
+                buf.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+                for (rel, (st, bhash)) in &self.entries {
+                    write_str(buf, rel);
+                    buf.extend_from_slice(&st.size.to_le_bytes());
+                    buf.extend_from_slice(&(st.mtime_sec as u64).to_le_bytes());
+                    buf.extend_from_slice(&st.mtime_nsec.to_le_bytes());
+                    buf.extend_from_slice(&(st.ctime_sec as u64).to_le_bytes());
+                    buf.extend_from_slice(&st.ctime_nsec.to_le_bytes());
+                    buf.extend_from_slice(&st.ino.to_le_bytes());
+                    buf.extend_from_slice(&bhash.to_le_bytes());
+                }
+            });
+            self.dirty = false;
+        });
     }
 }
 
@@ -453,16 +373,15 @@ pub(crate) fn now_unix_secs() -> i64 {
 
 #[derive(Default)]
 pub(crate) struct SharedImportIndex {
-    pub blobs: HashMap<(u64, u8), Vec<String>>,
-    dirty_blobs: HashMap<(u64, u8), Vec<String>>,
+    blobs: HashMap<(u64, u8), Vec<String>>,
+    dirty_keys: HashSet<(u64, u8)>,
 }
 
 impl SharedImportIndex {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path_ro("index", common_id, "ztidx") else {
-            return Self::default();
-        };
-        Self { blobs: load_ztidx_map(&p), dirty_blobs: HashMap::new() }
+        let blobs = sub_cache_path_ro("index", common_id, "ztidx")
+            .map_or_else(HashMap::new, |p| load_ztidx_map(&p));
+        Self { blobs, dirty_keys: HashSet::new() }
     }
 
     #[inline]
@@ -471,84 +390,69 @@ impl SharedImportIndex {
     }
 
     pub(crate) fn insert(&mut self, blob_hash: u64, lang: u8, imports: Vec<String>) {
-        self.dirty_blobs.insert((blob_hash, lang), imports.clone());
+        self.dirty_keys.insert((blob_hash, lang));
         self.blobs.insert((blob_hash, lang), imports);
     }
 
     pub(crate) fn save_if_dirty(&mut self, common_id: &str) {
-        if self.dirty_blobs.is_empty() {
+        if self.dirty_keys.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path_rw("index", common_id, "ztidx") else { return };
-        let Some(lp) = sub_cache_path_rw("index", common_id, "ztidx.lock") else { return };
-        let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
-            return;
-        }
-        let mut merged = load_ztidx_map(&p);
-        let just_added: Vec<(u64, u8)> = self.dirty_blobs.keys().copied().collect();
-        for (k, v) in std::mem::take(&mut self.dirty_blobs) {
-            merged.insert(k, v);
-        }
-        if merged.len() > 65_536 {
-            // Preserve newly added entries + hash-spread entries across ALL worktrees (never
-            // discarding sibling worktrees' blobs!).
-            let mut trimmed = HashMap::with_capacity(57_344);
-            for k in just_added {
-                if let Some(v) = merged.remove(&k)
-                    && trimmed.len() < 57_344
-                {
+        with_locked_cache_rw("index", common_id, "ztidx", true, |p| {
+            let mut merged = load_ztidx_map(p);
+            let added: Vec<(u64, u8)> = std::mem::take(&mut self.dirty_keys).into_iter().collect();
+            for &k in &added {
+                if let Some(v) = self.blobs.get(&k) {
+                    merged.insert(k, v.clone());
+                }
+            }
+            if merged.len() > 65_536 {
+                let mut trimmed = HashMap::with_capacity(57_344);
+                for k in added {
+                    if let Some(v) = merged.remove(&k)
+                        && trimmed.len() < 57_344
+                    {
+                        trimmed.insert(k, v);
+                    }
+                }
+                let mut rem: Vec<((u64, u8), Vec<String>)> = merged.into_iter().collect();
+                rem.sort_unstable_by_key(|((bh, lg), _)| bh.rotate_left(*lg as u32));
+                for (k, v) in rem.into_iter().take(57_344usize.saturating_sub(trimmed.len())) {
                     trimmed.insert(k, v);
                 }
+                merged = trimmed;
             }
-            let mut remaining: Vec<((u64, u8), Vec<String>)> = merged.into_iter().collect();
-            remaining.sort_unstable_by_key(|((bh, lg), _)| bh.rotate_left(*lg as u32));
-            for (k, v) in remaining {
-                if trimmed.len() >= 57_344 {
-                    break;
+            write_signed_blob(p, *b"ZTINDX02", merged.len() * 48 + 16, |buf| {
+                buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+                for ((bhash, lang), imps) in &merged {
+                    buf.extend_from_slice(&bhash.to_le_bytes());
+                    buf.push(*lang);
+                    buf.extend_from_slice(&(imps.len() as u16).to_le_bytes());
+                    for imp in imps {
+                        write_str(buf, imp);
+                    }
                 }
-                trimmed.insert(k, v);
-            }
-            merged = trimmed;
-        }
-        let mut buf = Vec::with_capacity(merged.len() * 48 + 16);
-        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
-        for ((bhash, lang), imps) in &merged {
-            buf.extend_from_slice(&bhash.to_le_bytes());
-            buf.push(*lang);
-            buf.extend_from_slice(&(imps.len() as u16).to_le_bytes());
-            for imp in imps {
-                write_str(&mut buf, imp);
-            }
-        }
-        write_signed_blob(&p, *b"ZTINDX02", &buf);
-        self.blobs = merged;
+            });
+            self.blobs = merged;
+        });
     }
 }
 
 fn load_ztidx_map(p: &Path) -> HashMap<(u64, u8), Vec<String>> {
-    let Some(body) = read_verified_blob(p, *b"ZTINDX02") else {
-        return HashMap::new();
-    };
-    let mut cur = 0usize;
-    let Some(count) = read_u32(&body, &mut cur) else { return HashMap::new() };
-    if count > 200_000 {
-        return HashMap::new();
-    }
-    let mut map = HashMap::with_capacity((count as usize).min(32_768));
-    for _ in 0..count {
-        let Some(bhash) = read_u64(&body, &mut cur) else { return HashMap::new() };
-        let Some(&lang) = body.get(cur) else { return HashMap::new() };
-        cur += 1;
-        let Some(imp_cnt) = read_u16(&body, &mut cur) else { return HashMap::new() };
-        let mut imps = Vec::with_capacity(imp_cnt as usize);
-        for _ in 0..imp_cnt {
-            let Some(imp) = read_str(&body, &mut cur) else { return HashMap::new() };
-            imps.push(imp);
+    with_verified_blob(p, *b"ZTINDX02", |r| {
+        let count = r.u32().filter(|&c| c <= 200_000)?;
+        let mut map = HashMap::with_capacity((count as usize).min(32_768));
+        for _ in 0..count {
+            let (bhash, lang, imp_cnt) = (r.u64()?, r.u8()?, r.u16()? as usize);
+            let mut imps = Vec::with_capacity(imp_cnt);
+            for _ in 0..imp_cnt {
+                imps.push(r.str()?);
+            }
+            map.insert((bhash, lang), imps);
         }
-        map.insert((bhash, lang), imps);
-    }
-    map
+        Some(map)
+    })
+    .unwrap_or_default()
 }
 
 // -------------------------------------------------------------------------
@@ -557,16 +461,15 @@ fn load_ztidx_map(p: &Path) -> HashMap<(u64, u8), Vec<String>> {
 
 #[derive(Default)]
 pub(crate) struct CheckCache {
-    pub passed_stamps: HashMap<String, u64>,
-    dirty_stamps: Vec<(String, u64)>,
+    passed_stamps: HashMap<String, u64>,
+    dirty_keys: HashSet<String>,
 }
 
 impl CheckCache {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path_ro("check", common_id, "ztchk") else {
-            return Self::default();
-        };
-        Self { passed_stamps: load_ztchk_map(&p), dirty_stamps: Vec::new() }
+        let passed_stamps = sub_cache_path_ro("check", common_id, "ztchk")
+            .map_or_else(HashMap::new, |p| load_ztchk_map(&p));
+        Self { passed_stamps, dirty_keys: HashSet::new() }
     }
 
     pub(crate) fn is_fresh_pass(&self, key: &str, content_stamp: u64) -> bool {
@@ -574,62 +477,53 @@ impl CheckCache {
     }
 
     pub(crate) fn record_pass(&mut self, key: String, content_stamp: u64) {
-        self.dirty_stamps.push((key.clone(), content_stamp));
+        self.dirty_keys.insert(key.clone());
         self.passed_stamps.insert(key, content_stamp);
     }
 
     pub(crate) fn save(&mut self, common_id: &str) {
-        if self.dirty_stamps.is_empty() {
+        if self.dirty_keys.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path_rw("check", common_id, "ztchk") else { return };
-        let Some(lp) = sub_cache_path_rw("check", common_id, "ztchk.lock") else { return };
-        let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
-            return;
-        }
-        let mut merged = load_ztchk_map(&p);
-        let fresh: Vec<(String, u64)> = std::mem::take(&mut self.dirty_stamps);
-        for (k, st) in &fresh {
-            merged.insert(k.clone(), *st);
-        }
-        if merged.len() > 8_192 {
-            // Hash-spread eviction across all language prefixes (never biased toward `go:`/`js:`!)
-            let mut items: Vec<(String, u64)> = merged.into_iter().collect();
-            items.sort_unstable_by_key(|(k, st)| fast_hash64(k.as_bytes()) ^ *st);
-            items.truncate(7_168);
-            merged = items.into_iter().collect();
-            for (k, st) in fresh {
-                merged.insert(k, st);
+        with_locked_cache_rw("check", common_id, "ztchk", true, |p| {
+            let mut merged = load_ztchk_map(p);
+            let fresh = std::mem::take(&mut self.dirty_keys);
+            for k in &fresh {
+                if let Some(&st) = self.passed_stamps.get(k) {
+                    merged.insert(k.clone(), st);
+                }
             }
-        }
-        let mut buf = Vec::with_capacity(merged.len() * 48 + 8);
-        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
-        for (k, st) in &merged {
-            write_str(&mut buf, k);
-            buf.extend_from_slice(&st.to_le_bytes());
-        }
-        write_signed_blob(&p, *b"ZTCHCK02", &buf);
-        self.passed_stamps = merged;
+            if merged.len() > 8_192 {
+                // This run's entries sort first, so the cap only ever evicts older ones before them.
+                let mut items: Vec<(String, u64)> = merged.into_iter().collect();
+                items.sort_unstable_by_key(|(k, st)| {
+                    (!fresh.contains(k), fast_hash64(k.as_bytes()) ^ *st)
+                });
+                items.truncate(7_168);
+                merged = items.into_iter().collect();
+            }
+            write_signed_blob(p, *b"ZTCHCK02", merged.len() * 48 + 8, |buf| {
+                buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
+                for (k, st) in &merged {
+                    write_str(buf, k);
+                    buf.extend_from_slice(&st.to_le_bytes());
+                }
+            });
+            self.passed_stamps = merged;
+        });
     }
 }
 
 fn load_ztchk_map(p: &Path) -> HashMap<String, u64> {
-    let Some(body) = read_verified_blob(p, *b"ZTCHCK02") else {
-        return HashMap::new();
-    };
-    let mut cur = 0usize;
-    let Some(count) = read_u32(&body, &mut cur) else { return HashMap::new() };
-    if count > 65_536 {
-        return HashMap::new();
-    }
-    let mut map = HashMap::with_capacity((count as usize).min(8_192));
-    for _ in 0..count {
-        let Some(k) = read_str(&body, &mut cur) else { return HashMap::new() };
-        let Some(st) = read_u64(&body, &mut cur) else { return HashMap::new() };
-        map.insert(k, st);
-    }
-    map
+    with_verified_blob(p, *b"ZTCHCK02", |r| {
+        let count = r.u32().filter(|&c| c <= 65_536)?;
+        let mut map = HashMap::with_capacity((count as usize).min(8_192));
+        for _ in 0..count {
+            map.insert(r.str()?, r.u64()?);
+        }
+        Some(map)
+    })
+    .unwrap_or_default()
 }
 
 // -------------------------------------------------------------------------
@@ -638,16 +532,20 @@ fn load_ztchk_map(p: &Path) -> HashMap<String, u64> {
 
 #[derive(Default)]
 pub(crate) struct CoFailureMatrix {
-    pub edges: HashMap<(String, String), u32>,
+    by_file: HashMap<String, HashMap<String, u32>>,
     pending_deltas: HashMap<(String, String), u32>,
 }
 
 impl CoFailureMatrix {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path_ro("cofail", common_id, "ztcofail") else {
-            return Self::default();
-        };
-        Self { edges: load_cofail_map(&p), pending_deltas: HashMap::new() }
+        let by_file = sub_cache_path_ro("cofail", common_id, "ztcofail")
+            .map_or_else(HashMap::new, |p| load_cofail_map(&p));
+        Self { by_file, pending_deltas: HashMap::new() }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_file.is_empty()
     }
 
     pub(crate) fn record_failure_event(
@@ -663,10 +561,7 @@ impl CoFailureMatrix {
             return;
         }
         for cf in changed_files {
-            for ft in failed_targets {
-                if ft == "*" {
-                    continue;
-                }
+            for ft in failed_targets.iter().filter(|ft| ft.as_str() != "*") {
                 self.bump_edge(cf, ft);
                 if let Some((file_part, _)) = ft.split_once("::")
                     && !file_part.is_empty()
@@ -678,20 +573,23 @@ impl CoFailureMatrix {
     }
 
     fn bump_edge(&mut self, cf: &str, target: &str) {
-        let key = (cf.to_string(), target.to_string());
-        let entry = self.edges.entry(key.clone()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        let delta = self.pending_deltas.entry(key).or_insert(0);
-        *delta = delta.saturating_add(1);
+        let slot =
+            self.by_file.entry(cf.to_string()).or_default().entry(target.to_string()).or_insert(0);
+        *slot = slot.saturating_add(1);
+        let d = self.pending_deltas.entry((cf.to_string(), target.to_string())).or_insert(0);
+        *d = d.saturating_add(1);
     }
 
+    /// Zero-allocation target scoring across `changed_files`!
     pub(crate) fn score_target(&self, changed_files: &[String], target: &str) -> u32 {
-        if self.edges.is_empty() {
+        if self.by_file.is_empty() {
             return 0;
         }
         let mut s = 0u32;
         for cf in changed_files {
-            if let Some(&w) = self.edges.get(&(cf.clone(), target.to_string())) {
+            if let Some(targets) = self.by_file.get(cf)
+                && let Some(&w) = targets.get(target)
+            {
                 s = s.saturating_add(w);
             }
         }
@@ -702,53 +600,47 @@ impl CoFailureMatrix {
         if self.pending_deltas.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path_rw("cofail", common_id, "ztcofail") else { return };
-        let Some(lp) = sub_cache_path_rw("cofail", common_id, "ztcofail.lock") else { return };
-        let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
-            return;
-        }
-        let mut merged = load_cofail_map(&p);
-        for (k, d) in std::mem::take(&mut self.pending_deltas) {
-            let e = merged.entry(k).or_insert(0);
-            *e = e.saturating_add(d);
-        }
-        if merged.len() > 4_096 {
-            // Keep highest-weight co-failure edges!
-            let mut items: Vec<((String, String), u32)> = merged.into_iter().collect();
-            items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
-            items.truncate(3_584);
-            merged = items.into_iter().collect();
-        }
-        let mut buf = Vec::with_capacity(merged.len() * 64 + 8);
-        buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
-        for ((cf, ft), w) in &merged {
-            write_str(&mut buf, cf);
-            write_str(&mut buf, ft);
-            buf.extend_from_slice(&w.to_le_bytes());
-        }
-        write_signed_blob(&p, *b"ZTCOFL02", &buf);
-        self.edges = merged;
+        with_locked_cache_rw("cofail", common_id, "ztcofail", true, |p| {
+            let mut merged = load_cofail_map(p);
+            for ((cf, ft), d) in std::mem::take(&mut self.pending_deltas) {
+                let e = merged.entry(cf).or_default().entry(ft).or_insert(0);
+                *e = e.saturating_add(d);
+            }
+            let mut flat: Vec<(String, String, u32)> = merged
+                .into_iter()
+                .flat_map(|(cf, ts)| ts.into_iter().map(move |(ft, w)| (cf.clone(), ft, w)))
+                .collect();
+            if flat.len() > 4_096 {
+                flat.sort_unstable_by_key(|a| std::cmp::Reverse(a.2));
+                flat.truncate(3_584);
+            }
+            write_signed_blob(p, *b"ZTCOFL02", flat.len() * 64 + 8, |buf| {
+                buf.extend_from_slice(&(flat.len() as u32).to_le_bytes());
+                for (cf, ft, w) in &flat {
+                    write_str(buf, cf);
+                    write_str(buf, ft);
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            });
+            self.by_file.clear();
+            for (cf, ft, w) in flat {
+                self.by_file.entry(cf).or_default().insert(ft, w);
+            }
+        });
     }
 }
 
-fn load_cofail_map(p: &Path) -> HashMap<(String, String), u32> {
-    let Some(body) = read_verified_blob(p, *b"ZTCOFL02") else {
-        return HashMap::new();
-    };
-    let mut cur = 0usize;
-    let Some(count) = read_u32(&body, &mut cur) else { return HashMap::new() };
-    if count > 16_384 {
-        return HashMap::new();
-    }
-    let mut edges = HashMap::with_capacity((count as usize).min(4_096));
-    for _ in 0..count {
-        let Some(cf) = read_str(&body, &mut cur) else { return HashMap::new() };
-        let Some(ft) = read_str(&body, &mut cur) else { return HashMap::new() };
-        let Some(w) = read_u32(&body, &mut cur) else { return HashMap::new() };
-        edges.insert((cf, ft), w);
-    }
-    edges
+fn load_cofail_map(p: &Path) -> HashMap<String, HashMap<String, u32>> {
+    with_verified_blob(p, *b"ZTCOFL02", |r| {
+        let count = r.u32().filter(|&c| c <= 16_384)?;
+        let mut by_file: HashMap<String, HashMap<String, u32>> = HashMap::new();
+        for _ in 0..count {
+            let (cf, ft, w) = (r.str()?, r.str()?, r.u32()?);
+            by_file.entry(cf).or_default().insert(ft, w);
+        }
+        Some(by_file)
+    })
+    .unwrap_or_default()
 }
 
 // -------------------------------------------------------------------------
@@ -763,83 +655,137 @@ pub(crate) struct LastFailedState {
 
 pub(crate) fn load_last_failed(worktree_id: &str) -> Option<LastFailedState> {
     let p = sub_cache_path_ro("state", worktree_id, "ztfail")?;
-    let body = read_verified_blob(&p, *b"ZTFAIL02")?;
-    let mut cur = 0usize;
-    let runner_tag = read_str(&body, &mut cur)?;
-    let count = read_u32(&body, &mut cur)?;
-    if count > 16_384 {
-        return None;
-    }
-    let mut targets = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        targets.push(read_str(&body, &mut cur)?);
-    }
-    Some(LastFailedState { runner_tag, targets })
+    with_verified_blob(&p, *b"ZTFAIL02", |r| {
+        let runner_tag = r.str()?;
+        let count = r.u32().filter(|&c| c <= 16_384)? as usize;
+        let mut targets = Vec::with_capacity(count);
+        for _ in 0..count {
+            targets.push(r.str()?);
+        }
+        Some(LastFailedState { runner_tag, targets })
+    })
 }
 
 pub(crate) fn save_last_failed(worktree_id: &str, runner_tag: &str, targets: &[String]) {
     if targets.is_empty() {
-        // Fast path on clean green runs: if `.ztfail` doesn't even exist, do 0 lock/mkdir syscalls!
         let Some(ro_p) = sub_cache_path_ro("state", worktree_id, "ztfail") else { return };
         if !ro_p.exists() {
             return;
         }
     }
-    let Some(p) = sub_cache_path_rw("state", worktree_id, "ztfail") else { return };
-    let Some(lp) = sub_cache_path_rw("state", worktree_id, "ztfail.lock") else { return };
-    let Ok(lock) = open_private_rw(&lp, false) else { return };
-    if !try_lock_bounded(&lock, Duration::from_secs(2)) {
-        return;
-    }
-    if targets.is_empty() {
-        let _ = fs::remove_file(&p);
-        return;
-    }
-    let mut buf = Vec::with_capacity(targets.len() * 32 + 32);
-    write_str(&mut buf, runner_tag);
-    buf.extend_from_slice(&(targets.len() as u32).to_le_bytes());
-    for t in targets {
-        write_str(&mut buf, t);
-    }
-    write_signed_blob(&p, *b"ZTFAIL02", &buf);
+    with_locked_cache_rw("state", worktree_id, "ztfail", true, |p| {
+        if targets.is_empty() {
+            let _ = fs::remove_file(p);
+            return;
+        }
+        write_signed_blob(p, *b"ZTFAIL02", targets.len() * 32 + 32, |buf| {
+            write_str(buf, runner_tag);
+            buf.extend_from_slice(&(targets.len() as u32).to_le_bytes());
+            for t in targets {
+                write_str(buf, t);
+            }
+        });
+    });
 }
 
 // -------------------------------------------------------------------------
-// Cache Inspection / GC / Clear (`ztest --cache`)
+// Verified Binary Codec + Cache Inspection / GC / Clear
 // -------------------------------------------------------------------------
 
-/// Zero-syscall read-only path computation (does NOT call `mkdir`/`openat`!).
 #[inline]
-pub(crate) fn sub_cache_path_ro(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
+fn sub_cache_path_ro(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
     Some(cache_v1_dir_ref()?.join(subdir).join(format!("{id}.{ext}")))
 }
 
-pub(crate) fn sub_cache_path_rw(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
-    let dir = cache_v1_dir_ref()?.join(subdir);
-    ensure_private_dir_cached(&dir).ok()?;
-    Some(dir.join(format!("{id}.{ext}")))
+fn with_locked_cache_rw(
+    subdir: &str,
+    id: &str,
+    ext: &str,
+    bounded_wait: bool,
+    f: impl FnOnce(&Path),
+) {
+    let Some(v1) = cache_v1_dir_ref() else { return };
+    let dir = v1.join(subdir);
+    if ensure_private_dir_cached(&dir).is_err() {
+        return;
+    }
+    let p = dir.join(format!("{id}.{ext}"));
+    let lp = dir.join(format!("{id}.{ext}.lock"));
+    let Ok(lock) = open_private_rw(&lp, false) else { return };
+    let max_wait = Duration::from_millis(if bounded_wait { 2_000 } else { 50 });
+    if try_lock_bounded(&lock, max_wait) {
+        f(&p);
+    }
 }
 
-fn write_signed_blob(path: &Path, magic: [u8; 8], body: &[u8]) {
-    let mut payload = Vec::with_capacity(9 + body.len());
-    payload.extend_from_slice(&magic);
-    payload.push(FORMAT_VERSION);
-    payload.extend_from_slice(body);
-    let Some(tag) = sign_domain_body(&magic, &payload) else { return };
-    let mut full = Vec::with_capacity(8 + payload.len());
-    full.extend_from_slice(&tag);
-    full.extend_from_slice(&payload);
+struct BlobReader<'a> {
+    buf: &'a [u8],
+    cur: usize,
+}
+
+impl<'a> BlobReader<'a> {
+    #[inline]
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.buf.get(self.cur)?;
+        self.cur += 1;
+        Some(v)
+    }
+    #[inline]
+    fn u16(&mut self) -> Option<u16> {
+        let v = u16::from_le_bytes(self.buf.get(self.cur..self.cur + 2)?.try_into().ok()?);
+        self.cur += 2;
+        Some(v)
+    }
+    #[inline]
+    fn u32(&mut self) -> Option<u32> {
+        let v = u32::from_le_bytes(self.buf.get(self.cur..self.cur + 4)?.try_into().ok()?);
+        self.cur += 4;
+        Some(v)
+    }
+    #[inline]
+    fn u64(&mut self) -> Option<u64> {
+        let v = u64::from_le_bytes(self.buf.get(self.cur..self.cur + 8)?.try_into().ok()?);
+        self.cur += 8;
+        Some(v)
+    }
+    #[inline]
+    fn str(&mut self) -> Option<String> {
+        let len = self.u16()? as usize;
+        let s = std::str::from_utf8(self.buf.get(self.cur..self.cur + len)?).ok()?.to_string();
+        self.cur += len;
+        Some(s)
+    }
+}
+
+/// Single-buffer authenticated writer (`[8B tag | 8B magic | 1B version | body]`, zero extra copy!).
+fn write_signed_blob(
+    path: &Path,
+    magic: [u8; 8],
+    cap_hint: usize,
+    encode: impl FnOnce(&mut Vec<u8>),
+) {
+    let mut full = Vec::with_capacity(17 + cap_hint);
+    full.extend_from_slice(&[0u8; 8]);
+    full.extend_from_slice(&magic);
+    full.push(FORMAT_VERSION);
+    encode(&mut full);
+    let Some(tag) = sign_domain_body(&magic, &full[8..]) else { return };
+    full[..8].copy_from_slice(&tag);
     let _ = atomic_write_private(path, "ztc", &full);
 }
 
-fn read_verified_blob(path: &Path, expected_magic: [u8; 8]) -> Option<Vec<u8>> {
+/// Zero-copy authenticated reader (`0` second buffer copy after `read_to_end`!).
+fn with_verified_blob<R>(
+    path: &Path,
+    expected_magic: [u8; 8],
+    decode: impl FnOnce(&mut BlobReader<'_>) -> Option<R>,
+) -> Option<R> {
     use std::io::Read as _;
-    let (mut f, m) = crate::sys::open_private_ro_meta(path)?;
+    let (mut f, m) = open_private_ro_meta(path)?;
     let len = m.len();
     if !(17..=64 * 1024 * 1024).contains(&len) {
         return None;
     }
-    let _ = open_private_ro; // keep import tidy
     let mut raw = Vec::with_capacity(len as usize);
     f.read_to_end(&mut raw).ok()?;
     if raw.len() < 17 {
@@ -853,39 +799,19 @@ fn read_verified_blob(path: &Path, expected_magic: [u8; 8]) -> Option<Vec<u8>> {
     {
         return None;
     }
-    Some(payload[9..].to_vec())
+    let mut reader = BlobReader { buf: &payload[9..], cur: 0 };
+    decode(&mut reader)
 }
 
+#[inline]
 fn write_str(buf: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
-    let len = b.len().min(u16::MAX as usize);
+    let mut len = b.len().min(u16::MAX as usize);
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
     buf.extend_from_slice(&(len as u16).to_le_bytes());
     buf.extend_from_slice(&b[..len]);
-}
-
-fn read_u16(b: &[u8], cur: &mut usize) -> Option<u16> {
-    let v = u16::from_le_bytes(b.get(*cur..*cur + 2)?.try_into().ok()?);
-    *cur += 2;
-    Some(v)
-}
-
-fn read_u32(b: &[u8], cur: &mut usize) -> Option<u32> {
-    let v = u32::from_le_bytes(b.get(*cur..*cur + 4)?.try_into().ok()?);
-    *cur += 4;
-    Some(v)
-}
-
-fn read_u64(b: &[u8], cur: &mut usize) -> Option<u64> {
-    let v = u64::from_le_bytes(b.get(*cur..*cur + 8)?.try_into().ok()?);
-    *cur += 8;
-    Some(v)
-}
-
-fn read_str(b: &[u8], cur: &mut usize) -> Option<String> {
-    let len = read_u16(b, cur)? as usize;
-    let s = std::str::from_utf8(b.get(*cur..*cur + len)?).ok()?.to_string();
-    *cur += len;
-    Some(s)
 }
 
 pub(crate) struct CacheSummary {
@@ -898,6 +824,11 @@ pub(crate) struct CacheSummary {
     pub total_bytes: u64,
 }
 
+#[inline]
+fn is_lock_sidecar(nb: &[u8]) -> bool {
+    nb.ends_with(b".lock") || nb.ends_with(b".want") || nb.ends_with(b".gate")
+}
+
 #[cold]
 pub(crate) fn inspect_cache() -> Option<CacheSummary> {
     let root = cache_v1_dir_ref()?.to_path_buf();
@@ -906,12 +837,7 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
         let Ok(rd) = fs::read_dir(d) else { return (0, 0) };
         let (mut c, mut b) = (0usize, 0u64);
         for ent in rd.flatten() {
-            let nb = ent.file_name();
-            let nbytes = nb.as_encoded_bytes();
-            if nbytes.ends_with(b".lock")
-                || nbytes.ends_with(b".want")
-                || nbytes.ends_with(b".gate")
-            {
+            if is_lock_sidecar(ent.file_name().as_encoded_bytes()) {
                 continue;
             }
             if let Ok(m) = ent.metadata()
@@ -941,8 +867,7 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
 
 #[cold]
 pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
-    let Some(runs) = runs_dir_ref() else { return (0, 0) };
-    crate::distill::enforce_runs_ring_budget(runs)
+    runs_dir_ref().map_or((0, 0), crate::distill::enforce_runs_ring_budget)
 }
 
 #[cold]
@@ -960,18 +885,15 @@ pub(crate) fn clear_all_caches() -> (usize, u64) {
     for d in dirs {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for ent in rd.flatten() {
-            let fname = ent.file_name();
-            let nb = fname.as_encoded_bytes();
-            if nb.ends_with(b".lock") || nb.ends_with(b".want") || nb.ends_with(b".gate") {
+            if is_lock_sidecar(ent.file_name().as_encoded_bytes()) {
                 continue;
             }
             let p = ent.path();
-            if let Ok(m) = fs::symlink_metadata(&p)
-                && m.file_type().is_file()
-                && fs::remove_file(&p).is_ok()
-            {
+            if fs::symlink_metadata(&p).is_ok_and(|m| {
+                let sz = m.len();
+                m.file_type().is_file() && fs::remove_file(&p).inspect(|_| bytes += sz).is_ok()
+            }) {
                 files += 1;
-                bytes += m.len();
             }
         }
     }

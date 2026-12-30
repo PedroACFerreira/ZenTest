@@ -50,7 +50,7 @@ impl LanguageParser for JsParser {
                 }
                 if (trimmed.starts_with("Test Files ") && !trimmed.contains("failed"))
                     || (trimmed.starts_with("Test Suites:") && !trimmed.contains("failed"))
-                    || trimmed.starts_with("Time:")
+                    || (trimmed.starts_with("Time:") && !self.in_failure_block)
                 {
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
@@ -67,13 +67,13 @@ impl LanguageParser for JsParser {
                 acc.folded_lines += 1;
                 return;
             }
-            b'D' if trimmed.starts_with("Duration ") => {
+            b'D' if trimmed.starts_with("Duration ") && !self.in_failure_block => {
                 acc.saw_structured_summary = true;
                 acc.folded_lines += 1;
                 return;
             }
             b'S' => {
-                if trimmed.starts_with("Start at ")
+                if (trimmed.starts_with("Start at ") && !self.in_failure_block)
                     || (trimmed.starts_with("Snapshots:") && !trimmed.contains("failed"))
                 {
                     acc.saw_structured_summary = true;

@@ -247,16 +247,20 @@ impl LanguageParser for GoParser {
 
         let trimmed = line.trim_ascii();
 
-        // Go `-race` detector block (`==================` ... `WARNING: DATA RACE` ... `==================`)
+        // Go `-race` report (`==================`, `WARNING: DATA RACE`, ..., `==================`).
+        // Only the WARNING line opens a report, so a lone separator never swallows counts or targets.
         if line == "==================" {
-            self.in_race_report = !self.in_race_report;
+            self.in_race_report = false;
             acc.push_diag(line);
             return;
         }
-        if self.in_race_report || trimmed.starts_with("WARNING: DATA RACE") {
-            self.in_race_report = true;
-            acc.push_diag(line);
-            return;
+        self.in_race_report |= trimmed.starts_with("WARNING: DATA RACE");
+        if self.in_race_report {
+            if !ends_unclosed_race_report(line, trimmed) {
+                acc.push_diag(line);
+                return;
+            }
+            self.in_race_report = false;
         }
 
         // `=== RUN   TestFoo`, `=== PAUSE TestFoo`, `=== CONT  TestFoo`, `=== NAME  TestParent`
@@ -343,14 +347,14 @@ impl LanguageParser for GoParser {
         if line.starts_with("ok  \t") || line.starts_with("ok \t") {
             self.in_post_fail_detail = false;
             self.in_panic_or_build_err = false;
-            self.in_race_report = false;
             self.discard_all_active(acc);
             acc.go_pkgs_passed += 1;
             acc.folded_lines += 1;
             acc.saw_structured_summary = true;
             return;
         }
-        if line.starts_with("?   \t") || line == "PASS" {
+        // Bare `PASS` is the suite verdict only when no test is running or paused; otherwise a test printed it.
+        if line.starts_with("?   \t") || (line == "PASS" && self.by_name.is_empty()) {
             self.in_post_fail_detail = false;
             self.in_panic_or_build_err = false;
             self.discard_all_active(acc);
@@ -361,7 +365,6 @@ impl LanguageParser for GoParser {
         if line.starts_with("FAIL\t") || line == "FAIL" {
             self.in_post_fail_detail = false;
             self.in_panic_or_build_err = false;
-            self.in_race_report = false;
             self.flush_all_active_as_failed(acc);
             acc.saw_structured_summary = true;
             acc.push_diag(line);
@@ -421,6 +424,16 @@ impl LanguageParser for GoParser {
         }
         acc.flush_stack();
     }
+}
+
+/// Result lines that end a `-race` report whose closing separator never arrived.
+#[inline]
+fn ends_unclosed_race_report(line: &str, trimmed: &str) -> bool {
+    trimmed.starts_with("--- FAIL:")
+        || line == "FAIL"
+        || line.starts_with("FAIL\t")
+        || line.starts_with("ok  \t")
+        || line.starts_with("exit status ")
 }
 
 #[inline]

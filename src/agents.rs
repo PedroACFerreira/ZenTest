@@ -282,17 +282,24 @@ fn check_target(t: &AgentTarget) -> &'static str {
 
 fn install_target(t: &AgentTarget) -> std::io::Result<&'static str> {
     let desired = render_skill_markdown();
-    if let Ok(existing) = fs::read_to_string(&t.path) {
-        if existing == desired {
+    // Bytes, not `read_to_string`: a non-UTF-8 or unreadable file must never look like "no file".
+    let existing = match fs::read(&t.path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(existing) = existing {
+        if existing == desired.as_bytes() {
             return Ok("unchanged");
         }
         // Preserve any hand-written unmanaged skill file by backing it up before replacing!
-        if !existing.contains(BEGIN_MARKER_PREFIX) {
+        if !String::from_utf8_lossy(&existing).contains(BEGIN_MARKER_PREFIX) {
             let mut bak_os = t.path.as_os_str().to_os_string();
             bak_os.push(".bak-pre-ztest");
             let bak_path = PathBuf::from(bak_os);
             if !bak_path.exists() {
-                let _ = fs::copy(&t.path, &bak_path);
+                // Drop a partial copy, or the next run would mistake it for a finished backup.
+                fs::copy(&t.path, &bak_path).inspect_err(|_| drop(fs::remove_file(&bak_path)))?;
             }
         }
         atomic_write_public_file(&t.path, "skill", desired.as_bytes())?;

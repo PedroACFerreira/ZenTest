@@ -16,6 +16,10 @@ pub(crate) struct PythonParser {
     section: PySection,
     in_captured_call: bool,
     nested_session_depth: usize,
+    /// `FAILED`/`ERROR` ids and final banner seen while nested. If that banner turns out to end the
+    /// run, the nested session had died without its own banner and these are the outer results.
+    nested_targets: Vec<String>,
+    nested_end_banner: Option<String>,
     in_unittest_fail: bool,
     in_fatal: bool,
     dot_passed: usize,
@@ -30,6 +34,8 @@ impl PythonParser {
             section: PySection::SessionOrProgress,
             in_captured_call: false,
             nested_session_depth: 0,
+            nested_targets: Vec::new(),
+            nested_end_banner: None,
             in_unittest_fail: false,
             in_fatal: false,
             dot_passed: 0,
@@ -54,6 +60,10 @@ impl LanguageParser for PythonParser {
 
         // Track `--- Captured stdout/stderr/log ... ---` and nested `pytester` sessions inside `FAILURES`/`ERRORS`
         if self.section == PySection::FailuresOrErrors {
+            // Output after the banner proves it closed a real nested session, not the outer run.
+            if !trimmed.is_empty() && self.nested_end_banner.take().is_some() {
+                self.nested_targets.clear();
+            }
             if line.starts_with("---") && trimmed.ends_with("---") && line.contains("Captured ") {
                 self.in_captured_call = true;
                 acc.push_diag(line);
@@ -64,9 +74,17 @@ impl LanguageParser for PythonParser {
                     let inner = trimmed.trim_matches('=').trim();
                     if inner == "test session starts" {
                         self.nested_session_depth += 1;
+                    } else if matches!(inner, "FAILURES" | "short test summary info") {
+                        self.nested_targets.clear();
                     } else if is_pytest_final_banner_shape(inner) {
                         self.nested_session_depth -= 1;
+                        self.nested_end_banner = Some(inner.to_string());
                     }
+                } else if let Some(rest) =
+                    trimmed.strip_prefix("FAILED ").or_else(|| trimmed.strip_prefix("ERROR "))
+                {
+                    self.nested_targets
+                        .push(strip_pytest_reason_outside_brackets(rest).to_string());
                 }
                 acc.push_diag(line);
                 return;
@@ -256,6 +274,12 @@ impl LanguageParser for PythonParser {
         if self.kind == RunnerKind::PythonCheck {
             acc.saw_structured_summary = true;
         }
+        if let Some(banner) = self.nested_end_banner.take() {
+            parse_pytest_final_banner(&banner, acc);
+            for target in self.nested_targets.drain(..) {
+                acc.record_failed_target(&target);
+            }
+        }
         if acc.passed == 0 && self.dot_passed > 0 {
             acc.passed = self.dot_passed;
         }
@@ -412,7 +436,6 @@ fn is_pytest_header_line(t: &str) -> bool {
             t.starts_with("configfile:")
                 || t.starts_with("cachedir:")
                 || (t.starts_with("collected ") && t.contains(" item"))
-                || t == "collecting ... "
         }
         b'g' => t.starts_with("gw0 ") && t.contains(" ok"),
         _ => false,

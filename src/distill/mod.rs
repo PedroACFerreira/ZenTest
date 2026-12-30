@@ -29,9 +29,11 @@ use crate::{
         write_stdout_patient,
     },
     simd::{
-        FLAG_HAS_CR_BS_BEL, FLAG_HAS_HI, LINE_BATCH_CAP, LineDesc, NO_CTL, SCAN_WINDOW_MAX,
-        fast_validate_utf8, find_newline, has_visible_bytes_after_escapes, sanitize_line,
-        sanitize_line_at, scan_lines_batch,
+        FLAG_HAS_BS_BEL, FLAG_HAS_CR, FLAG_HAS_HI, LINE_BATCH_CAP, LineDesc, NO_CTL,
+        SCAN_WINDOW_MAX, fast_has_visible_bytes, fast_validate_utf8, find_byte,
+        find_effective_cr_start, find_newline, has_osc_dcs_introducer,
+        has_visible_bytes_after_escapes, rfind_byte, sanitize_ansi_only, sanitize_line,
+        sanitize_line_at, scan_lines_batch, strip_leading_erase_line,
     },
     sys::{
         atomic_replace_file, atomic_write_private, ensure_private_dir_cached, now_epoch_millis,
@@ -158,10 +160,15 @@ impl DistillAccumulator {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn flush_stack(&mut self) {
-        if self.stack.is_empty() {
-            return;
+        if !self.stack.is_empty() {
+            self.flush_stack_slow();
         }
+    }
+
+    #[cold]
+    fn flush_stack_slow(&mut self) {
         let mut stack = std::mem::take(&mut self.stack);
         let mut folded = 0usize;
         stack.drain_into(&mut folded, |frame| {
@@ -301,9 +308,17 @@ pub(crate) struct WarningDeduper {
 impl WarningDeduper {
     pub(crate) fn add(&mut self, raw_warning: &str) -> bool {
         self.total_warnings += 1;
-        let key = normalize_warning_key(raw_warning);
-        // Pre-hash hot-slot equality check: skips `fast_hash64` completely on repeated warnings!
+        let trimmed = raw_warning.trim_ascii();
+        // Zero-scan hot-slot check BEFORE `normalize_warning_key` when `raw_warning` already matches!
         if let Some((_, ek, count)) = self.items.get_mut(self.last_idx)
+            && ek == trimmed
+        {
+            *count += 1;
+            return false;
+        }
+        let key = normalize_warning_key_trimmed(trimmed);
+        if key.len() != trimmed.len()
+            && let Some((_, ek, count)) = self.items.get_mut(self.last_idx)
             && ek == key
         {
             *count += 1;
@@ -349,9 +364,8 @@ impl WarningDeduper {
 }
 
 #[inline]
-fn normalize_warning_key(s: &str) -> &str {
-    let trimmed = s.trim_ascii();
-    if crate::simd::find_byte(trimmed.as_bytes(), b'W').is_some()
+fn normalize_warning_key_trimmed(trimmed: &str) -> &str {
+    if find_byte(trimmed.as_bytes(), b'W').is_some()
         && let Some(idx) = trimmed.find("Warning:")
     {
         let prefix_start = trimmed[..idx]
@@ -477,6 +491,17 @@ pub(crate) fn is_internal_runner_frame(line: &str, kind: RunnerKind) -> bool {
 pub(crate) trait LanguageParser {
     fn feed_line(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator);
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator);
+    /// Optional zero-copy fast fold for ANSI-colored lines proven free of `\r | 0x08 | 0x07`.
+    #[inline(always)]
+    fn try_fold_raw_ansi(
+        &mut self,
+        _is_stderr: bool,
+        _raw_line: &[u8],
+        _first_esc: usize,
+        _acc: &mut DistillAccumulator,
+    ) -> bool {
+        false
+    }
 }
 
 enum ParserImpl {
@@ -763,7 +788,6 @@ pub(crate) struct DistillOutcome {
     pub raw_bytes: u64,
     pub distilled_bytes: u64,
     pub run_id: Option<String>,
-    #[allow(dead_code)]
     pub coalesced: bool,
 }
 
@@ -885,7 +909,7 @@ fn run_distilled_command_inner(
         }
     };
 
-    if sup.reaped_orphan {
+    if sup.aborted_downstream {
         if let Some(sp) = spill {
             sp.abort();
         }
@@ -913,7 +937,11 @@ fn run_distilled_command_inner(
         }
         _ => base_lbl,
     };
-    let rendered = engine.finish_and_format(sup.exit_code, full_lbl, elapsed, run_id.as_deref());
+    let mut rendered =
+        engine.finish_and_format(sup.exit_code, full_lbl, elapsed, run_id.as_deref());
+    if sup.timed_out {
+        rendered.push_str("[ztest] command timed out after idle hang (exit 124)\n");
+    }
     distill_ns = distill_ns.saturating_add(f0.elapsed().as_nanos() as u64);
 
     let failed_targets = if sup.exit_code == 0 {
@@ -979,53 +1007,20 @@ impl StreamDistillEngine {
         }
     }
 
-    pub(crate) fn feed_chunk(&mut self, is_stderr: bool, mut chunk: &[u8]) {
+    pub(crate) fn feed_chunk(&mut self, is_stderr: bool, chunk: &[u8]) {
         let Self { parser, acc, partial_out, partial_err, line_scratch, .. } = self;
         let partial = if is_stderr { partial_err } else { partial_out };
-
-        if !partial.is_empty() {
-            if let Some(nl) = find_newline(chunk) {
-                append_bounded_partial(partial, &chunk[..nl]);
-                chunk = &chunk[nl + 1..];
-                dispatch_raw_line_inner(parser, acc, line_scratch, is_stderr, partial.as_slice());
-                partial.clear();
-            } else {
-                append_bounded_partial(partial, chunk);
-                return;
+        match parser {
+            ParserImpl::Rust(p) => {
+                feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk)
             }
-        }
-
-        // Leaf-batched SIMD line classification (`128` lines per batch, `<= 32 KiB` windows):
-        // zero `vzeroupper` / register-spill transitions between lines!
-        let mut batch = [LineDesc::default(); LINE_BATCH_CAP];
-        while !chunk.is_empty() {
-            let win_len = chunk.len().min(SCAN_WINDOW_MAX);
-            let window = &chunk[..win_len];
-            let (cnt, consumed) = scan_lines_batch(window, &mut batch);
-            if cnt == 0 {
-                // Zero `\n` in the entire `win_len` window: append whole window to `partial`!
-                append_bounded_partial(partial, window);
-                chunk = &chunk[win_len..];
-                continue;
+            ParserImpl::Python(p) => {
+                feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk)
             }
-            for desc in &batch[..cnt] {
-                let raw_line = &window[desc.start as usize..desc.end as usize];
-                dispatch_batch_line(
-                    parser,
-                    acc,
-                    line_scratch,
-                    is_stderr,
-                    raw_line,
-                    desc.first_ctl,
-                    desc.flags,
-                );
-            }
-            chunk = &chunk[consumed..];
-            // If `window` covered the end of `chunk` and `cnt < LINE_BATCH_CAP`, any remaining
-            // bytes in `chunk` have no `\n` yet -> append directly to `partial` and finish!
-            if cnt < LINE_BATCH_CAP && consumed < win_len && chunk.len() == win_len - consumed {
-                append_bounded_partial(partial, chunk);
-                break;
+            ParserImpl::Js(p) => feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk),
+            ParserImpl::Go(p) => feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk),
+            ParserImpl::Generic(p) => {
+                feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk)
             }
         }
     }
@@ -1192,56 +1187,148 @@ impl StreamDistillEngine {
     }
 }
 
-#[inline(always)]
-fn dispatch_batch_line(
-    parser: &mut ParserImpl,
+fn feed_chunk_typed<P: LanguageParser>(
+    parser: &mut P,
     acc: &mut DistillAccumulator,
+    partial: &mut Vec<u8>,
     line_scratch: &mut Vec<u8>,
     is_stderr: bool,
-    raw_line: &[u8],
-    first_ctl: u16,
-    flags: u16,
+    mut chunk: &[u8],
 ) {
-    let has_hi = (flags & FLAG_HAS_HI) != 0;
-    if first_ctl == NO_CTL {
-        if !has_hi {
-            // ULTRA-FAST ZERO-COPY PATH: pure 7-bit ASCII with zero control bytes!
-            let s = unsafe { core::str::from_utf8_unchecked(raw_line) };
-            parser.feed_line(is_stderr, s, acc);
-            return;
+    let mut batch = [LineDesc::default(); LINE_BATCH_CAP];
+    while !chunk.is_empty() {
+        // Checked per window: a line longer than one window leaves its head in `partial` mid-chunk.
+        if !partial.is_empty() {
+            let Some(nl) = find_newline(chunk) else {
+                append_bounded_partial(partial, chunk);
+                return;
+            };
+            append_bounded_partial(partial, &chunk[..nl]);
+            chunk = &chunk[nl + 1..];
+            let clean = sanitize_line(partial.as_slice(), true, line_scratch);
+            feed_utf8_bytes(parser, acc, is_stderr, clean, true);
+            partial.clear();
+            continue;
         }
-        match core::str::from_utf8(raw_line) {
-            Ok(s) => parser.feed_line(is_stderr, s, acc),
-            Err(_) => {
-                let lossy = String::from_utf8_lossy(raw_line);
-                parser.feed_line(is_stderr, &lossy, acc);
-            }
+        let win_len = chunk.len().min(SCAN_WINDOW_MAX);
+        let window = &chunk[..win_len];
+        let (cnt, consumed) = scan_lines_batch(window, &mut batch);
+        if cnt == 0 {
+            append_bounded_partial(partial, window);
+            chunk = &chunk[win_len..];
+            continue;
         }
-        return;
-    }
-
-    let clean = sanitize_line_at(
-        raw_line,
-        first_ctl as usize,
-        (flags & FLAG_HAS_CR_BS_BEL) != 0,
-        true,
-        line_scratch,
-    );
-    if !has_hi {
-        let s = unsafe { core::str::from_utf8_unchecked(clean) };
-        parser.feed_line(is_stderr, s, acc);
-    } else {
-        match core::str::from_utf8(clean) {
-            Ok(s) => parser.feed_line(is_stderr, s, acc),
-            Err(_) => {
-                let lossy = String::from_utf8_lossy(clean);
-                parser.feed_line(is_stderr, &lossy, acc);
-            }
+        for desc in &batch[..cnt] {
+            let raw_line = &window[desc.start as usize..desc.end as usize];
+            dispatch_batch_line(
+                parser,
+                acc,
+                line_scratch,
+                is_stderr,
+                raw_line,
+                desc.first_ctl,
+                desc.flags,
+            );
+        }
+        chunk = &chunk[consumed..];
+        if cnt < LINE_BATCH_CAP && consumed < win_len && chunk.len() == win_len - consumed {
+            append_bounded_partial(partial, chunk);
+            break;
         }
     }
 }
 
 #[inline(always)]
+fn feed_utf8_bytes<P: LanguageParser>(
+    parser: &mut P,
+    acc: &mut DistillAccumulator,
+    is_stderr: bool,
+    bytes: &[u8],
+    check_ascii: bool,
+) {
+    if !check_ascii {
+        parser.feed_line(is_stderr, unsafe { core::str::from_utf8_unchecked(bytes) }, acc);
+        return;
+    }
+    match fast_validate_utf8(bytes) {
+        Some(s) => parser.feed_line(is_stderr, s, acc),
+        None => {
+            let lossy = String::from_utf8_lossy(bytes);
+            parser.feed_line(is_stderr, &lossy, acc);
+        }
+    }
+}
+
+#[inline(always)]
+fn dispatch_batch_line<P: LanguageParser>(
+    parser: &mut P,
+    acc: &mut DistillAccumulator,
+    line_scratch: &mut Vec<u8>,
+    is_stderr: bool,
+    raw_no_lf: &[u8],
+    first_ctl: u16,
+    flags: u16,
+) {
+    let has_hi = (flags & FLAG_HAS_HI) != 0;
+    if first_ctl == NO_CTL {
+        feed_utf8_bytes(parser, acc, is_stderr, raw_no_lf, has_hi);
+        return;
+    }
+
+    let raw_line = raw_no_lf.strip_suffix(b"\r").unwrap_or(raw_no_lf);
+    let fc = first_ctl as usize;
+    if fc >= raw_line.len() {
+        feed_utf8_bytes(parser, acc, is_stderr, raw_line, has_hi);
+        return;
+    }
+
+    let has_cr = (flags & FLAG_HAS_CR) != 0;
+    let has_bs_bel = (flags & FLAG_HAS_BS_BEL) != 0;
+
+    // Zero-sanitize fast path for ANSI-colored lines (including CRLF & `\r\x1b[K` progress lines!)
+    if !has_bs_bel {
+        if !has_cr {
+            if parser.try_fold_raw_ansi(is_stderr, raw_line, fc, acc) {
+                return;
+            }
+            let clean = sanitize_ansi_only(raw_line, fc, line_scratch);
+            feed_utf8_bytes(parser, acc, is_stderr, clean, has_hi);
+            return;
+        }
+        if let Some(rpos) = rfind_byte(raw_line, b'\r') {
+            let tail = strip_leading_erase_line(&raw_line[rpos + 1..]);
+            if fast_has_visible_bytes(tail) && !has_osc_dcs_introducer(&raw_line[..rpos]) {
+                match find_byte(tail, 0x1b) {
+                    None => {
+                        feed_utf8_bytes(parser, acc, is_stderr, tail, has_hi);
+                        return;
+                    }
+                    Some(esc) => {
+                        if parser.try_fold_raw_ansi(is_stderr, tail, esc, acc) {
+                            return;
+                        }
+                        let clean = sanitize_ansi_only(tail, esc, line_scratch);
+                        feed_utf8_bytes(parser, acc, is_stderr, clean, has_hi);
+                        return;
+                    }
+                }
+            }
+        } else {
+            // Only `\r` was the trailing CRLF byte we already stripped!
+            if parser.try_fold_raw_ansi(is_stderr, raw_line, fc, acc) {
+                return;
+            }
+            let clean = sanitize_ansi_only(raw_line, fc, line_scratch);
+            feed_utf8_bytes(parser, acc, is_stderr, clean, has_hi);
+            return;
+        }
+    }
+
+    let clean = sanitize_line_at(raw_line, fc, has_cr, has_bs_bel, true, line_scratch);
+    feed_utf8_bytes(parser, acc, is_stderr, clean, has_hi);
+}
+
+#[inline]
 fn dispatch_raw_line_inner(
     parser: &mut ParserImpl,
     acc: &mut DistillAccumulator,
@@ -1278,7 +1365,7 @@ fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
         return;
     }
 
-    if let Some(eff_start) = crate::simd::find_effective_cr_start(incoming, 0) {
+    if let Some(eff_start) = find_effective_cr_start(incoming, 0) {
         let after = &incoming[eff_start..];
         partial.clear();
         let keep = after.len().min(MAX_PARTIAL_LINE_BYTES);

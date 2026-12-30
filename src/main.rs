@@ -18,6 +18,7 @@ mod simd;
 mod stats;
 mod sys;
 mod tools;
+mod update;
 mod wrapper;
 
 use std::{
@@ -97,6 +98,7 @@ fn main() -> ExitCode {
     let base_os = Path::new(&argv0).file_name().unwrap_or(argv0.as_os_str());
     let code = dispatch_wrapped_tool(base_os, base, &rest, false);
     stats::flush_pending_stats();
+    update::maybe_trigger_background_autoupdate();
     exit_with_platform_code(code)
 }
 
@@ -123,7 +125,7 @@ fn exit_with_platform_code(code: i32) -> ExitCode {
 fn is_ztest_binary_name(base: &str) -> bool {
     base.eq_ignore_ascii_case("ztest")
         || base.eq_ignore_ascii_case("zentest")
-        || (base.len() > 6 && base[..6].eq_ignore_ascii_case("ztest-"))
+        || base.as_bytes().get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"ztest-"))
 }
 
 fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
@@ -142,7 +144,17 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
         return 2;
     }
 
-    match parsed.action {
+    let may_autoupdate = !matches!(
+        parsed.action,
+        Action::Help
+            | Action::Version
+            | Action::Update { .. }
+            | Action::AutoUpdate { .. }
+            | Action::Completions { .. }
+            | Action::Bench { .. }
+    );
+
+    let code = match parsed.action {
         Action::Help => {
             print_help();
             0
@@ -160,6 +172,8 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
             let cmd_str = cmd.to_string_lossy();
             dispatch_wrapped_tool(&cmd, &cmd_str, &args, true)
         }
+        Action::Update { check, force, quiet_auto } => update::run_update(check, force, quiet_auto),
+        Action::AutoUpdate { mode } => update::run_auto_update_cmd(mode),
         Action::Log { selector, grep, lines, path_only } => {
             tools::run_log_viewer(selector.as_deref(), grep.as_deref(), lines, path_only)
         }
@@ -213,7 +227,11 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
             tools::run_benchmark(json, size_mib, repo_dir.as_deref())
         }
         Action::Completions { shell } => tools::print_completions(&shell),
+    };
+    if may_autoupdate {
+        update::maybe_trigger_background_autoupdate();
     }
+    code
 }
 
 fn dispatch_wrapped_tool(

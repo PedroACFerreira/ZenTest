@@ -20,7 +20,7 @@ use crate::{
     },
     sys::{
         atomic_write_private, cache_v1_dir_ref, ensure_private_dir_cached, monotonic_nanos,
-        open_private_rw, same_handle_and_path,
+        open_private_ro_meta, open_private_rw, same_handle_and_path,
     },
 };
 
@@ -135,7 +135,7 @@ pub(crate) fn acquire_singleflight(
     args: &[OsString],
     cwd: Option<&Path>,
 ) -> SingleflightAcquire {
-    let Some(sf_dir) = singleflight_dir() else {
+    let Some(sf_dir) = cache_v1_dir_ref().map(|d| d.join("singleflight")) else {
         return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
     };
     if ensure_private_dir_cached(&sf_dir).is_err() {
@@ -158,16 +158,13 @@ pub(crate) fn acquire_singleflight(
     let flight_path = sf_dir.join(format!("cmd_{key_hex}.flight"));
 
     maybe_prune_stale_flights(&sf_dir);
-
     let arrival_mono = monotonic_nanos();
 
     if let Some(lock_file) = try_lock_live_path(&lock_path) {
-        let pre_stamp = compute_worktree_stamp(eff_cwd);
-        if pre_stamp.is_none() {
-            drop(lock_file);
+        let Some(pre_stamp) = compute_worktree_stamp(eff_cwd) else {
             return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
-        }
-        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, pre_stamp, true) {
+        };
+        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, Some(pre_stamp), true) {
             crate::stats::record_singleflight_follower(hit.leader_duration_ms);
             return SingleflightAcquire::Coalesced(hit);
         }
@@ -177,7 +174,7 @@ pub(crate) fn acquire_singleflight(
             flight_path: Some(flight_path),
             cwd: eff_cwd.map(Path::to_path_buf),
             started_mono: monotonic_nanos(),
-            pre_stamp,
+            pre_stamp: Some(pre_stamp),
         });
     }
 
@@ -205,18 +202,16 @@ pub(crate) fn acquire_singleflight(
         }
 
         if let Some(lock_file) = try_lock_live_path(&lock_path) {
-            let pre_stamp = compute_worktree_stamp(eff_cwd);
-            if pre_stamp.is_none() {
-                drop(lock_file);
+            let Some(pre_stamp) = compute_worktree_stamp(eff_cwd) else {
                 return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
-            }
+            };
             return SingleflightAcquire::Leader(SingleflightLeader {
                 lock_file: Some(lock_file),
                 want_path: Some(want_path),
                 flight_path: Some(flight_path),
                 cwd: eff_cwd.map(Path::to_path_buf),
                 started_mono: monotonic_nanos(),
-                pre_stamp,
+                pre_stamp: Some(pre_stamp),
             });
         }
     }
@@ -241,9 +236,8 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
     }
 
     let mut pipe_fds = [-1i32; 2];
-    let pipe_ok = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) == 0 };
-    if !pipe_ok {
-        return fallback_wait_for_leader(wait_file, max_wait);
+    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) != 0 } {
+        return poll_wait_for_leader(wait_file, max_wait);
     }
     let (rd_fd, wr_fd) = (pipe_fds[0], pipe_fds[1]);
     unsafe {
@@ -268,10 +262,8 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
                     let _ = libc::close(rd_fd);
                     let _ = libc::close(wr_fd);
                 }
-                return match fallback_file {
-                    Some(ff) => fallback_wait_for_leader(ff, max_wait),
-                    None => WaitOutcome::TimedOut,
-                };
+                return fallback_file
+                    .map_or(WaitOutcome::TimedOut, |ff| poll_wait_for_leader(ff, max_wait));
             }
         };
 
@@ -286,7 +278,6 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
         if rem.is_zero() {
             break WaitOutcome::TimedOut;
         }
-        let poll_ms = rem.as_millis().min(250) as i32;
         let mut fds = [
             libc::pollfd { fd: rd_fd, events: libc::POLLIN, revents: 0 },
             libc::pollfd {
@@ -295,8 +286,7 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
                 revents: 0,
             },
         ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms) };
-        if rc > 0 {
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, rem.as_millis().min(250) as i32) } > 0 {
             if (fds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
                 break WaitOutcome::Released;
             }
@@ -316,30 +306,13 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
     outcome
 }
 
-#[cfg(unix)]
-fn fallback_wait_for_leader(wait_file: File, max_wait: Duration) -> WaitOutcome {
-    let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        if let Some(sig) = received_signal() {
-            return WaitOutcome::Aborted(128 + (sig & 0x7f));
-        }
-        if stdout_pipe_reader_closed() {
-            return WaitOutcome::Aborted(141);
-        }
-        if wait_file.try_lock_shared().is_ok() {
-            let _ = wait_file.unlock();
-            return WaitOutcome::Released;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    WaitOutcome::TimedOut
-}
-
 #[cfg(not(unix))]
 fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome {
-    let Ok(wait_file) = open_private_rw(lock_path, false) else {
-        return WaitOutcome::TimedOut;
-    };
+    open_private_rw(lock_path, false)
+        .map_or(WaitOutcome::TimedOut, |wf| poll_wait_for_leader(wf, max_wait))
+}
+
+fn poll_wait_for_leader(wait_file: File, max_wait: Duration) -> WaitOutcome {
     let deadline = Instant::now() + max_wait;
     while Instant::now() < deadline {
         if let Some(sig) = received_signal() {
@@ -355,23 +328,16 @@ fn wait_for_leader_release(lock_path: &Path, max_wait: Duration) -> WaitOutcome 
         std::thread::sleep(Duration::from_millis(15));
     }
     WaitOutcome::TimedOut
-}
-
-#[inline]
-fn singleflight_dir() -> Option<PathBuf> {
-    Some(cache_v1_dir_ref()?.join("singleflight"))
 }
 
 fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (u64, u64) {
     let canon_cwd_buf;
     let canon_cwd = match cwd {
         Some(c) => {
-            // On Linux `env::current_dir()` is already canonical when not a symlink!
             #[cfg(target_os = "linux")]
             {
-                canon_cwd_buf = if fs::symlink_metadata(c)
-                    .is_ok_and(|m| !m.file_type().is_symlink())
-                    && c.is_absolute()
+                canon_cwd_buf = if c.is_absolute()
+                    && fs::symlink_metadata(c).is_ok_and(|m| !m.file_type().is_symlink())
                 {
                     None
                 } else {
@@ -412,10 +378,9 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
         #[cfg(not(windows))]
         let kb: &[u8] = raw_kb;
 
-        if is_ephemeral_agent_or_tty_env(kb) {
-            continue;
+        if !is_ephemeral_agent_or_tty_env(kb) {
+            env_acc.insert_kv(kb, v.as_encoded_bytes());
         }
-        env_acc.insert_kv(kb, v.as_encoded_bytes());
     }
     let env_h = env_acc.finish(0x5346_454e_5633_0001);
     base.extend_from_slice(&env_h.to_le_bytes());
@@ -423,74 +388,92 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
     (h128 as u64, (h128 >> 64) as u64)
 }
 
+const EPHEMERAL_EXACT: &[&[u8]] = &[
+    b"_",
+    b"PWD",
+    b"OLDPWD",
+    b"SHLVL",
+    b"TERM",
+    b"COLORTERM",
+    b"TERM_PROGRAM",
+    b"TERM_PROGRAM_VERSION",
+    b"TERM_SESSION_ID",
+    b"TERMINFO",
+    b"TMUX",
+    b"TMUX_PANE",
+    b"STY",
+    b"WINDOW",
+    b"WINDOWID",
+    b"DISPLAY",
+    b"WAYLAND_DISPLAY",
+    b"GPG_TTY",
+    b"LS_COLORS",
+    b"INVOCATION_ID",
+    b"JOURNAL_STREAM",
+    b"SYSTEMD_EXEC_PID",
+    b"RANDOM",
+    b"SRANDOM",
+    b"SECONDS",
+    b"EPOCHSECONDS",
+    b"EPOCHREALTIME",
+    b"HISTFILE",
+    b"HISTSIZE",
+    b"SHELL_SESSION_ID",
+    b"WT_SESSION",
+    b"WT_PROFILE_ID",
+    b"SESSIONNAME",
+    b"CLIENTNAME",
+    b"SECURITYSESSIONID",
+    b"__CFBUNDLEIDENTIFIER",
+    b"__CFBundleIdentifier",
+];
+
+const EPHEMERAL_PREFIXES: &[&[u8]] = &[
+    b"ZTEST_",
+    b"CANVAS_",
+    b"CURSOR_",
+    b"CLAUDE_",
+    b"CODEX_",
+    b"GROK_",
+    b"OPENCODE_",
+    b"VSCODE_",
+    b"SSH_",
+    b"XDG_SESSION_",
+    b"XDG_VTNR",
+    b"XDG_SEAT",
+    b"XPC_",
+    b"WEZTERM_",
+    b"KITTY_",
+    b"ALACRITTY_",
+    b"ITERM_",
+    b"KONSOLE_",
+    b"GNOME_TERMINAL_",
+    b"DBUS_SESSION_",
+];
+
 #[inline]
 fn is_ephemeral_agent_or_tty_env(kb: &[u8]) -> bool {
-    if RIGHT_SIZED_THREAD_ENVS.contains(&kb) {
-        return true;
-    }
-    matches!(
-        kb,
-        b"_" | b"PWD"
-            | b"OLDPWD"
-            | b"SHLVL"
-            | b"TERM"
-            | b"COLORTERM"
-            | b"TERM_PROGRAM"
-            | b"TERM_PROGRAM_VERSION"
-            | b"TERM_SESSION_ID"
-            | b"TERMINFO"
-            | b"TMUX"
-            | b"TMUX_PANE"
-            | b"STY"
-            | b"WINDOW"
-            | b"WINDOWID"
-            | b"DISPLAY"
-            | b"WAYLAND_DISPLAY"
-            | b"GPG_TTY"
-            | b"LS_COLORS"
-            | b"INVOCATION_ID"
-            | b"JOURNAL_STREAM"
-            | b"SYSTEMD_EXEC_PID"
-            | b"RANDOM"
-            | b"SRANDOM"
-            | b"SECONDS"
-            | b"EPOCHSECONDS"
-            | b"EPOCHREALTIME"
-            | b"HISTFILE"
-            | b"HISTSIZE"
-            | b"SHELL_SESSION_ID"
-            | b"WT_SESSION"
-            | b"WT_PROFILE_ID"
-            | b"SESSIONNAME"
-            | b"CLIENTNAME"
-            | b"SECURITYSESSIONID"
-            | b"__CFBUNDLEIDENTIFIER"
-            | b"__CFBundleIdentifier"
-    ) || kb.starts_with(b"ZTEST_")
-        || kb.starts_with(b"CANVAS_")
-        || kb.starts_with(b"CURSOR_")
-        || kb.starts_with(b"CLAUDE_")
-        || kb.starts_with(b"CODEX_")
-        || kb.starts_with(b"GROK_")
-        || kb.starts_with(b"OPENCODE_")
-        || kb.starts_with(b"VSCODE_")
-        || kb.starts_with(b"SSH_")
-        || kb.starts_with(b"XDG_SESSION_")
-        || kb.starts_with(b"XDG_VTNR")
-        || kb.starts_with(b"XDG_SEAT")
-        || kb.starts_with(b"XPC_")
-        || kb.starts_with(b"WEZTERM_")
-        || kb.starts_with(b"KITTY_")
-        || kb.starts_with(b"ALACRITTY_")
-        || kb.starts_with(b"ITERM_")
-        || kb.starts_with(b"KONSOLE_")
-        || kb.starts_with(b"GNOME_TERMINAL_")
-        || kb.starts_with(b"DBUS_SESSION_")
+    RIGHT_SIZED_THREAD_ENVS.contains(&kb)
+        || EPHEMERAL_EXACT.contains(&kb)
+        || EPHEMERAL_PREFIXES.iter().any(|p| kb.starts_with(p))
 }
 
-/// Fast allocation-light `(rel_path, size, mtime_ns, ctime_ns, symlink_flag)` commutative stamp!
-/// Uses `DirEntry::file_type()` (`d_type`) first so subdirectories don't require extra `lstat`
-/// syscalls, tolerates transient `ENOENT` swap-file deletions, and supports up to `131,072` files.
+const STAMP_SKIP_DIRS: &[&[u8]] = &[
+    b".git",
+    b"target",
+    b"node_modules",
+    b".venv",
+    b"venv",
+    b"__pycache__",
+    b".pytest_cache",
+    b".mypy_cache",
+    b".ruff_cache",
+    b".next",
+    b".turbo",
+    b"dist",
+    b"coverage",
+];
+
 fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
     let root = match cwd {
         Some(p) => p.to_path_buf(),
@@ -510,28 +493,15 @@ fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
             let Ok(ent) = ent else { continue };
             let name = ent.file_name();
             let nb = name.as_encoded_bytes();
-            if matches!(
-                nb,
-                b".git"
-                    | b"target"
-                    | b"node_modules"
-                    | b".venv"
-                    | b"venv"
-                    | b"__pycache__"
-                    | b".pytest_cache"
-                    | b".mypy_cache"
-                    | b".ruff_cache"
-                    | b".next"
-                    | b".turbo"
-                    | b"dist"
-                    | b"coverage"
-            ) {
+            if STAMP_SKIP_DIRS.contains(&nb) {
                 continue;
             }
             let Ok(ft) = ent.file_type() else { continue };
             if ft.is_dir() {
-                let dh = fast_hash64_seeded(nb, parent_hash ^ 0x4449_525f_5341_4c54);
-                stack.push((ent.path(), dh));
+                stack.push((
+                    ent.path(),
+                    fast_hash64_seeded(nb, parent_hash ^ 0x4449_525f_5341_4c54),
+                ));
             } else if ft.is_file() || ft.is_symlink() {
                 let lmeta = match ent.metadata() {
                     Ok(m) => m,
@@ -556,17 +526,13 @@ fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
                 };
                 #[cfg(not(unix))]
                 let (t_a, t_b) = {
-                    let mtime_ns = lmeta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0u64, |d| d.as_nanos() as u64);
-                    let ctime_ns = lmeta
-                        .created()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0u64, |d| d.as_nanos() as u64);
-                    (mtime_ns, ctime_ns)
+                    let ns = |r: io::Result<SystemTime>| {
+                        r.ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0u64, |d| d.as_nanos() as u64)
+                    };
+                    use std::io;
+                    (ns(lmeta.modified()), ns(lmeta.created()))
                 };
                 acc.insert_fs_entry(parent_hash, nb, kind_tag, lmeta.len(), t_a, t_b);
             }
@@ -588,30 +554,27 @@ fn write_signed_flight(
 ) {
     let completed_mono = monotonic_nanos();
     let run_id_bytes = run_id.unwrap_or("").as_bytes();
-    let mut payload = Vec::with_capacity(64 + output.len());
-    payload.extend_from_slice(MAGIC);
-    payload.extend_from_slice(&started_mono.to_le_bytes());
-    payload.extend_from_slice(&completed_mono.to_le_bytes());
-    payload.extend_from_slice(&worktree_stamp.to_le_bytes());
-    payload.extend_from_slice(&exit_code.to_le_bytes());
-    payload.extend_from_slice(&(run_id_bytes.len() as u16).to_le_bytes());
-    payload.extend_from_slice(run_id_bytes);
-    payload.extend_from_slice(&(failed_targets.len() as u32).to_le_bytes());
+    let mut full = Vec::with_capacity(72 + output.len());
+    full.extend_from_slice(&[0u8; 8]);
+    full.extend_from_slice(MAGIC);
+    full.extend_from_slice(&started_mono.to_le_bytes());
+    full.extend_from_slice(&completed_mono.to_le_bytes());
+    full.extend_from_slice(&worktree_stamp.to_le_bytes());
+    full.extend_from_slice(&exit_code.to_le_bytes());
+    full.extend_from_slice(&(run_id_bytes.len() as u16).to_le_bytes());
+    full.extend_from_slice(run_id_bytes);
+    full.extend_from_slice(&(failed_targets.len() as u32).to_le_bytes());
     for t in failed_targets {
         let tb = t.as_bytes();
         let len = tb.len().min(u16::MAX as usize);
-        payload.extend_from_slice(&(len as u16).to_le_bytes());
-        payload.extend_from_slice(&tb[..len]);
+        full.extend_from_slice(&(len as u16).to_le_bytes());
+        full.extend_from_slice(&tb[..len]);
     }
-    payload.extend_from_slice(&(output.len() as u32).to_le_bytes());
-    payload.extend_from_slice(output);
+    full.extend_from_slice(&(output.len() as u32).to_le_bytes());
+    full.extend_from_slice(output);
 
-    let Some(tag) = sign_domain_body(MAGIC, &payload) else {
-        return;
-    };
-    let mut full = Vec::with_capacity(8 + payload.len());
-    full.extend_from_slice(&tag);
-    full.extend_from_slice(&payload);
+    let Some(tag) = sign_domain_body(MAGIC, &full[8..]) else { return };
+    full[..8].copy_from_slice(&tag);
     let _ = atomic_write_private(path, "flt", &full);
 }
 
@@ -621,9 +584,8 @@ fn read_fresh_flight(
     caller_stamp: Option<u64>,
     require_stamp_match: bool,
 ) -> Option<CoalescedResult> {
-    let mut f = File::open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if meta.len() > (MAX_COALESCED_OUTPUT_BYTES as u64 + 256 * 1024) || meta.len() < 46 {
+    let (mut f, meta) = open_private_ro_meta(path)?;
+    if !(46..=(MAX_COALESCED_OUTPUT_BYTES as u64 + 256 * 1024)).contains(&meta.len()) {
         return None;
     }
     let mut raw = Vec::with_capacity(meta.len() as usize);
@@ -650,10 +612,9 @@ fn read_fresh_flight(
         arrival_mono <= completed && now.saturating_sub(completed) <= 10_000_000_000;
     let within_burst_window =
         require_stamp_match && now.saturating_sub(completed) <= FRESH_REUSE_WINDOW_NS;
-    if !arrived_during_leader && !within_burst_window {
-        return None;
-    }
-    if require_stamp_match && caller_stamp != Some(leader_stamp) {
+    if (!arrived_during_leader && !within_burst_window)
+        || (require_stamp_match && caller_stamp != Some(leader_stamp))
+    {
         return None;
     }
 
@@ -673,8 +634,7 @@ fn read_fresh_flight(
     for _ in 0..ft_count {
         let tlen = u16::from_le_bytes(payload.get(cur..cur + 2)?.try_into().ok()?) as usize;
         cur += 2;
-        let ts = std::str::from_utf8(payload.get(cur..cur + tlen)?).ok()?;
-        failed_targets.push(ts.to_string());
+        failed_targets.push(std::str::from_utf8(payload.get(cur..cur + tlen)?).ok()?.to_string());
         cur += tlen;
     }
 
@@ -692,14 +652,11 @@ fn read_fresh_flight(
     })
 }
 
-/// Time-gated GC (`<= 1` sweep per 60s across the entire swarm, enforcing a `256 MiB` aggregate
-/// `.flight` cap and NEVER unlinking `.lock`/`.want` files held by live processes!).
 fn maybe_prune_stale_flights(dir: &Path) {
     let gc_gate = dir.join(".gc.gate");
-    if let Ok(m) = fs::metadata(&gc_gate)
-        && let Ok(mt) = m.modified()
-        && SystemTime::now().duration_since(mt).unwrap_or(Duration::ZERO) < Duration::from_secs(60)
-    {
+    if fs::metadata(&gc_gate).and_then(|m| m.modified()).is_ok_and(|mt| {
+        SystemTime::now().duration_since(mt).unwrap_or_default() < Duration::from_secs(60)
+    }) {
         return;
     }
     let Ok(mut gate) = open_private_rw(&gc_gate, false) else { return };
@@ -711,8 +668,7 @@ fn maybe_prune_stale_flights(dir: &Path) {
 
     let Ok(rd) = fs::read_dir(dir) else { return };
     let now = SystemTime::now();
-    let mut kept_flights: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
-    let mut total_flight_bytes = 0u64;
+    let (mut kept_flights, mut total_flight_bytes) = (Vec::new(), 0u64);
 
     for ent in rd.flatten() {
         let p = ent.path();

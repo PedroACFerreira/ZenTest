@@ -65,7 +65,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             musl: false
-          - os: macos-26-intel
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
@@ -92,7 +92,7 @@ jobs:
       - name: Install musl toolchain
         if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build & package archive
+      - name: Build, verify, and package archive
         shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -110,8 +110,27 @@ jobs:
           [ "${{ runner.os }}" = "Windows" ] && EXT=".exe"
           [ -z "$EXT" ] || cp scripts/install.ps1 "$STAGE/install.ps1"
           cp "target/${{ matrix.target }}/release/ztest${EXT}" "$STAGE/"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - "$STAGE/ztest"
+            codesign --verify --verbose "$STAGE/ztest"
+          elif [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.musl }}" = "true" ]; then
+            if readelf -l "$STAGE/ztest" | grep -q INTERP || readelf -d "$STAGE/ztest" 2>/dev/null | grep -q NEEDED; then
+              echo "error: musl ztest is not a pure static ELF binary" >&2
+              readelf -l "$STAGE/ztest" >&2 || true
+              exit 1
+            fi
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            file "$STAGE/ztest" | grep -q arm64
+          else
+            "$STAGE/ztest${EXT}" --version
+          fi
           if [ -n "$EXT" ]; then
-            7z a "${STAGE}.zip" "$STAGE"
+            if command -v 7z >/dev/null 2>&1; then
+              7z a "${STAGE}.zip" "$STAGE"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
+            fi
             (sha256sum "${STAGE}.zip" 2>/dev/null || shasum -a 256 "${STAGE}.zip") | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.zip.sha256"
           else
             tar czf "${STAGE}.tar.gz" "$STAGE"
@@ -149,14 +168,30 @@ jobs:
           set -euo pipefail
           (
             cd artifacts
-            cat ztest-*.sha256 | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
-            rm -f ztest-*.sha256
+            shopt -s nullglob
+            files=(ztest-*.tar.gz ztest-*.zip)
+            shas=(ztest-*.sha256)
+            if [ "${#files[@]}" -ne 8 ] || [ "${#shas[@]}" -ne 8 ]; then
+              echo "error: expected 8 release archives and 8 .sha256 sidecars, got ${#files[@]} archives and ${#shas[@]} sidecars" >&2
+              exit 1
+            fi
+            cat "${shas[@]}" | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
+            rm -f "${shas[@]}"
             sha256sum -c SHA256SUMS
           )
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            /^## / { if (found) exit; if (index($0, "## " ver) == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          NOTES_ARGS=(--generate-notes)
+          if grep -q "[^[:space:]]" RELEASE_NOTES.md; then
+            NOTES_ARGS=(--notes-file RELEASE_NOTES.md)
+          fi
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "ZenTest $GITHUB_REF_NAME" \
-            --generate-notes \
+            "${NOTES_ARGS[@]}" \
             --verify-tag \
             artifacts/ztest-*.tar.gz \
             artifacts/ztest-*.zip \

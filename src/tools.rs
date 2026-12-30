@@ -1,8 +1,5 @@
 //! Operational subcommands: `ztest log`, `ztest --verify`, `ztest --cache`, `ztest --doctor`,
 //! `ztest --bench [DIR]`, and `ztest --completions`.
-//!
-//! Zero `core::fmt::float` formatting, streaming `BufReader` log viewer (bounded memory on 64 MiB logs),
-//! and cross-OS RSS measurement (Linux, macOS, FreeBSD/OpenBSD/NetBSD, and Windows).
 
 use std::{
     collections::VecDeque,
@@ -43,79 +40,66 @@ pub(crate) fn run_log_viewer(
         }
     };
     if path_only {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{}", path.display());
+        let _ = writeln!(io::stdout().lock(), "{}", path.display());
         return 0;
     }
     let Ok(file) = File::open(&path) else {
         eprintln!("ztest log: failed to read `{}`", path.display());
         return 1;
     };
-    // Stream line-by-line via 64 KiB `BufReader` so 64 MiB raw logs use O(tail) RAM instead of 192 MiB!
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut out = io::stdout().lock();
     let mut raw_buf = Vec::with_capacity(1024);
 
-    match lines {
-        Some(LineSpec::Tail(n)) => {
-            let mut ring: VecDeque<String> = VecDeque::with_capacity(n.min(4096));
-            while reader.read_until(b'\n', &mut raw_buf).unwrap_or(0) > 0 {
-                let trimmed_nl = raw_buf
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| raw_buf.strip_suffix(b"\n"))
-                    .unwrap_or(&raw_buf);
-                let line = String::from_utf8_lossy(trimmed_nl);
-                if grep.is_none_or(|pat| line.contains(pat)) && n > 0 {
-                    if ring.len() == n {
-                        let mut slot = ring.pop_front().unwrap();
-                        slot.clear();
-                        slot.push_str(&line);
-                        ring.push_back(slot);
-                    } else {
-                        ring.push_back(line.into_owned());
-                    }
+    if let Some(LineSpec::Tail(n)) = lines {
+        let mut ring: VecDeque<String> = VecDeque::with_capacity(n.min(4096));
+        while reader.read_until(b'\n', &mut raw_buf).unwrap_or(0) > 0 {
+            let trimmed = raw_buf
+                .strip_suffix(b"\r\n")
+                .or_else(|| raw_buf.strip_suffix(b"\n"))
+                .unwrap_or(&raw_buf);
+            let line = String::from_utf8_lossy(trimmed);
+            if grep.is_none_or(|pat| line.contains(pat)) && n > 0 {
+                if ring.len() == n {
+                    let mut slot = ring.pop_front().unwrap();
+                    slot.clear();
+                    slot.push_str(&line);
+                    ring.push_back(slot);
+                } else {
+                    ring.push_back(line.into_owned());
                 }
-                raw_buf.clear();
             }
-            for l in ring {
-                if writeln!(out, "{l}").is_err() {
-                    break;
-                }
+            raw_buf.clear();
+        }
+        for l in ring {
+            if writeln!(out, "{l}").is_err() {
+                break;
             }
         }
-        Some(LineSpec::Range(start, end)) => {
-            let mut match_idx = 0usize;
-            while reader.read_until(b'\n', &mut raw_buf).unwrap_or(0) > 0 {
-                let trimmed_nl = raw_buf
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| raw_buf.strip_suffix(b"\n"))
-                    .unwrap_or(&raw_buf);
-                let line = String::from_utf8_lossy(trimmed_nl);
-                if grep.is_none_or(|pat| line.contains(pat)) {
-                    match_idx += 1;
-                    if match_idx >= start && match_idx <= end && writeln!(out, "{line}").is_err() {
-                        break;
-                    }
-                    if match_idx >= end {
-                        break;
-                    }
-                }
-                raw_buf.clear();
+        return 0;
+    }
+
+    let mut match_idx = 0usize;
+    while reader.read_until(b'\n', &mut raw_buf).unwrap_or(0) > 0 {
+        let trimmed = raw_buf
+            .strip_suffix(b"\r\n")
+            .or_else(|| raw_buf.strip_suffix(b"\n"))
+            .unwrap_or(&raw_buf);
+        let line = String::from_utf8_lossy(trimmed);
+        if grep.is_none_or(|pat| line.contains(pat)) {
+            match_idx += 1;
+            let in_range = match lines {
+                Some(LineSpec::Range(s, e)) => match_idx >= s && match_idx <= e,
+                _ => true,
+            };
+            if in_range && writeln!(out, "{line}").is_err() {
+                break;
+            }
+            if matches!(lines, Some(LineSpec::Range(_, e)) if match_idx >= e) {
+                break;
             }
         }
-        None => {
-            while reader.read_until(b'\n', &mut raw_buf).unwrap_or(0) > 0 {
-                let trimmed_nl = raw_buf
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| raw_buf.strip_suffix(b"\n"))
-                    .unwrap_or(&raw_buf);
-                let line = String::from_utf8_lossy(trimmed_nl);
-                if grep.is_none_or(|pat| line.contains(pat)) && writeln!(out, "{line}").is_err() {
-                    break;
-                }
-                raw_buf.clear();
-            }
-        }
+        raw_buf.clear();
     }
     0
 }
@@ -129,40 +113,40 @@ fn is_safe_run_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+fn read_validated_ptr(ptr: &Path, label: &str) -> Result<String, String> {
+    let raw = fs::read_to_string(ptr).map_err(|_| format!("unreadable `{label}` pointer"))?;
+    let id = raw.trim_ascii();
+    if !is_safe_run_id(id) {
+        return Err(format!("refusing unsafe run id in `{label}`: `{id}`"));
+    }
+    Ok(id.to_string())
+}
+
 fn resolve_run_log_path(dir: &Path, selector: Option<&str>) -> Result<PathBuf, String> {
     let sel = selector.unwrap_or("latest");
     if sel == "latest" {
         let global_ptr = dir.join("latest");
-        if global_ptr.exists() {
-            let raw_id = fs::read_to_string(&global_ptr)
-                .map_err(|_| "unreadable `runs/latest` pointer".to_string())?;
-            let id = raw_id.trim_ascii();
-            if !is_safe_run_id(id) {
-                return Err(format!("refusing unsafe run id in `runs/latest`: `{id}`"));
-            }
-        }
+        let global_id = global_ptr
+            .exists()
+            .then(|| read_validated_ptr(&global_ptr, "runs/latest"))
+            .transpose()?;
         if let Some(ws) = WorkspaceIdentity::resolve(None) {
             let wt_ptr = dir.join(format!("latest.{}", ws.worktree_id));
             if wt_ptr.exists() {
-                let raw_id = fs::read_to_string(&wt_ptr)
-                    .map_err(|_| "unreadable worktree `latest` pointer".to_string())?;
-                let id = raw_id.trim_ascii();
-                if !is_safe_run_id(id) {
-                    return Err(format!("refusing unsafe worktree run id: `{id}`"));
-                }
+                let id = read_validated_ptr(&wt_ptr, "worktree latest")?;
                 let p = dir.join(format!("{id}.log"));
                 if p.is_file() {
                     return Ok(p);
                 }
             }
         }
-        if global_ptr.exists() {
-            let id = fs::read_to_string(&global_ptr).unwrap_or_default();
-            let p = dir.join(format!("{}.log", id.trim_ascii()));
-            if p.is_file() {
-                return Ok(p);
-            }
-            return Err(format!("raw log `{}` no longer exists", p.display()));
+        if let Some(id) = global_id {
+            let p = dir.join(format!("{id}.log"));
+            return if p.is_file() {
+                Ok(p)
+            } else {
+                Err(format!("raw log `{}` no longer exists", p.display()))
+            };
         }
         let rd = fs::read_dir(dir).map_err(|_| format!("no raw logs in {}", dir.display()))?;
         return rd
@@ -212,7 +196,14 @@ pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
         );
         if let (Some(dir), Some(rid)) = (runs_dir_ref(), out.run_id.as_deref()) {
             let log_path = dir.join(format!("{rid}.log"));
-            if let Err(msg) = audit_log_file(&log_path, kind, out.exit_code) {
+            let raw_bytes = match fs::read(&log_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("ztest verify failed: read {}: {e}", log_path.display());
+                    return if out.exit_code != 0 { out.exit_code } else { 1 };
+                }
+            };
+            if let Err(msg) = audit_log_bytes(&raw_bytes, kind, out.exit_code) {
                 eprintln!("ztest verify failed: {msg}");
                 return if out.exit_code != 0 { out.exit_code } else { 1 };
             }
@@ -245,7 +236,7 @@ pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
         return 1;
     };
     let kind = infer_runner_from_raw(&raw_bytes);
-    match audit_log_file(&path, kind, 1) {
+    match audit_log_bytes(&raw_bytes, kind, 1) {
         Ok((raw_len, dist_len, crit_cnt)) => {
             eprintln!(
                 "ztest verify ok: {} ({raw_len} B raw -> {dist_len} B distilled; {crit_cnt}/{crit_cnt} critical failure lines preserved)",
@@ -260,23 +251,20 @@ pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
     }
 }
 
-fn audit_log_file(
-    path: &Path,
+fn audit_log_bytes(
+    raw_bytes: &[u8],
     kind: RunnerKind,
     exit_code: i32,
 ) -> Result<(usize, usize, usize), String> {
-    let raw_bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut engine = StreamDistillEngine::new(kind);
-    engine.feed_chunk(false, &raw_bytes);
-    let sim_exit = if exit_code == 0 { 0 } else { 1 };
+    engine.feed_chunk(false, raw_bytes);
+    let sim_exit = i32::from(exit_code != 0);
     let distilled = engine.finish_and_format(sim_exit, kind.label("verify"), Duration::ZERO, None);
 
     if sim_exit != 0 {
-        let mut scratch = Vec::with_capacity(1024);
-        let mut critical_lines = Vec::new();
+        let (mut scratch, mut critical_lines) = (Vec::with_capacity(1024), Vec::new());
         for raw_line in raw_bytes.split(|&b| b == b'\n') {
-            let clean = sanitize_line(raw_line, true, &mut scratch);
-            let s = String::from_utf8_lossy(clean);
+            let s = String::from_utf8_lossy(sanitize_line(raw_line, true, &mut scratch));
             let t = s.trim_ascii();
             if is_critical_failure_signal(t) {
                 critical_lines.push(t.to_string());
@@ -302,10 +290,7 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         RunnerKind::Vitest
     } else if sample.contains("PASS [") || sample.contains("Summary [") {
         RunnerKind::CargoNextest
-    } else if sample.contains("running ")
-        || sample.contains("error[E")
-        || sample.contains("Compiling ")
-    {
+    } else if ["running ", "error[E", "Compiling "].iter().any(|k| sample.contains(k)) {
         RunnerKind::CargoTest
     } else {
         RunnerKind::Generic
@@ -313,14 +298,12 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
 }
 
 fn is_critical_failure_signal(t: &str) -> bool {
-    if t.is_empty() {
-        return false;
-    }
-    (t.starts_with("error[E") && t.contains("]:"))
-        || (t.starts_with("thread '") && t.contains(" panicked at "))
-        || (t.starts_with("E   ") && t.len() > 5)
-        || t.starts_with("--- FAIL: ")
-        || (t.starts_with("FAILED ") && t.contains("::"))
+    !t.is_empty()
+        && ((t.starts_with("error[E") && t.contains("]:"))
+            || (t.starts_with("thread '") && t.contains(" panicked at "))
+            || (t.starts_with("E   ") && t.len() > 5)
+            || t.starts_with("--- FAIL: ")
+            || (t.starts_with("FAILED ") && t.contains("::")))
 }
 
 #[cold]
@@ -372,18 +355,16 @@ pub(crate) fn run_cache_command(gc: bool, clear: bool, json: bool) -> i32 {
     } else {
         let mut mib = String::with_capacity(12);
         write_fixed_2dp(&mut mib, ((s.total_bytes as u128) * 100 / (1024 * 1024)) as u64);
-        let _ = writeln!(stdout, "ZenTest Cache ({}):", s.root.display());
         let _ = writeln!(
             stdout,
-            "  Shared cross-worktree: {} import idx, {} check stamps, {} co-failure matrices",
-            s.index_files, s.check_files, s.cofail_files
+            "ZenTest Cache ({}):\n  Shared cross-worktree: {} import idx, {} check stamps, {} co-failure matrices\n  Per-worktree & logs:   {} worktree state files, {} raw spillover logs\n  Total disk usage:      {mib} MiB",
+            s.root.display(),
+            s.index_files,
+            s.check_files,
+            s.cofail_files,
+            s.state_files,
+            s.run_logs
         );
-        let _ = writeln!(
-            stdout,
-            "  Per-worktree & logs:   {} worktree state files, {} raw spillover logs",
-            s.state_files, s.run_logs
-        );
-        let _ = writeln!(stdout, "  Total disk usage:      {mib} MiB");
     }
     0
 }
@@ -414,6 +395,7 @@ pub(crate) fn run_doctor(json: bool) -> i32 {
     let ws = WorkspaceIdentity::resolve(None);
     let cache_dir = cache_v1_dir_ref();
     let cache_ok = cache_dir.is_some();
+    let auto_upd = crate::update::autoupdate_enabled();
     let simd_backend = active_simd_label();
     let mut stdout = io::stdout().lock();
 
@@ -429,13 +411,13 @@ pub(crate) fn run_doctor(json: bool) -> i32 {
             .collect();
         let _ = writeln!(
             stdout,
-            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{simd_backend}\",\"cache_ok\":{cache_ok},\"is_git\":{},\"worktree_id\":\"{}\",\"common_id\":\"{}\",\"tools\":[{}]}}",
+            "{{\"version\":\"{}\",\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{simd_backend}\",\"autoupdate\":{auto_upd},\"cache_ok\":{cache_ok},\"is_git\":{},\"worktree_id\":\"{}\",\"common_id\":\"{}\",\"tools\":[{}]}}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
             ws.as_ref().is_some_and(|w| w.is_git),
-            ws.as_ref().map(|w| w.worktree_id.as_str()).unwrap_or(""),
-            ws.as_ref().map(|w| w.common_id.as_str()).unwrap_or(""),
+            ws.as_ref().map_or("", |w| w.worktree_id.as_str()),
+            ws.as_ref().map_or("", |w| w.common_id.as_str()),
             tools_json.join(",")
         );
     } else {
@@ -461,6 +443,7 @@ pub(crate) fn run_doctor(json: bool) -> i32 {
             "  Cache root:  {}",
             cache_dir.map_or_else(String::new, |p| p.display().to_string())
         );
+        let _ = writeln!(stdout, "  Auto-update: {}", if auto_upd { "on" } else { "off" });
         let _ = writeln!(
             stdout,
             "  Real tools resolved outside ztest ({}/{}):",
@@ -508,7 +491,6 @@ test select::graph::bfs_reverse_reachability ... \x1b[32mok\x1b[0m\n";
     let out = engine.finish_and_format(0, "cargo test", elapsed, None);
 
     let ns = elapsed.as_nanos().max(1);
-    // `gib_milli = (fed * 1_000_000_000_000) / (1024^3 * ns)` (thousandths of GiB/s, zero float!)
     let gib_milli =
         ((fed as u128).saturating_mul(1_000_000_000_000u128) / (1_073_741_824u128 * ns)) as u64;
     let gib_centi = (gib_milli + 5) / 10;
@@ -516,11 +498,13 @@ test select::graph::bfs_reverse_reachability ... \x1b[32mok\x1b[0m\n";
     let ms_deci = (ms_centi + 5) / 10;
     let self_rss_kib = current_rss_kib();
 
-    let mut ms_2dp = String::with_capacity(12);
-    let mut ms_1dp = String::with_capacity(12);
-    let mut gib_2dp = String::with_capacity(12);
-    let mut gib_3dp = String::with_capacity(12);
-    let mut rss_2dp = String::with_capacity(12);
+    let (mut ms_2dp, mut ms_1dp, mut gib_2dp, mut gib_3dp, mut rss_2dp) = (
+        String::with_capacity(12),
+        String::with_capacity(12),
+        String::with_capacity(12),
+        String::with_capacity(12),
+        String::with_capacity(12),
+    );
     write_fixed_2dp(&mut ms_2dp, ms_centi);
     write_fixed_1dp(&mut ms_1dp, ms_deci);
     write_fixed_2dp(&mut gib_2dp, gib_centi);
@@ -535,42 +519,25 @@ test select::graph::bfs_reverse_reachability ... \x1b[32mok\x1b[0m\n";
 
     let mut stdout = io::stdout().lock();
     if json {
-        if let Some((fc, walk_us)) = repo_walk_us {
-            let _ = writeln!(
-                stdout,
-                "{{\"input_bytes\":{fed},\"output_bytes\":{},\"elapsed_ms\":{ms_2dp},\"throughput_gib_s\":{gib_3dp},\"passed_tests\":{},\"rss_kib\":{self_rss_kib},\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\",\"repo_files\":{fc},\"repo_walk_us\":{walk_us}}}",
-                out.len(),
-                engine.acc.passed,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                active_simd_label()
-            );
-        } else {
-            let _ = writeln!(
-                stdout,
-                "{{\"input_bytes\":{fed},\"output_bytes\":{},\"elapsed_ms\":{ms_2dp},\"throughput_gib_s\":{gib_3dp},\"passed_tests\":{},\"rss_kib\":{self_rss_kib},\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\"}}",
-                out.len(),
-                engine.acc.passed,
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                active_simd_label()
-            );
-        }
+        let extra = repo_walk_us.map_or_else(String::new, |(fc, wu)| {
+            format!(",\"repo_files\":{fc},\"repo_walk_us\":{wu}")
+        });
+        let _ = writeln!(
+            stdout,
+            "{{\"input_bytes\":{fed},\"output_bytes\":{},\"elapsed_ms\":{ms_2dp},\"throughput_gib_s\":{gib_3dp},\"passed_tests\":{},\"rss_kib\":{self_rss_kib},\"os\":\"{}\",\"arch\":\"{}\",\"simd\":\"{}\"{extra}}}",
+            out.len(),
+            engine.acc.passed,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            active_simd_label()
+        );
     } else {
         let _ = writeln!(
             stdout,
-            "ztest --bench ({size_mib} MiB noisy ANSI build+test stream, {}):",
-            active_simd_label()
-        );
-        let _ = writeln!(
-            stdout,
-            "  Throughput:  {gib_2dp} GiB/s ({ms_1dp} ms for {} B -> {} B)",
+            "ztest --bench ({size_mib} MiB noisy ANSI build+test stream, {}):\n  Throughput:  {gib_2dp} GiB/s ({ms_1dp} ms for {} B -> {} B)\n  Self RSS:    {rss_2dp} MiB | Tests parsed: {}",
+            active_simd_label(),
             format_thousands(fed as u64),
-            out.len()
-        );
-        let _ = writeln!(
-            stdout,
-            "  Self RSS:    {rss_2dp} MiB | Tests parsed: {}",
+            out.len(),
             format_thousands(engine.acc.passed as u64)
         );
         if let Some((fc, walk_us)) = repo_walk_us {
@@ -589,12 +556,12 @@ fn active_simd_label() -> &'static str {
         if std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
-            return "x86_64-avx512bw";
+            "x86_64-avx512bw"
+        } else if std::arch::is_x86_feature_detected!("avx2") {
+            "x86_64-avx2"
+        } else {
+            "x86_64-sse2"
         }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            return "x86_64-avx2";
-        }
-        "x86_64-sse2"
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -606,44 +573,35 @@ fn active_simd_label() -> &'static str {
     }
 }
 
-/// Cross-OS resident memory query (`KiB`) across Linux, Windows, macOS, FreeBSD, OpenBSD, and NetBSD!
 pub(crate) fn current_rss_kib() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(s) = fs::read_to_string("/proc/self/status") {
-            for line in s.lines() {
-                if let Some(rest) = line.strip_prefix("VmRSS:") {
-                    return rest
-                        .split_ascii_whitespace()
-                        .next()
-                        .and_then(|n| n.parse::<u64>().ok())
-                        .unwrap_or(0);
-                }
-            }
-        }
-        0
-    }
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    unsafe {
-        // Darwin `ru_maxrss` is reported in bytes!
-        let mut ru: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 && ru.ru_maxrss > 0 {
-            (ru.ru_maxrss as u64) / 1024
-        } else {
-            0
-        }
+        fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("VmRSS:"))
+                    .and_then(|r| r.split_ascii_whitespace().next())
+                    .and_then(|n| n.parse::<u64>().ok())
+            })
+            .unwrap_or(0)
     }
     #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "netbsd",
         target_os = "dragonfly"
     ))]
     unsafe {
-        // BSD `ru_maxrss` is reported directly in KiB!
         let mut ru: libc::rusage = std::mem::zeroed();
         if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 && ru.ru_maxrss > 0 {
-            ru.ru_maxrss as u64
+            if cfg!(any(target_os = "macos", target_os = "ios")) {
+                (ru.ru_maxrss as u64) / 1024
+            } else {
+                ru.ru_maxrss as u64
+            }
         } else {
             0
         }
@@ -695,43 +653,45 @@ pub(crate) fn current_rss_kib() -> u64 {
     }
 }
 
+const COMP_SUBS: &[&str] = &[
+    "quick",
+    "test",
+    "failed",
+    "check",
+    "run",
+    "update",
+    "auto-update",
+    "log",
+    "--verify",
+    "--stats",
+    "--cache",
+    "--audit-agents",
+    "--agents",
+    "install-wrappers",
+    "uninstall-wrappers",
+    "--doctor",
+    "--bench",
+    "--completions",
+];
+
 #[cold]
 pub(crate) fn print_completions(shell: &str) -> i32 {
     let mut stdout = io::stdout().lock();
+    let joined = COMP_SUBS.join(" ");
     match shell {
         "bash" => {
-            let _ = writeln!(
-                stdout,
-                "complete -W 'quick test failed check run log --verify --stats --cache --audit-agents --agents install-wrappers uninstall-wrappers --doctor --bench --completions --help --version' ztest"
-            );
+            let _ = writeln!(stdout, "complete -W '{joined} --help --version' ztest");
             0
         }
         "zsh" => {
             let _ = writeln!(
                 stdout,
-                "#compdef ztest\n_ztest() {{ compadd quick test failed check run log --verify --stats --cache --audit-agents --agents install-wrappers uninstall-wrappers --doctor --bench --completions --help --version }}\ncompdef _ztest ztest"
+                "#compdef ztest\n_ztest() {{ compadd {joined} --help --version }}\ncompdef _ztest ztest"
             );
             0
         }
         "fish" => {
-            for sub in [
-                "quick",
-                "test",
-                "failed",
-                "check",
-                "run",
-                "log",
-                "--verify",
-                "--stats",
-                "--cache",
-                "--audit-agents",
-                "--agents",
-                "install-wrappers",
-                "uninstall-wrappers",
-                "--doctor",
-                "--bench",
-                "--completions",
-            ] {
+            for sub in COMP_SUBS {
                 let _ = writeln!(stdout, "complete -c ztest -f -a '{sub}'");
             }
             0

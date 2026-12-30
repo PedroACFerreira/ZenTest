@@ -3,12 +3,14 @@
 #   .\install.ps1                   # Install ztest + agent skills
 #   .\install.ps1 -Auto             # Install ztest + agent skills + runner shims
 #   .\install.ps1 -FromSource .     # Build & install from local Rust checkout
+#   .\install.ps1 -NoAutoUpdate     # Install with background auto-updates turned off
 #   .\install.ps1 -Uninstall        # Restore backups and remove ztest
 
 param(
     [switch]$Auto,
     [switch]$Shims,
     [switch]$CargoShim,
+    [switch]$NoAutoUpdate,
     [switch]$Uninstall,
     [string]$FromSource = "",
     [string]$InstallDir = $(if ($env:ZTEST_INSTALL_DIR) { $env:ZTEST_INSTALL_DIR } else { Join-Path $HOME ".local\bin" }),
@@ -99,6 +101,15 @@ try {
 
     $FinalExe = Join-Path $InstallDir "ztest.exe"
     Move-Item -Force $StageExe $FinalExe
+
+    # Written before the first `ztest` run below, which could otherwise start a background update.
+    if ($NoAutoUpdate) {
+        $ConfigBase = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $AgentHome ".config" }
+        $ConfigDir = Join-Path $ConfigBase "ztest"
+        New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
+        Set-Content -Encoding ASCII -Path (Join-Path $ConfigDir "autoupdate") -Value "off"
+        Write-Host "Background auto-updates are off ($ConfigDir\autoupdate)"
+    }
 
     $AuditArgs = @("--audit-agents", "--fix")
     if ($Auto -or $Shims) { $AuditArgs += "--shims" }

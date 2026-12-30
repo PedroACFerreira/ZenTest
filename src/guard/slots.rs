@@ -1,35 +1,23 @@
 //! Crash-safe cross-worktree concurrency slot pool + dynamic runner thread right-sizing.
-//!
-//! When 64..1,000 agents run across *different* git worktrees simultaneously, singleflight alone
-//! cannot coalesce them because each worktree has distinct files. Without cross-worktree admission
-//! control, 64 concurrent `cargo test` invocations spawn `64 * 32 = 2,048` compiler/test threads
-//! and trigger workstation OOM!
-//!
-//! Safety invariants:
-//! 1. Uses `K` `O_CLOEXEC` advisory lockfiles `~/.cache/ztest/v1/slots/slot_00.lock .. slot_{K-1}.lock`
-//!    (`K = ZTEST_MAX_CONCURRENT` or `clamp(cores / 2, 2, 16)`): the kernel automatically releases
-//!    any slot on process exit or `SIGKILL`, and child processes NEVER inherit the slot descriptor!
-//! 2. Skips acquisition whenever `ZTEST_SLOT_HELD=1` is already set in the environment and exports
-//!    `ZTEST_SLOT_HELD=1` to children — making nested `ztest` invocations (`cargo test` -> `ztest`)
-//!    100% immune to self-deadlock!
-//! 3. Acquired ONLY immediately around child process spawn (NEVER held by singleflight followers!).
-//! 4. Bounded wait (`30s` max, interruptible by signal or closed caller stdout pipe) with graceful
-//!    fallback to `1` thread per runner if saturated — never failing or hanging a build!
 
 use std::{
     env,
-    fs::File,
-    path::PathBuf,
+    fs::{File, TryLockError},
+    io::ErrorKind,
+    path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
 use crate::{
     guard::orphan::{received_signal, stdout_pipe_reader_closed},
-    sys::{cache_v1_dir_ref, ensure_private_dir_cached, logical_cpu_cores, open_private_rw},
+    sys::{
+        cache_v1_dir_ref, ensure_private_dir_cached, logical_cpu_cores, open_private_ro,
+        open_private_rw,
+    },
 };
 
-pub(crate) const SLOT_HELD_ENV: &str = "ZTEST_SLOT_HELD";
+const SLOT_HELD_ENV: &str = "ZTEST_SLOT_HELD";
 
 /// Thread-concurrency environment variables right-sized when multiple swarm slots are active
 /// (and excluded from `singleflight` command identity so right-sizing never splits keys!).
@@ -65,12 +53,33 @@ fn configured_slot_count() -> usize {
     (logical_cpu_cores() / 2).clamp(2, 16)
 }
 
-fn slots_dir() -> Option<PathBuf> {
-    Some(cache_v1_dir_ref()?.join("slots"))
+#[inline]
+fn slot_file_name(idx: usize) -> [u8; 12] {
+    let mut b = *b"slot_00.lock";
+    b[5] = b'0' + ((idx / 10) % 10) as u8;
+    b[6] = b'0' + (idx % 10) as u8;
+    b
+}
+
+#[inline]
+fn is_peer_slot_busy(dir: &Path, name: &str) -> bool {
+    let Some(f) = open_private_ro(&dir.join(name)) else {
+        return false; // Uncreated slot file = definitely idle (1 ENOENT syscall, 0 file creation!)
+    };
+    if f.try_lock_shared().is_ok() {
+        let _ = f.unlock();
+        false
+    } else {
+        true
+    }
+}
+
+/// Runs without a slot file, for caches that cannot hold or lock one.
+fn unslotted(active_peers: usize) -> SlotAcquire {
+    SlotAcquire::Granted(ConcurrencySlotLease { _file: None, active_peers, nested_bypass: false })
 }
 
 pub(crate) fn acquire_execution_slot() -> SlotAcquire {
-    // Nested `ztest` inside an already-slotted parent MUST bypass immediately to prevent deadlock!
     if env::var_os(SLOT_HELD_ENV).is_some_and(|v| v == "1") {
         return SlotAcquire::Granted(ConcurrencySlotLease {
             _file: None,
@@ -79,28 +88,13 @@ pub(crate) fn acquire_execution_slot() -> SlotAcquire {
         });
     }
     let pool_k = configured_slot_count();
-    if pool_k == 0 {
-        return SlotAcquire::Granted(ConcurrencySlotLease {
-            _file: None,
-            active_peers: 1,
-            nested_bypass: false,
-        });
-    }
-    let Some(dir) = slots_dir() else {
-        return SlotAcquire::Granted(ConcurrencySlotLease {
-            _file: None,
-            active_peers: 1,
-            nested_bypass: false,
-        });
+    let Some(v1) = cache_v1_dir_ref().filter(|_| pool_k > 0) else {
+        return unslotted(1);
     };
+    let dir = v1.join("slots");
     if ensure_private_dir_cached(&dir).is_err() {
-        return SlotAcquire::Granted(ConcurrencySlotLease {
-            _file: None,
-            active_peers: 1,
-            nested_bypass: false,
-        });
+        return unslotted(1);
     }
-
     let start_idx = (std::process::id() as usize) % pool_k;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut sleep_ms = 4u64;
@@ -113,58 +107,61 @@ pub(crate) fn acquire_execution_slot() -> SlotAcquire {
             return SlotAcquire::Aborted(143);
         }
 
-        let mut acquired: Option<(usize, File)> = None;
+        let mut acquired: Option<File> = None;
         let mut busy_others = 0usize;
 
         for offset in 0..pool_k {
-            let idx = (start_idx + offset) % pool_k;
-            let p = dir.join(format!("slot_{idx:02}.lock"));
-            let Ok(f) = open_private_rw(&p, false) else { continue };
+            let raw_name = slot_file_name((start_idx + offset) % pool_k);
+            let name = unsafe { core::str::from_utf8_unchecked(&raw_name) };
             if acquired.is_none() {
-                if f.try_lock().is_ok() {
-                    acquired = Some((idx, f));
-                } else {
-                    busy_others += 1;
+                let f = match open_private_rw(&dir.join(name), false) {
+                    Ok(f) => f,
+                    // Permanent for this cache directory: waiting for the deadline cannot help.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::PermissionDenied
+                                | ErrorKind::NotFound
+                                | ErrorKind::ReadOnlyFilesystem
+                        ) =>
+                    {
+                        return unslotted(1);
+                    }
+                    Err(_) => continue,
+                };
+                match f.try_lock() {
+                    Ok(()) => acquired = Some(f),
+                    Err(TryLockError::WouldBlock) => busy_others += 1,
+                    // Filesystem without lock support (`ENOSYS`/`ENOTSUP`/`EINVAL`).
+                    Err(TryLockError::Error(_)) => return unslotted(1),
                 }
-            } else if f.try_lock().is_ok() {
-                let _ = f.unlock();
-            } else {
+            } else if is_peer_slot_busy(&dir, name) {
                 busy_others += 1;
             }
         }
 
-        if let Some((_idx, held_file)) = acquired {
+        if let Some(held_file) = acquired {
             return SlotAcquire::Granted(ConcurrencySlotLease {
                 _file: Some(held_file),
                 active_peers: 1 + busy_others,
                 nested_bypass: false,
             });
         }
-
         if Instant::now() >= deadline {
-            // Degrade gracefully to minimum thread budget (`1`) rather than failing a user command!
-            return SlotAcquire::Granted(ConcurrencySlotLease {
-                _file: None,
-                active_peers: pool_k.max(2),
-                nested_bypass: false,
-            });
+            return unslotted(pool_k.max(2));
         }
-
         std::thread::sleep(Duration::from_millis(sleep_ms));
         sleep_ms = (sleep_ms * 2).min(25);
     }
 }
 
 impl ConcurrencySlotLease {
-    /// Propagates `ZTEST_SLOT_HELD=1` and right-sizes compiler/test worker counts when `>= 2`
-    /// swarm peers are executing concurrently across worktrees (never overriding explicit user env!).
     pub(crate) fn apply_to_command(&self, cmd: &mut Command) {
         cmd.env(SLOT_HELD_ENV, "1");
         if self.nested_bypass || self.active_peers <= 1 {
             return;
         }
-        let budget = (logical_cpu_cores() / self.active_peers).max(1);
-        let budget_str = budget.to_string();
+        let budget_str = (logical_cpu_cores() / self.active_peers).max(1).to_string();
         for &raw_key in RIGHT_SIZED_THREAD_ENVS {
             let key = unsafe { core::str::from_utf8_unchecked(raw_key) };
             if env::var_os(key).is_none() {

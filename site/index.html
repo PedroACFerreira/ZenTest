@@ -8,7 +8,7 @@
   <link rel="canonical" href="https://pedroacferreira.github.io/ZenTest/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="ZenTest (ztest) | Keep the failures, fold everything that passed">
-  <meta property="og:description" content="Drop-in Rust test wrapper (~1 MiB). Up to 99.9% fewer tokens on passing suites, up to 95.8% on failures, and up to 21x faster warm cross-worktree checks.">
+  <meta property="og:description" content="Drop-in Rust test wrapper (~1 MiB). Up to 99.9% fewer tokens on passing suites, up to 95.8% on failures, and warm cross-worktree checks under 1 ms.">
   <meta property="og:url" content="https://pedroacferreira.github.io/ZenTest/">
   <meta property="og:image" content="https://pedroacferreira.github.io/ZenTest/assets/brand/social-card-dark.png">
   <meta property="og:image:width" content="1280">
@@ -635,6 +635,9 @@
           <p class="install-note" id="installNote">
             Installs <code>ztest</code> to <code>~/.local/bin</code> and wires agent skill guides without wrapping system binaries.
           </p>
+          <p class="install-note">
+            <code>ztest update</code> checks the GitHub Release archive against <code>SHA256SUMS</code>, then atomically swaps the binary and copied shims. <code>ztest update --check</code> only reports. <code>--force</code> swaps even when the version already matches. Background checks run at most once every 24 hours and do not block the command. Opt out with <code>ZTEST_NO_AUTO_UPDATE=1</code>, <code>ztest auto-update off</code>, <code>--no-auto-update</code>, or <code>-NoAutoUpdate</code>.
+          </p>
         </div>
 
         <div class="metrics-grid">
@@ -683,7 +686,7 @@
               </span>
             </div>
             <div class="metric-label">Faster warm worktree checks</div>
-            <div class="metric-sub">0.47 ms vs 29.3 ms ruff + ty across worktrees</div>
+            <div class="metric-sub">under 1 ms vs 29.3 ms ruff + ty across worktrees</div>
           </div>
         </div>
       </div>
@@ -847,10 +850,16 @@
                 <td class="num gain-cell">up to 4.6x faster / 16x smaller</td>
               </tr>
               <tr>
-                <td>100 MiB noisy ANSI stream (<code>AVX-512BW</code>) &amp; peak memory</td>
+                <td>100 MiB noisy ANSI stream (<code>ztest --bench</code>, <code>AVX-512BW</code>)</td>
                 <td class="num">6.29 MiB (rtk startup RSS)</td>
-                <td class="num"><strong>29.7 ms (3.29 GiB/s) / 0.88 MiB</strong></td>
-                <td class="num gain-cell">up to 7.1x lower wrapper RSS</td>
+                <td class="num"><strong>~20 ms (5.0 GiB/s) / ~2.2 MiB RSS</strong></td>
+                <td class="num gain-cell">-49% instructions (923M to 471M), -50% cycles</td>
+              </tr>
+              <tr>
+                <td><code>ztest run /usr/bin/true</code> wrapper overhead</td>
+                <td class="num">stock <code>/usr/bin/true</code></td>
+                <td class="num"><strong>3.1 ms (0.35 ms user CPU)</strong></td>
+                <td class="num gain-cell">foreground wrapper cost</td>
               </tr>
               <tr>
                 <td>2-file leaf edit on 2,000-test repo (<code>ztest quick</code>)</td>
@@ -861,7 +870,7 @@
               <tr>
                 <td>Warm cross-worktree Python check (<code>ruff</code> + <code>ty</code>)</td>
                 <td class="num">29.3 ms</td>
-                <td class="num"><strong>0.47 ms (0.28 ms min)</strong></td>
+                <td class="num"><strong>&lt; 1 ms</strong></td>
                 <td class="num gain-cell">up to 62x faster</td>
               </tr>
             </tbody>
@@ -882,7 +891,7 @@
           </div>
           <div class="gloss-item">
             <strong>Peak wrapper memory</strong>
-            <span>The most RAM ztest itself used on a 100 MiB log: 0.88 MiB static musl (2.66 MiB gnu). Your test runner's RAM is separate.</span>
+            <span>The most RAM ztest itself used on a 100 MiB log: about 2.2 MiB. Your test runner's RAM is separate.</span>
           </div>
           <div class="gloss-item">
             <strong>Interactive handoff</strong>
@@ -960,7 +969,7 @@
   <footer>
     <div class="wrap foot-inner">
       <span>ZenTest is copyright (c) 2026 Pedro Ferreira. Dual-licensed under MIT or The Unlicense.</span>
-      <span><a href="https://github.com/PedroACFerreira/ZenTest">Source &amp; Releases</a> . Zero tracking, zero network calls.</span>
+      <span><a href="https://github.com/PedroACFerreira/ZenTest">Source &amp; Releases</a> . Zero tracking; opt-out background updates.</span>
     </div>
   </footer>
 

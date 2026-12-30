@@ -1,5 +1,5 @@
 //! Dual-mode CLI & runner classifier for `ztest` (subcommands, transparent symlink shims,
-//! global `-C`/`--cwd`, and polyglot launcher unwrapping for `uv run`, `pnpm`, `npx`, `yarn`, `bun`).
+//! global `-C`/`--cwd`, self-update/auto-update flags, and polyglot launcher unwrapping).
 
 use std::{
     env,
@@ -46,13 +46,11 @@ impl RunnerKind {
             Self::CargoCheck => "cargo check",
             Self::Pytest => "pytest",
             Self::Unittest => "unittest",
-            Self::PythonCheck => raw_tool,
             Self::Vitest => "vitest",
             Self::Jest => "jest",
-            Self::JsCheck => raw_tool,
             Self::GoTest => "go test",
             Self::GoCheck => "go vet",
-            Self::Generic => raw_tool,
+            Self::PythonCheck | Self::JsCheck | Self::Generic => raw_tool,
         }
     }
 
@@ -67,6 +65,13 @@ pub(crate) enum StatsCmd {
     Enable,
     Disable,
     Reset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutoUpdateMode {
+    Status,
+    Enable,
+    Disable,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +94,8 @@ pub(crate) enum Action {
     Failed { passthrough_args: Vec<OsString> },
     Check { fix: bool, paths: Vec<PathBuf> },
     RunExplicit { cmd: OsString, args: Vec<OsString> },
+    Update { check: bool, force: bool, quiet_auto: bool },
+    AutoUpdate { mode: AutoUpdateMode },
     Log { selector: Option<String>, grep: Option<String>, lines: Option<LineSpec>, path_only: bool },
     Verify { cmd_and_args: Vec<OsString> },
     Stats(StatsCmd),
@@ -102,99 +109,59 @@ pub(crate) enum Action {
     Completions { shell: String },
 }
 
-/// Classifies `(tool_name, args)` into a `RunnerKind`, automatically unwrapping common
-/// polyglot launchers (`uv run`, `npx`, `pnpm`, `npm exec`, `yarn`, `bun`) and versioned Python binaries.
 pub(crate) fn detect_runner(tool_name: &str, args: &[OsString]) -> RunnerKind {
     let base = tool_basename(tool_name);
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
-    if eff_tool.eq_ignore_ascii_case("cargo") {
-        classify_cargo(eff_args)
-    } else if eff_tool.eq_ignore_ascii_case("cargo-nextest")
-        || eff_tool.eq_ignore_ascii_case("nextest")
-    {
-        RunnerKind::CargoNextest
-    } else if eff_tool.eq_ignore_ascii_case("pytest") || eff_tool.eq_ignore_ascii_case("py.test") {
-        RunnerKind::Pytest
-    } else if eff_tool.eq_ignore_ascii_case("ruff")
-        || eff_tool.eq_ignore_ascii_case("ty")
-        || eff_tool.eq_ignore_ascii_case("pyright")
-        || eff_tool.eq_ignore_ascii_case("mypy")
-        || eff_tool.eq_ignore_ascii_case("flake8")
-    {
-        RunnerKind::PythonCheck
-    } else if is_python_exe(eff_tool) {
-        classify_python_dash_m(eff_args)
-    } else if eff_tool.eq_ignore_ascii_case("vitest") {
-        RunnerKind::Vitest
-    } else if eff_tool.eq_ignore_ascii_case("jest") {
-        RunnerKind::Jest
-    } else if eff_tool.eq_ignore_ascii_case("oxlint")
-        || eff_tool.eq_ignore_ascii_case("tsc")
-        || eff_tool.eq_ignore_ascii_case("biome")
-        || eff_tool.eq_ignore_ascii_case("eslint")
-    {
-        RunnerKind::JsCheck
-    } else if eff_tool.eq_ignore_ascii_case("go") {
-        classify_go(eff_args)
-    } else if eff_tool.eq_ignore_ascii_case("golangci-lint")
-        || eff_tool.eq_ignore_ascii_case("staticcheck")
-    {
-        RunnerKind::GoCheck
-    } else {
-        RunnerKind::Generic
+    let mut lb = [0u8; 32];
+    match lower_ascii_stack(eff_tool, &mut lb) {
+        "cargo" => classify_cargo(eff_args),
+        "cargo-nextest" | "nextest" => RunnerKind::CargoNextest,
+        "pytest" | "py.test" => RunnerKind::Pytest,
+        "ruff" | "ty" | "pyright" | "mypy" | "flake8" => RunnerKind::PythonCheck,
+        s if is_python_exe(s) => classify_python_dash_m(eff_args),
+        "vitest" => RunnerKind::Vitest,
+        "jest" => RunnerKind::Jest,
+        "oxlint" | "tsc" | "biome" | "eslint" => RunnerKind::JsCheck,
+        "go" => classify_go(eff_args),
+        "golangci-lint" | "staticcheck" => RunnerKind::GoCheck,
+        _ => RunnerKind::Generic,
     }
 }
 
 pub(crate) fn tool_basename(s: &str) -> &str {
-    // Strip both `/` and Windows `\` path components + case-insensitive `.exe`/`.cmd`/`.bat`/`.com`
-    // + npm/npx package version suffix (`vitest@latest` -> `vitest`, `CARGO.EXE` -> `CARGO`).
-    let after_sep = match s.rfind(['/', '\\']) {
-        Some(idx) => &s[idx + 1..],
-        None => s,
-    };
+    let after_sep = s.rfind(['/', '\\']).map_or(s, |idx| &s[idx + 1..]);
     let base = Path::new(after_sep).file_name().and_then(OsStr::to_str).unwrap_or(after_sep);
-    let no_ext = if base.len() > 4 && {
-        let tail = &base[base.len() - 4..];
-        tail.eq_ignore_ascii_case(".exe")
-            || tail.eq_ignore_ascii_case(".cmd")
-            || tail.eq_ignore_ascii_case(".bat")
-            || tail.eq_ignore_ascii_case(".com")
-    } {
-        &base[..base.len() - 4]
-    } else {
-        base
+    // `split_at_checked` keeps multibyte names (`naïve`) from panicking on a mid-character cut.
+    let no_ext = match base.len().checked_sub(4).and_then(|n| base.split_at_checked(n)) {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && [".exe", ".cmd", ".bat", ".com"].iter().any(|e| ext.eq_ignore_ascii_case(e)) =>
+        {
+            stem
+        }
+        _ => base,
     };
-    if let Some((pkg, ver)) = no_ext.rsplit_once('@')
-        && !pkg.is_empty()
-        && !ver.is_empty()
-    {
-        pkg
-    } else {
-        no_ext
+    match no_ext.rsplit_once('@') {
+        Some((pkg, ver)) if !pkg.is_empty() && !ver.is_empty() => pkg,
+        _ => no_ext,
     }
 }
 
 #[inline]
 pub(crate) fn is_python_exe(s: &str) -> bool {
-    s.eq_ignore_ascii_case("python")
-        || s.eq_ignore_ascii_case("python3")
-        || s.eq_ignore_ascii_case("py")
-        || s.eq_ignore_ascii_case("pypy")
-        || s.eq_ignore_ascii_case("pypy3")
-        || (s.len() > 8
-            && s[..8].eq_ignore_ascii_case("python3.")
-            && s[8..].bytes().all(|b| b.is_ascii_digit()))
-        || (s.len() > 6
-            && s[..6].eq_ignore_ascii_case("pypy3.")
-            && s[6..].bytes().all(|b| b.is_ascii_digit()))
+    ["python", "python3", "py", "pypy", "pypy3"].iter().any(|p| s.eq_ignore_ascii_case(p))
+        || ["python3.", "pypy3."].iter().any(|p| {
+            s.split_at_checked(p.len()).is_some_and(|(head, minor)| {
+                head.eq_ignore_ascii_case(p)
+                    && !minor.is_empty()
+                    && minor.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
 }
 
 #[inline]
 fn lower_ascii_stack<'a>(s: &'a str, buf: &'a mut [u8; 32]) -> &'a str {
-    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
-        return s;
-    }
-    if s.len() > buf.len() || !s.is_ascii() {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) || s.len() > buf.len() || !s.is_ascii() {
         return s;
     }
     for (i, b) in s.bytes().enumerate() {
@@ -203,77 +170,84 @@ fn lower_ascii_stack<'a>(s: &'a str, buf: &'a mut [u8; 32]) -> &'a str {
     core::str::from_utf8(&buf[..s.len()]).unwrap_or(s)
 }
 
+fn scan_flag_prefixed_inner<'a>(
+    args: &'a [OsString],
+    start: usize,
+    val_flags: &[&str],
+) -> Option<(&'a str, &'a [OsString])> {
+    let mut i = start;
+    while i < args.len() {
+        let s = args[i].to_str()?;
+        if s == "--" {
+            let inner = args.get(i + 1)?.to_str()?;
+            return Some((tool_basename(inner), &args[i + 2..]));
+        }
+        if val_flags.contains(&s) {
+            i += 2;
+        } else if s.starts_with('-') {
+            i += 1;
+        } else {
+            return Some((tool_basename(s), &args[i + 1..]));
+        }
+    }
+    None
+}
+
+const UV_VAL_FLAGS: &[&str] = &[
+    "--directory",
+    "--project",
+    "--package",
+    "--python",
+    "-p",
+    "--env-file",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "--group",
+    "--extra",
+    "--index",
+    "--index-url",
+    "--default-index",
+    "--find-links",
+    "--cache-dir",
+    "--config-file",
+    "-c",
+];
+
+/// True when `npx`'s own flags (before the package name) hold a `-c`/`--call` shell command line.
+/// `npx vitest -c vitest.config.ts` is not one: that `-c` belongs to `vitest`.
+fn has_npx_shell_call(args: &[OsString]) -> bool {
+    let mut it = args.iter().map_while(|a| a.to_str());
+    while let Some(s) = it.next() {
+        match s {
+            "-c" | "--call" => return true,
+            "-p" | "--package" | "-w" | "--workspace" => drop(it.next()),
+            _ if s.starts_with("--call=") => return true,
+            _ if s.starts_with('-') && s != "--" => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
 pub(crate) fn unwrap_polyglot_launcher<'a>(
     base: &'a str,
     args: &'a [OsString],
 ) -> (&'a str, &'a [OsString]) {
     let mut lb = [0u8; 32];
     match lower_ascii_stack(base, &mut lb) {
-        "uv" => {
-            if args.first().and_then(|a| a.to_str()) == Some("run") {
-                let mut i = 1usize;
-                while i < args.len() {
-                    let Some(s) = args[i].to_str() else { break };
-                    if s == "--" {
-                        if let Some(inner) = args.get(i + 1).and_then(|x| x.to_str()) {
-                            return (tool_basename(inner), &args[i + 2..]);
-                        }
-                        break;
-                    }
-                    if matches!(
-                        s,
-                        "--directory"
-                            | "--project"
-                            | "--package"
-                            | "--python"
-                            | "-p"
-                            | "--env-file"
-                            | "--with"
-                            | "--with-editable"
-                            | "--with-requirements"
-                            | "--group"
-                            | "--extra"
-                            | "--index"
-                            | "--index-url"
-                            | "--default-index"
-                            | "--find-links"
-                            | "--cache-dir"
-                            | "--config-file"
-                            | "-c"
-                    ) {
-                        i += 2;
-                        continue;
-                    }
-                    if s.starts_with('-') {
-                        i += 1;
-                        continue;
-                    }
-                    return (tool_basename(s), &args[i + 1..]);
-                }
-            }
-            (base, args)
+        "uv" if args.first().and_then(|a| a.to_str()) == Some("run") => {
+            scan_flag_prefixed_inner(args, 1, UV_VAL_FLAGS).unwrap_or((base, args))
         }
-        "npx" | "pnpx" | "bunx" => {
-            let mut i = 0usize;
-            while i < args.len() {
-                let Some(s) = args[i].to_str() else { break };
-                if s == "--" {
-                    if let Some(inner) = args.get(i + 1).and_then(|x| x.to_str()) {
-                        return (tool_basename(inner), &args[i + 2..]);
-                    }
-                    break;
-                }
-                if matches!(s, "-p" | "--package") {
-                    i += 2;
-                    continue;
-                }
-                if s.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                return (tool_basename(s), &args[i + 1..]);
-            }
-            (base, args)
+        "npx" | "pnpx" | "bunx" if !has_npx_shell_call(args) => {
+            scan_flag_prefixed_inner(args, 0, &["-p", "--package"]).unwrap_or((base, args))
+        }
+        "npm"
+            if args.first().and_then(|a| a.to_str()) == Some("exec")
+                && !has_npx_shell_call(&args[1..]) =>
+        {
+            scan_flag_prefixed_inner(args, 1, &["--package", "--workspace", "-w"])
+                .unwrap_or((base, args))
         }
         "pnpm" | "yarn" => {
             let mut i = 0usize;
@@ -281,65 +255,30 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
                 let Some(s) = args[i].to_str() else { break };
                 if matches!(s, "-C" | "--dir" | "--cwd" | "--filter" | "-F") {
                     i += 2;
-                    continue;
-                }
-                if s.starts_with('-') {
+                } else if s.starts_with('-') {
                     i += 1;
-                    continue;
-                }
-                if matches!(s, "exec" | "dlx" | "run") {
-                    i += 1;
-                    if i < args.len() && args[i].to_str() == Some("--") {
-                        i += 1;
-                    }
+                } else if matches!(s, "exec" | "dlx" | "run") {
+                    i += 1 + usize::from(args.get(i + 1).and_then(|x| x.to_str()) == Some("--"));
                     if let Some(inner) = args.get(i).and_then(|x| x.to_str()) {
                         return (tool_basename(inner), &args[i + 1..]);
                     }
                     break;
-                }
-                return (tool_basename(s), &args[i + 1..]);
-            }
-            (base, args)
-        }
-        "npm" => {
-            if args.first().and_then(|a| a.to_str()) == Some("exec") {
-                let mut i = 1usize;
-                while i < args.len() {
-                    let Some(s) = args[i].to_str() else { break };
-                    if s == "--" {
-                        if let Some(inner) = args.get(i + 1).and_then(|x| x.to_str()) {
-                            return (tool_basename(inner), &args[i + 2..]);
-                        }
-                        break;
-                    }
-                    if matches!(s, "-c" | "--package" | "--workspace" | "-w") {
-                        i += 2;
-                        continue;
-                    }
-                    if s.starts_with('-') {
-                        i += 1;
-                        continue;
-                    }
+                } else {
                     return (tool_basename(s), &args[i + 1..]);
                 }
             }
             (base, args)
         }
         "bun" => {
-            if let Some(first) = args.first().and_then(|a| a.to_str()) {
+            if let (Some(first), Some(inner)) =
+                (args.first().and_then(|a| a.to_str()), args.get(1).and_then(|a| a.to_str()))
+            {
+                let tb = tool_basename(inner);
                 if first == "x"
-                    && let Some(inner) = args.get(1).and_then(|a| a.to_str())
+                    || (first == "run"
+                        && matches!(tb, "vitest" | "jest" | "tsc" | "oxlint" | "biome"))
                 {
-                    return (tool_basename(inner), &args[2..]);
-                }
-                if first == "run"
-                    && let Some(inner) = args.get(1).and_then(|a| a.to_str())
-                    && matches!(
-                        tool_basename(inner),
-                        "vitest" | "jest" | "tsc" | "oxlint" | "biome"
-                    )
-                {
-                    return (tool_basename(inner), &args[2..]);
+                    return (tb, &args[2..]);
                 }
             }
             (base, args)
@@ -375,40 +314,35 @@ fn classify_cargo(args: &[OsString]) -> RunnerKind {
     RunnerKind::Generic
 }
 
+fn py_mod_to_kind(m: &str) -> RunnerKind {
+    match m {
+        "pytest" => RunnerKind::Pytest,
+        "unittest" => RunnerKind::Unittest,
+        "ruff" | "mypy" | "pyright" | "flake8" | "ty" => RunnerKind::PythonCheck,
+        _ => RunnerKind::Generic,
+    }
+}
+
 fn classify_python_dash_m(args: &[OsString]) -> RunnerKind {
     let mut i = 0usize;
     while i < args.len() {
         let Some(s) = args[i].to_str() else { break };
         if s == "-m" {
-            if let Some(m) = args.get(i + 1).and_then(|x| x.to_str()) {
-                return match m {
-                    "pytest" => RunnerKind::Pytest,
-                    "unittest" => RunnerKind::Unittest,
-                    "ruff" | "mypy" | "pyright" | "flake8" | "ty" => RunnerKind::PythonCheck,
-                    _ => RunnerKind::Generic,
-                };
-            }
-            break;
+            return args
+                .get(i + 1)
+                .and_then(|x| x.to_str())
+                .map_or(RunnerKind::Generic, py_mod_to_kind);
         }
-        if let Some(m) = s.strip_prefix("-m")
-            && !m.is_empty()
-        {
-            return match m {
-                "pytest" => RunnerKind::Pytest,
-                "unittest" => RunnerKind::Unittest,
-                "ruff" | "mypy" | "pyright" | "flake8" | "ty" => RunnerKind::PythonCheck,
-                _ => RunnerKind::Generic,
-            };
+        if let Some(m) = s.strip_prefix("-m").filter(|m| !m.is_empty()) {
+            return py_mod_to_kind(m);
         }
         if matches!(s, "-X" | "-W" | "--check-hash-based-pycs") {
             i += 2;
-            continue;
-        }
-        if s.starts_with('-') && s != "-" && s != "-c" {
+        } else if s.starts_with('-') && s != "-" && s != "-c" {
             i += 1;
-            continue;
+        } else {
+            break;
         }
-        break;
     }
     RunnerKind::Generic
 }
@@ -419,34 +353,26 @@ fn classify_go(args: &[OsString]) -> RunnerKind {
         let Some(s) = args[i].to_str() else { break };
         if s == "-C" {
             i += 2;
-            continue;
-        }
-        if s.starts_with("-C=") || s.starts_with('-') {
+        } else if s.starts_with('-') {
             i += 1;
-            continue;
+        } else {
+            return match s {
+                "test" => RunnerKind::GoTest,
+                "vet" | "build" => RunnerKind::GoCheck,
+                _ => RunnerKind::Generic,
+            };
         }
-        return match s {
-            "test" => RunnerKind::GoTest,
-            "vet" | "build" => RunnerKind::GoCheck,
-            _ => RunnerKind::Generic,
-        };
     }
     RunnerKind::Generic
 }
 
 #[inline]
 pub(crate) fn is_raw_bypass_env() -> bool {
-    for k in ["ZTEST_PASSTHROUGH", "ZTEST_RAW", "ZTEST_BYPASS"] {
-        if env::var_os(k).is_some_and(|v| v == "1" || v == "true") {
-            return true;
-        }
-    }
-    false
+    ["ZTEST_PASSTHROUGH", "ZTEST_RAW", "ZTEST_BYPASS"]
+        .into_iter()
+        .any(|k| env::var_os(k).is_some_and(|v| v == "1" || v == "true"))
 }
 
-/// Returns `true` when the invocation MUST bypass distillation (`exec` passthrough):
-/// interactive TTY without `ZTEST_FORCE_DISTILL=1`, `ZTEST_PASSTHROUGH`/`ZTEST_RAW`/`ZTEST_BYPASS`,
-/// or machine/interactive/watch flags.
 pub(crate) fn should_passthrough(
     tool_name: &str,
     args: &[OsString],
@@ -457,48 +383,88 @@ pub(crate) fn should_passthrough(
         return true;
     }
     let force_distill = env::var_os("ZTEST_FORCE_DISTILL").is_some_and(|v| v == "1" || v == "true");
-    if stdout_is_tty && stdin_is_tty && !force_distill {
-        return true;
-    }
-    if has_machine_or_interactive_flag(tool_name, args) {
+    if (stdout_is_tty && stdin_is_tty && !force_distill)
+        || has_machine_or_interactive_flag(tool_name, args)
+    {
         return true;
     }
     let base = tool_basename(tool_name);
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
     let mut lb = [0u8; 32];
     match lower_ascii_stack(eff_tool, &mut lb) {
-        "cargo" => {
-            let kind = classify_cargo(eff_args);
-            if matches!(kind, RunnerKind::Generic) {
+        "cargo" => match classify_cargo(eff_args) {
+            RunnerKind::Generic => return true,
+            RunnerKind::CargoNextest
+                if !matches!(
+                    eff_args.iter().filter_map(|a| a.to_str()).nth(1),
+                    Some("run" | "r")
+                ) =>
+            {
                 return true;
             }
-            if kind == RunnerKind::CargoNextest {
-                let sub = eff_args.iter().filter_map(|a| a.to_str()).nth(1).unwrap_or("");
-                if !matches!(sub, "run" | "r") {
-                    return true;
-                }
-            }
-        }
+            _ => {}
+        },
+        "npx" | "pnpx" | "bunx" if has_npx_shell_call(eff_args) => return true,
         "cargo-nextest" | "nextest" => {
             let sub = eff_args
                 .iter()
                 .filter_map(|a| a.to_str())
-                .find(|s| !s.starts_with('-') && *s != "nextest")
-                .unwrap_or("");
-            if !matches!(sub, "run" | "r") {
+                .find(|s| !s.starts_with('-') && *s != "nextest");
+            if !matches!(sub, Some("run" | "r")) {
                 return true;
             }
         }
-        "go" if matches!(classify_go(eff_args), RunnerKind::Generic) => return true,
-        s if is_python_exe(s)
-            && matches!(classify_python_dash_m(eff_args), RunnerKind::Generic) =>
-        {
+        "go" if classify_go(eff_args) == RunnerKind::Generic => return true,
+        s if is_python_exe(s) && classify_python_dash_m(eff_args) == RunnerKind::Generic => {
             return true;
         }
         _ => {}
     }
     false
 }
+
+const EXACT_MACHINE_FLAGS: &[&str] = &[
+    "-h",
+    "--help",
+    "-V",
+    "--version",
+    "version",
+    "help",
+    "--json",
+    "-json",
+    "--watch",
+    "--watchAll",
+    "--ui",
+    "--inspect",
+    "--inspect-brk",
+    "--pdb",
+    "--trace",
+    "--collect-only",
+    "--co",
+    "--setup-only",
+    "--setup-show",
+    "--fixtures",
+    "--markers",
+    "--nocapture",
+    "--list",
+    "--listTests",
+    "--show-capture=all",
+    "--capture=no",
+    "--capture=tee-sys",
+    "--message-format=json",
+    "--message-format=json-diagnostic-rendered-ansi",
+    "--output-format=json",
+    "--output-format=github",
+    "--output-format=sarif",
+    "--output-format=gitlab",
+    "--output-format=junit",
+    "--format=json",
+    "--format=github",
+    "--format=sarif",
+    "--format=junit",
+    "--lsp",
+    "--stdin",
+];
 
 pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]) -> bool {
     let base = tool_basename(tool_name);
@@ -507,7 +473,6 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
     let eff_tool = lower_ascii_stack(raw_eff_tool, &mut lb);
     let is_pytest = matches!(eff_tool, "pytest" | "py.test")
         || (is_python_exe(eff_tool) && classify_python_dash_m(eff_args) == RunnerKind::Pytest);
-
     let is_checker_tool = matches!(
         eff_tool,
         "ruff"
@@ -521,15 +486,12 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
             | "eslint"
             | "sqruff"
     );
-    // LSP / daemon subcommands (`ruff server`, `ty server`) must ALWAYS passthrough!
+
     if is_checker_tool
         && matches!(eff_args.first().and_then(|a| a.to_str()), Some("server" | "lsp" | "daemon"))
     {
         return true;
     }
-
-    // Bare `vitest` (without `run`/`typecheck` subcommand and without `CI=1`/`true`) defaults to
-    // interactive watch mode -> passthrough untouched (`tests/passthrough_parity.rs:44`)!
     if eff_tool == "vitest" {
         let ci_set = env::var_os("CI").is_some_and(|v| v == "1" || v == "true");
         let first_pos = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
@@ -542,119 +504,60 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
     let pre_dd = &eff_args[..dd_pos.unwrap_or(eff_args.len())];
     let post_dd = dd_pos.map_or(&[][..], |p| &eff_args[p + 1..]);
 
-    let mut i = 0;
-    while i < pre_dd.len() {
-        let Some(s) = pre_dd[i].to_str() else {
-            i += 1;
-            continue;
-        };
-        if matches!(
-            s,
-            "-h" | "--help"
-                | "-V"
-                | "--version"
-                | "version"
-                | "help"
-                | "--json"
-                | "-json"
-                | "--watch"
-                | "--watchAll"
-                | "--ui"
-                | "--inspect"
-                | "--inspect-brk"
-                | "--pdb"
-                | "--trace"
-                | "--collect-only"
-                | "--co"
-                | "--setup-only"
-                | "--setup-show"
-                | "--fixtures"
-                | "--markers"
-                | "--nocapture"
-                | "--list"
-                | "--listTests"
-                | "--show-capture=all"
-                | "--capture=no"
-                | "--capture=tee-sys"
-                | "--message-format=json"
-                | "--message-format=json-diagnostic-rendered-ansi"
-                | "--output-format=json"
-                | "--output-format=github"
-                | "--output-format=sarif"
-                | "--output-format=gitlab"
-                | "--output-format=junit"
-                | "--format=json"
-                | "--format=github"
-                | "--format=sarif"
-                | "--format=junit"
-        ) {
-            return true;
-        }
-        if is_pytest && s == "-s" {
-            return true;
-        }
-        if is_pytest
-            && s.starts_with('-')
-            && !s.starts_with("--")
-            && s.len() > 2
-            && !matches!(s.as_bytes()[1], b'r' | b'W' | b'o' | b'k' | b'm' | b'c' | b'p' | b'n')
-            && s[1..].bytes().all(|b| b.is_ascii_alphabetic())
-            && s[1..].contains('s')
-        {
-            return true;
-        }
-        if s.starts_with("--reporter=json")
-            || s.starts_with("--reporter=junit")
-            || s.starts_with("--reporter=tap")
-            || s.starts_with("--reporter=hanging-process")
-            || s.starts_with("--junit")
-            || s.starts_with("--json=")
-            || s.starts_with("-json=")
-            || s == "--lsp"
-            || s == "--stdin"
-            || s.starts_with("--stdin-filename")
+    for (i, arg) in pre_dd.iter().enumerate() {
+        let Some(s) = arg.to_str() else { continue };
+        if EXACT_MACHINE_FLAGS.contains(&s)
+            || (is_pytest && s == "-s")
+            || (is_pytest
+                && s.starts_with('-')
+                && !s.starts_with("--")
+                && s.len() > 2
+                && !matches!(
+                    s.as_bytes()[1],
+                    b'r' | b'W' | b'o' | b'k' | b'm' | b'c' | b'p' | b'n'
+                )
+                && s[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                && s[1..].contains('s'))
+            || [
+                "--reporter=json",
+                "--reporter=junit",
+                "--reporter=tap",
+                "--reporter=hanging-process",
+                "--junit",
+                "--json=",
+                "-json=",
+                "--stdin-filename",
+            ]
+            .iter()
+            .any(|p| s.starts_with(p))
             || (is_checker_tool && s == "-")
+            || (matches!(eff_tool, "vitest" | "jest") && s == "-w")
         {
             return true;
         }
         if matches!(s, "--message-format" | "--output-format" | "--format" | "--reporter")
-            && let Some(nxt) = pre_dd.get(i + 1).and_then(|x| x.to_str())
-            && (nxt.contains("json")
-                || nxt.contains("sarif")
-                || nxt.contains("junit")
-                || nxt.contains("tap")
-                || nxt.contains("github"))
+            && pre_dd.get(i + 1).and_then(|x| x.to_str()).is_some_and(|nxt| {
+                ["json", "sarif", "junit", "tap", "github"].iter().any(|k| nxt.contains(k))
+            })
         {
             return true;
         }
-        if s == "--watch" || (matches!(eff_tool, "vitest" | "jest") && s == "-w") {
-            return true;
-        }
-        i += 1;
     }
 
-    let mut j = 0;
-    while j < post_dd.len() {
-        if let Some(s) = post_dd[j].to_str() {
-            if matches!(
-                s,
-                "--nocapture" | "--list" | "--format=json" | "--format=terse" | "--format=junit"
-            ) {
-                return true;
-            }
-            if s == "--format"
-                && let Some(nxt) = post_dd.get(j + 1).and_then(|x| x.to_str())
-                && matches!(nxt, "json" | "terse" | "junit")
-            {
-                return true;
-            }
+    for (j, arg) in post_dd.iter().enumerate() {
+        let Some(s) = arg.to_str() else { continue };
+        let next = post_dd.get(j + 1).and_then(|x| x.to_str());
+        if matches!(
+            s,
+            "--nocapture" | "--list" | "--format=json" | "--format=terse" | "--format=junit"
+        ) || (s == "--format" && matches!(next, Some("json" | "terse" | "junit")))
+        {
+            return true;
         }
-        j += 1;
     }
     false
 }
 
-/// Injects safe non-interactive flags when running headless (`jest` -> `--watchAll=false`).
 pub(crate) fn prepare_distilled_args(
     _tool_name: &str,
     args: &[OsString],
@@ -681,17 +584,15 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
                 args.get(idx + 1).ok_or_else(|| format!("missing directory path after `{tok}`"))?;
             cwd = Some(PathBuf::from(dir));
             idx += 2;
-            continue;
-        }
-        if let Some(dir) = tok.strip_prefix("--cwd=") {
+        } else if let Some(dir) = tok.strip_prefix("--cwd=") {
             if dir.is_empty() {
                 return Err("empty directory in `--cwd=`".to_string());
             }
             cwd = Some(PathBuf::from(dir));
             idx += 1;
-            continue;
+        } else {
+            break;
         }
-        break;
     }
 
     let rem = &args[idx..];
@@ -708,26 +609,25 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
         "t" | "test" => Action::SmartTest { passthrough_args: rest.to_vec() },
         "f" | "failed" => Action::Failed { passthrough_args: rest.to_vec() },
         "c" | "check" => {
-            let mut fix = false;
-            let mut paths = Vec::new();
-            let mut after_dd = false;
+            let (mut fix, mut paths, mut after_dd) = (false, Vec::new(), false);
             for a in rest {
                 if !after_dd && let Some(s) = a.to_str() {
-                    if s == "--" {
-                        after_dd = true;
-                        continue;
-                    }
-                    if s == "--fix" {
-                        fix = true;
-                        continue;
-                    }
-                    if s == "-h" || s == "--help" {
-                        return Ok(ParsedCli { cwd, action: Action::Help });
-                    }
-                    if s.starts_with('-') {
-                        return Err(format!(
-                            "unknown flag `{s}` for `ztest check` (supported: `--fix` or `<PATH>...`)"
-                        ));
+                    match s {
+                        "--" => {
+                            after_dd = true;
+                            continue;
+                        }
+                        "--fix" => {
+                            fix = true;
+                            continue;
+                        }
+                        "-h" | "--help" => return Ok(ParsedCli { cwd, action: Action::Help }),
+                        _ if s.starts_with('-') => {
+                            return Err(format!(
+                                "unknown flag `{s}` for `ztest check` (supported: `--fix` or `<PATH>...`)"
+                            ));
+                        }
+                        _ => {}
                     }
                 }
                 paths.push(PathBuf::from(a));
@@ -749,11 +649,40 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
                 .ok_or_else(|| "usage: ztest -- <COMMAND> [ARGS...]".to_string())?;
             Action::RunExplicit { cmd, args: rest[1..].to_vec() }
         }
+        "update" | "--update" | "self-update" | "--self-update" => {
+            let (mut check, mut force, mut quiet_auto) = (false, false, false);
+            for a in rest {
+                match a.to_str().unwrap_or("") {
+                    "--check" | "-c" => check = true,
+                    "--force" | "-f" => force = true,
+                    "--quiet-auto" => quiet_auto = true,
+                    "-h" | "--help" => return Ok(ParsedCli { cwd, action: Action::Help }),
+                    other => return Err(format!("unknown `update` flag `{other}`")),
+                }
+            }
+            Action::Update { check, force, quiet_auto }
+        }
+        "auto-update" | "--auto-update" => {
+            if rest.len() > 1 {
+                return Err("usage: ztest auto-update [on|off|status]".to_string());
+            }
+            let mode = match rest.first().and_then(|s| s.to_str()) {
+                None | Some("status" | "--status") => AutoUpdateMode::Status,
+                Some("on" | "enable" | "--enable" | "true" | "1") => AutoUpdateMode::Enable,
+                Some("off" | "disable" | "--disable" | "false" | "0") => AutoUpdateMode::Disable,
+                Some("-h" | "--help") => return Ok(ParsedCli { cwd, action: Action::Help }),
+                Some(other) => {
+                    return Err(format!(
+                        "unknown `auto-update` mode `{other}` (expected `on`, `off`, or `status`)"
+                    ));
+                }
+            };
+            Action::AutoUpdate { mode }
+        }
         "log" | "logs" => parse_log_args(rest)?,
         "--verify" | "verify" => Action::Verify { cmd_and_args: rest.to_vec() },
         "--stats" | "stats" => {
-            let mut json = false;
-            let mut cmd_override: Option<StatsCmd> = None;
+            let (mut json, mut cmd_override) = (false, None);
             for a in rest {
                 match a.to_str().unwrap_or("") {
                     "--json" => json = true,
@@ -767,9 +696,7 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
             Action::Stats(cmd_override.unwrap_or(StatsCmd::Show { json }))
         }
         "--cache" | "cache" => {
-            let mut gc = false;
-            let mut clear = false;
-            let mut json = false;
+            let (mut gc, mut clear, mut json) = (false, false, false);
             for a in rest {
                 match a.to_str().unwrap_or("") {
                     "--gc" | "gc" => gc = true,
@@ -782,9 +709,7 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
             Action::Cache { gc, clear, json }
         }
         "--audit-agents" | "audit-agents" => {
-            let mut fix = false;
-            let mut shims = false;
-            let mut cargo_shim = false;
+            let (mut fix, mut shims, mut cargo_shim) = (false, false, false);
             for a in rest {
                 match a.to_str().unwrap_or("") {
                     "--fix" => fix = true,
@@ -800,10 +725,8 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
             Action::AuditAgents { fix, shims, cargo_shim }
         }
         "--agents" | "agents" => {
-            let mut print = false;
-            let mut check = false;
-            let mut uninstall = false;
-            let mut targets = Vec::new();
+            let (mut print, mut check, mut uninstall, mut targets) =
+                (false, false, false, Vec::new());
             for a in rest {
                 match a.to_str().unwrap_or("") {
                     "--print" => print = true,
@@ -825,14 +748,10 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
             Action::UninstallWrappers { dir }
         }
         "--doctor" | "doctor" => {
-            let json = rest.iter().any(|a| a.to_str() == Some("--json"));
-            Action::Doctor { json }
+            Action::Doctor { json: rest.iter().any(|a| a.to_str() == Some("--json")) }
         }
         "--bench" | "bench" => {
-            let mut json = false;
-            let mut size_mib = 100usize;
-            let mut repo_dir: Option<PathBuf> = None;
-            let mut i = 0;
+            let (mut json, mut size_mib, mut repo_dir, mut i) = (false, 100usize, None, 0);
             while i < rest.len() {
                 match rest[i].to_str().unwrap_or("") {
                     "--json" => json = true,
@@ -873,11 +792,7 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
 }
 
 fn parse_log_args(rest: &[OsString]) -> Result<Action, String> {
-    let mut selector: Option<String> = None;
-    let mut grep: Option<String> = None;
-    let mut lines: Option<LineSpec> = None;
-    let mut path_only = false;
-    let mut i = 0;
+    let (mut selector, mut grep, mut lines, mut path_only, mut i) = (None, None, None, false, 0);
     while i < rest.len() {
         match rest[i].to_str().unwrap_or("") {
             "--path" => path_only = true,
@@ -931,16 +846,14 @@ fn parse_log_args(rest: &[OsString]) -> Result<Action, String> {
 }
 
 fn parse_wrapper_args(rest: &[OsString]) -> Result<(Option<PathBuf>, Vec<String>), String> {
-    let mut dir: Option<PathBuf> = None;
-    let mut tools = Vec::new();
-    let mut i = 0;
+    let (mut dir, mut tools, mut i) = (None, Vec::new(), 0);
     while i < rest.len() {
         match rest[i].to_str().unwrap_or("") {
             "--dir" => {
                 i += 1;
-                let p =
-                    rest.get(i).ok_or_else(|| "expected directory after `--dir`".to_string())?;
-                dir = Some(PathBuf::from(p));
+                dir = Some(PathBuf::from(
+                    rest.get(i).ok_or_else(|| "expected directory after `--dir`".to_string())?,
+                ));
             }
             s if !s.starts_with('-') => tools.push(s.to_string()),
             other => return Err(format!("unknown wrapper option `{other}`")),
@@ -967,6 +880,8 @@ USAGE:\n\
   ztest [-C <DIR>] run <CMD> [ARGS...] Run any test/build command with streaming distillation & guardrails\n\
   ztest [-C <DIR>] log [ID|latest] [--path] [--grep PAT] [--lines N|START:END]\n\
                                        Inspect byte-exact raw output from ~/.cache/ztest/runs/\n\
+  ztest update [--check] [--force]     Self-update binary & shims from GitHub Releases (SHA-256 verified)\n\
+  ztest auto-update [on|off|status]    Configure periodic background auto-updates (on by default)\n\
   ztest --verify [CMD ARGS...]         Prove 0 lost failure/location lines & exit-code parity\n\
   ztest --stats [--json|--enable|--disable|--reset]\n\
                                        Opt-in token/byte/coalesce/cache savings ledger (off by default)\n\

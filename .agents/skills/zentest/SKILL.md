@@ -1,6 +1,6 @@
 ---
 name: zentest
-description: Use ZenTest (ztest) across Linux, macOS, Windows, and BSDs for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), instant failure reruns (ztest failed), zero-subprocess warm cross-worktree lint/typecheck gates (ztest check), swarm slot throttling, and raw log inspection (ztest log).
+description: Use ZenTest (ztest) across Linux, macOS, Windows, and BSDs for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), instant failure reruns (ztest failed), zero-subprocess warm cross-worktree lint/typecheck gates (ztest check), swarm slot throttling, raw log inspection (ztest log), and SHA-256-checked GitHub Releases self-update (ztest update, ztest auto-update).
 ---
 
 # ZenTest (`ztest`) Agent Guide
@@ -17,7 +17,7 @@ description: Use ZenTest (ztest) across Linux, macOS, Windows, and BSDs for loss
   ```bash
   ztest failed
   ```
-- Run parallel incremental lint and typecheck (`cargo clippy`/`check`, `ruff` + `ty`, `oxlint` + `tsc`, `sqruff`, `go vet`) using cross-worktree content-addressed stamps (`~0.3–0.5 ms` warm hit with zero child processes):
+- Run parallel incremental lint and typecheck (`cargo clippy`/`check`, `ruff` + `ty`, `oxlint` + `tsc`, `sqruff`, `go vet`) using cross-worktree content-addressed stamps (warm hit under 1 ms with zero child processes):
   ```bash
   ztest check
   ```
@@ -32,3 +32,11 @@ description: Use ZenTest (ztest) across Linux, macOS, Windows, and BSDs for loss
   ztest log <run_id> --grep AssertionError
   ztest --stats
   ```
+- Update a standalone install from GitHub Releases. `ztest update` checks the archive against `SHA256SUMS`, then atomically swaps the `ztest` binary and copied shims. `--check` only reports. `--force` swaps even when the version already matches. Background checks are on by default, at most once every 24 hours, and do not block the command in front of them:
+  ```bash
+  ztest update --check
+  ztest update
+  ztest auto-update status
+  ztest auto-update off
+  ```
+  Skip the background check with `ZTEST_NO_AUTO_UPDATE=1` or `ztest auto-update off`. Installers record the same opt-out with `--no-auto-update` (`install.sh`) or `-NoAutoUpdate` (`install.ps1`).

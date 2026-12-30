@@ -24,6 +24,7 @@ MODE="install"
 WIRE_SHIMS=0
 WIRE_CARGO=0
 FROM_SOURCE=""
+AUTO_UPDATE=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,6 +43,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --bin-only)
       WIRE_SHIMS=0
+      shift
+      ;;
+    --no-auto-update)
+      AUTO_UPDATE=0
       shift
       ;;
     --from-source)
@@ -64,6 +69,7 @@ Usage:
   install.sh                    Install ztest + agent skills (shims opt-in)
   install.sh --auto             Install ztest + agent skills + loop-safe runner shims
   install.sh --from-source DIR  Build & install from local source checkout
+  install.sh --no-auto-update   Install with background auto-updates turned off
   install.sh --uninstall        Restore any .bak-pre-ztest shims and remove ztest
 EOF
       exit 0
@@ -188,6 +194,14 @@ STAGE_DST="$(TMPDIR="$INSTALL_DIR" mktemp "$INSTALL_DIR/.ztest.stage.XXXXXX")"
 cp -f "$STAGE_BIN" "$STAGE_DST"
 chmod 0755 "$STAGE_DST"
 mv -f "$STAGE_DST" "$INSTALL_DIR/ztest"
+
+# Written before the first `ztest` run below, which could otherwise start a background update.
+if [[ "$AUTO_UPDATE" -eq 0 ]]; then
+  ZTEST_CONFIG="${XDG_CONFIG_HOME:-$AGENT_HOME/.config}/ztest"
+  mkdir -p "$ZTEST_CONFIG"
+  printf 'off\n' > "$ZTEST_CONFIG/autoupdate"
+  echo "Background auto-updates are off ($ZTEST_CONFIG/autoupdate)"
+fi
 
 AUDIT_ARGS=(--audit-agents --fix)
 if [[ "$WIRE_SHIMS" -eq 1 ]]; then

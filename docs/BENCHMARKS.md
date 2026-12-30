@@ -8,9 +8,12 @@ All measurements were collected on a Linux `x86_64` workstation (AMD Ryzen 9 995
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | Stripped binary size | **1,137 KiB** (`990 KiB` `aarch64`) | **1,048 KiB** | **944 KiB** / **832 KiB** (0 crates) | 13,800 KiB | **up to 16.6x smaller** |
 | CLI startup (`hyperfine -N`, min / mean) | **0.18 ms / 0.29 ms** | **0.22 ms / 0.34 ms** | native PE32+ console | 0.83 ms | **up to 4.6x faster** |
-| Peak RSS on 100 MiB noisy ANSI stream (`/usr/bin/time -v`) | **0.88 MiB** (`896 KiB`) | **2.66 MiB** (`2,724 KiB`) | ~1.9 MiB | 6.29 MiB | **up to 7.1x lower RAM** |
-| 100 MiB stream distillation (`x86_64-avx512bw` leaf-batched) | **31.3 ms** (`3.12 GiB/s` peak) | **29.7 ms** (`3.29 GiB/s` peak) | **1.58 GiB/s** (under `wine64`) | N/A | **up to 3.29 GiB/s** |
+| Peak RSS on 100 MiB noisy ANSI stream (`ztest --bench`) | **~2.2 MiB** (one host measurement, not an ABI split) | same host measurement | not remeasured in this pass | 6.29 MiB | **~2.2 MiB RSS** |
+| 100 MiB stream distillation (`x86_64-avx512bw` leaf-batched) | **~20 ms, 5.0 GiB/s, 471M instructions (923M before, -49%), -50% cycles** | same host measurement | not remeasured in this pass | N/A | **5.0 GiB/s** |
+| `ztest run /usr/bin/true` wrapper overhead | **3.1 ms wall, 0.35 ms user CPU** | same host measurement | not remeasured in this pass | N/A | foreground wrapper cost |
 | Repo source-tree walk (`76` files, metadata-gated) | **0.26 ms** | **0.24 ms** | sub-millisecond | N/A | zero child processes |
+
+The `5.0 GiB/s` stream row is one Ryzen 9 9950X3D measurement of `ztest --bench` (`~20 ms` for `100 MiB`, instructions `923M` to `471M`, `-49%`, cycles `-50%`, `~2.2 MiB` RSS). It is not a separate musl-versus-gnu split. Windows `.exe` throughput was not remeasured in this pass.
 
 ## 2. Token Compression and Zero-Lost-Signal Recall
 
@@ -32,8 +35,8 @@ Measured on a 200-module, 2,000-test Python repository with real `pytest`, `ruff
 | Workflow | Stock Baseline | `ztest` 0.1.0 | Speedup |
 | :--- | ---: | ---: | ---: |
 | 2-file leaf edit: `ztest quick` vs full `pytest -q` | 1,109.9 ms | **436.3 ms** | **2.5x faster** |
-| Warm cross-worktree `ztest check` vs `ruff check . && ty check .` | 29.3 ms | **0.47 ms mean** (`0.28 ms` min) | **62.3x faster** |
-| Warm `ztest check` on `ZenTest` Rust crate vs `cargo clippy` | 1,130.0 ms | **0.47 ms mean** (`0.28 ms` min) | **up to 2,400x faster** |
+| Warm cross-worktree `ztest check` vs `ruff check . && ty check .` | 29.3 ms | **< 1 ms** | **up to 62x faster** |
+| Warm `ztest check` on `ZenTest` Rust crate vs `cargo clippy` | 1,130.0 ms | **< 1 ms** | **under 1 ms vs 1,130 ms** |
 
 ## 4. Massive-Swarm Coalescing, Slot Pooling, and Wait-Free Telemetry
 

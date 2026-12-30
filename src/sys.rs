@@ -1,6 +1,6 @@
 //! Cross-platform OS primitives, private `0600`/`0700` cache file operations,
-//! user cache directory resolution (strictly refusing `/tmp` ramdisks), Windows/Unix file IDs,
-//! bounded non-hanging locks, and endian helpers.
+//! user cache/config directory resolution (strictly refusing `/tmp` ramdisks), Windows/Unix file IDs,
+//! bounded non-hanging locks, OS CSPRNG, and endian helpers.
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -24,8 +24,9 @@ static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
 static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(unix)]
 static CACHED_EUID: AtomicU32 = AtomicU32::new(u32::MAX);
-static CACHED_SETID: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = normal, 2 = elevated
-static STDOUT_KIND: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = other, 2 = pipe, 3 = socket
+static CACHED_SETID: AtomicU8 = AtomicU8::new(0);
+static STDOUT_KIND: AtomicU8 = AtomicU8::new(0);
+static STDIN_PIPED: AtomicU8 = AtomicU8::new(0);
 #[cfg(unix)]
 static FILE_SIZE_SIG_SET: AtomicBool = AtomicBool::new(false);
 static VALIDATED_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -47,22 +48,18 @@ pub(crate) fn euid() -> u32 {
     v
 }
 
-/// True when running setuid, setgid, `issetugid`, or `AT_SECURE` (untrusted caller environment).
 #[inline]
-pub(crate) fn is_elevated_setid() -> bool {
+fn is_elevated_setid() -> bool {
     let cached = CACHED_SETID.load(Ordering::Relaxed);
     if cached != 0 {
         return cached == 2;
     }
-    let elevated = {
+    #[cfg(unix)]
+    let elevated = unsafe {
+        let eu = euid();
+        let base = libc::getuid() != eu || libc::getgid() != libc::getegid();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        unsafe {
-            let eu = libc::geteuid();
-            CACHED_EUID.store(eu, Ordering::Relaxed);
-            libc::getauxval(libc::AT_SECURE) != 0
-                || libc::getuid() != eu
-                || libc::getgid() != libc::getegid()
-        }
+        let extra = libc::getauxval(libc::AT_SECURE) != 0;
         #[cfg(any(
             target_os = "macos",
             target_os = "ios",
@@ -71,40 +68,27 @@ pub(crate) fn is_elevated_setid() -> bool {
             target_os = "netbsd",
             target_os = "dragonfly"
         ))]
-        unsafe {
-            let eu = libc::geteuid();
-            CACHED_EUID.store(eu, Ordering::Relaxed);
-            libc::issetugid() != 0 || libc::getuid() != eu || libc::getgid() != libc::getegid()
-        }
-        #[cfg(all(
-            unix,
-            not(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "openbsd",
-                target_os = "netbsd",
-                target_os = "dragonfly"
-            ))
-        ))]
-        unsafe {
-            let eu = libc::geteuid();
-            CACHED_EUID.store(eu, Ordering::Relaxed);
-            libc::getuid() != eu || libc::getgid() != libc::getegid()
-        }
-        #[cfg(not(unix))]
-        {
-            false
-        }
+        let extra = libc::issetugid() != 0;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        let extra = false;
+        base || extra
     };
+    #[cfg(not(unix))]
+    let elevated = false;
     CACHED_SETID.store(if elevated { 2 } else { 1 }, Ordering::Relaxed);
     elevated
 }
 
-/// Ignore `SIGXFSZ` during internal cache/log writes so small `ulimit -f` degrades cache writes cleanly.
-pub(crate) fn ignore_file_size_signal() {
+fn ignore_file_size_signal() {
     #[cfg(unix)]
     if !FILE_SIZE_SIG_SET.load(Ordering::Relaxed) {
         unsafe {
@@ -119,7 +103,6 @@ pub(crate) fn ignore_file_size_signal() {
     }
 }
 
-/// Async-signal-safe restore right before `exec`ing a passthrough tool.
 pub(crate) fn restore_file_size_signal() {
     #[cfg(unix)]
     if FILE_SIZE_SIG_SET.swap(false, Ordering::Relaxed) {
@@ -129,7 +112,6 @@ pub(crate) fn restore_file_size_signal() {
     }
 }
 
-/// SIMD-accelerated byte subslice search (fast on glibc, static `musl`, macOS, and Windows).
 #[inline]
 pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
@@ -154,99 +136,72 @@ pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Returns `2` if `STDOUT` is a FIFO/anonymous pipe, `3` if a socket, or `1` otherwise.
-/// Uses 64-bit-inode-safe `BorrowedFd::metadata` on Unix (safe on 32-bit `i686` with >2 GiB files/64-bit inodes).
+/// Returns `2` if `STDOUT` is a FIFO/pipe, `3` if a socket, or `1` otherwise.
 #[inline]
 pub(crate) fn stdout_pipe_or_socket_kind() -> u8 {
     let cached = STDOUT_KIND.load(Ordering::Relaxed);
     if cached != 0 {
         return cached;
     }
+    #[cfg(unix)]
     let kind = {
-        #[cfg(unix)]
-        {
-            use std::{mem::ManuallyDrop, os::unix::fs::FileTypeExt, os::unix::io::FromRawFd};
-            // SAFETY: `STDOUT_FILENO` (1) is borrowed solely for `fstat` and wrapped in `ManuallyDrop` so it is never closed.
-            let f = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
-            match f.metadata() {
-                Ok(m) => {
-                    let ft = m.file_type();
-                    if ft.is_fifo() {
-                        2
-                    } else if ft.is_socket() {
-                        3
-                    } else {
-                        1
-                    }
-                }
-                Err(_) => 1,
+        use std::{mem::ManuallyDrop, os::unix::fs::FileTypeExt, os::unix::io::FromRawFd};
+        let f = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDOUT_FILENO) });
+        f.metadata().map_or(1, |m| {
+            let ft = m.file_type();
+            if ft.is_fifo() {
+                2
+            } else if ft.is_socket() {
+                3
+            } else {
+                1
             }
-        }
-        #[cfg(windows)]
-        {
-            if win_std_handle_file_type(-11i32 as u32) == 3 { 2 } else { 1 }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            1
-        }
+        })
     };
+    #[cfg(windows)]
+    let kind = if win_std_handle_file_type(-11i32 as u32) == 3 { 2 } else { 1 };
     STDOUT_KIND.store(kind, Ordering::Relaxed);
     kind
 }
 
-/// Returns `true` when `STDIN` is a live pipe, socket, or non-empty regular file redirect
-/// (disabling singleflight coalescing so distinct stdin payloads never share cached results).
+/// Cached single-syscall check for whether `STDIN` carries piped/socket/non-empty file input.
+#[inline]
 pub(crate) fn stdin_is_piped_or_nonempty() -> bool {
-    #[cfg(unix)]
-    {
-        use std::io::IsTerminal;
-        use std::os::{fd::BorrowedFd, unix::fs::FileTypeExt};
-        if io::stdin().is_terminal() {
-            return false;
-        }
-        let bfd = unsafe { BorrowedFd::borrow_raw(libc::STDIN_FILENO) };
-        if let Ok(owned) = bfd.try_clone_to_owned() {
-            let f = fs::File::from(owned);
-            if let Ok(m) = f.metadata() {
-                let ft = m.file_type();
-                return ft.is_fifo() || ft.is_socket() || (ft.is_file() && m.len() > 0);
-            }
-        }
-        false
+    let cached = STDIN_PIPED.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
     }
+    #[cfg(unix)]
+    let piped = {
+        use std::{mem::ManuallyDrop, os::unix::fs::FileTypeExt, os::unix::io::FromRawFd};
+        let f = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDIN_FILENO) });
+        f.metadata().is_ok_and(|m| {
+            let ft = m.file_type();
+            ft.is_fifo() || ft.is_socket() || (ft.is_file() && m.len() > 0)
+        })
+    };
     #[cfg(windows)]
-    {
+    let piped = unsafe {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
-            fn GetFileType(h: *mut core::ffi::c_void) -> u32;
             fn GetFileSizeEx(h: *mut core::ffi::c_void, sz: *mut i64) -> i32;
         }
-        unsafe {
-            let h = GetStdHandle(-10i32 as u32);
-            if h.is_null() || h == (-1isize as *mut core::ffi::c_void) {
-                return false;
+        match win_std_handle_file_type(-10i32 as u32) {
+            3 => true,
+            1 => {
+                let mut sz = 0i64;
+                GetFileSizeEx(GetStdHandle(-10i32 as u32), &mut sz) != 0 && sz > 0
             }
-            match GetFileType(h) {
-                3 => true, // FILE_TYPE_PIPE
-                1 => {
-                    // FILE_TYPE_DISK (e.g. `< input.txt`; `NUL` is FILE_TYPE_CHAR = 2)
-                    let mut sz = 0i64;
-                    GetFileSizeEx(h, &mut sz) != 0 && sz > 0
-                }
-                _ => false,
-            }
+            _ => false,
         }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
-    }
+    };
+    STDIN_PIPED.store(if piped { 2 } else { 1 }, Ordering::Relaxed);
+    piped
 }
 
 #[cfg(windows)]
-pub(crate) fn win_std_handle_file_type(std_id: u32) -> u32 {
+fn win_std_handle_file_type(std_id: u32) -> u32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
@@ -258,8 +213,6 @@ pub(crate) fn win_std_handle_file_type(std_id: u32) -> u32 {
     }
 }
 
-/// Acquires an exclusive advisory lock with a strict wall-clock cap (`max_wait`) so wedged
-/// NFS/SMB mounts or Windows mandatory-lock contention can NEVER hang `ztest` indefinitely.
 pub(crate) fn try_lock_bounded(file: &File, max_wait: Duration) -> bool {
     if file.try_lock().is_ok() {
         return true;
@@ -276,8 +229,6 @@ pub(crate) fn try_lock_bounded(file: &File, max_wait: Duration) -> bool {
     false
 }
 
-/// Returns `true` when `file` lives on a local coherent filesystem safe for `MAP_SHARED` atomics
-/// (rejecting NFS, CIFS, SMB, FUSE, 9p, AFS, Ceph, and Windows UNC network shares).
 pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -285,23 +236,21 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
         let _ = path;
         unsafe {
             let mut sfs: libc::statfs = std::mem::zeroed();
-            if libc::fstatfs(file.as_raw_fd(), &mut sfs) != 0 {
-                return false;
-            }
-            let t = sfs.f_type as u64;
-            !matches!(
-                t,
-                0x6969       // NFS_SUPER_MAGIC
-                | 0x517b     // SMB_SUPER_MAGIC
-                | 0xfe534d42 // SMB2_MAGIC_NUMBER
-                | 0xff534d42 // CIFS_MAGIC_NUMBER
-                | 0x65735546 // FUSE_SUPER_MAGIC
-                | 0x65735543 // FUSE_CTL_SUPER_MAGIC
-                | 0x01021997 // V9FS_MAGIC (9p)
-                | 0x00c36400 // CEPH_SUPER_MAGIC
-                | 0x5346414f // AFS_SUPER_MAGIC
-                | 0x73757245 // CODA_SUPER_MAGIC
-            )
+            libc::fstatfs(file.as_raw_fd(), &mut sfs) == 0
+                && !matches!(
+                    // `f_type` is a signed 32-bit word on `i686`: widening directly would sign-extend.
+                    sfs.f_type as u32,
+                    0x6969
+                        | 0x517b
+                        | 0xfe534d42
+                        | 0xff534d42
+                        | 0x65735546
+                        | 0x65735543
+                        | 0x01021997
+                        | 0x00c36400
+                        | 0x5346414f
+                        | 0x73757245
+                )
         }
     }
     #[cfg(any(
@@ -323,23 +272,16 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
                 sfs.f_fstypename.as_ptr().cast::<u8>(),
                 sfs.f_fstypename.len(),
             );
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            let name = &raw[..end];
-            !(name.starts_with(b"nfs")
-                || name.starts_with(b"smb")
-                || name.starts_with(b"cifs")
-                || name.starts_with(b"afp")
-                || name.starts_with(b"fuse")
-                || name.starts_with(b"osxfuse")
-                || name.starts_with(b"macfuse")
-                || name.starts_with(b"webdav"))
+            let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+            !["nfs", "smb", "cifs", "afp", "fuse", "osxfuse", "macfuse", "webdav"]
+                .iter()
+                .any(|p| name.starts_with(p.as_bytes()))
         }
     }
     #[cfg(windows)]
     {
         let _ = file;
         let b = path.as_os_str().as_encoded_bytes();
-        // Reject `\\server\share` and `\\?\UNC\...` network shares; local drives (`C:\...`) are coherent.
         !(b.starts_with(b"\\\\") && !b.starts_with(b"\\\\?\\") || b.starts_with(b"\\\\?\\UNC\\"))
     }
     #[cfg(not(any(
@@ -355,6 +297,25 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
         let _ = (file, path);
         false
     }
+}
+
+#[cfg(unix)]
+fn validate_and_tighten_private_file(f: &File) -> io::Result<fs::Metadata> {
+    let m = f.metadata()?;
+    if !m.is_file() || m.uid() != euid() {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted cache file"));
+    }
+    let mode = m.permissions().mode();
+    if (mode & 0o022) != 0 || ((mode & 0o077) != 0 && m.nlink() > 1) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "unsafe group/world or hardlinked cache file permissions",
+        ));
+    }
+    if (mode & 0o777) != 0o600 && m.nlink() <= 1 {
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(m)
 }
 
 pub(crate) fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
@@ -374,22 +335,7 @@ pub(crate) fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
         Err(e) => return Err(e),
     };
     #[cfg(unix)]
-    {
-        let m = f.metadata()?;
-        if !m.is_file() || m.uid() != euid() {
-            return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted cache file"));
-        }
-        let mode = m.permissions().mode();
-        if (mode & 0o022) != 0 || ((mode & 0o077) != 0 && m.nlink() > 1) {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "unsafe group/world or hardlinked cache file permissions",
-            ));
-        }
-        if (mode & 0o777) != 0o600 && m.nlink() <= 1 {
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-    }
+    validate_and_tighten_private_file(&f)?;
     #[cfg(not(unix))]
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "non-regular cache file"));
@@ -410,25 +356,10 @@ pub(crate) fn open_private_ro_meta(path: &Path) -> Option<(File, fs::Metadata)> 
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     let f = opts.open(path).ok()?;
-    let m = f.metadata().ok().filter(|m| m.is_file())?;
     #[cfg(unix)]
-    {
-        if m.uid() != euid() {
-            return None;
-        }
-        let mode = m.permissions().mode();
-        if (mode & 0o022) != 0 {
-            return None;
-        }
-        if (mode & 0o077) != 0 {
-            if m.nlink() > 1 {
-                return None;
-            }
-            if f.set_permissions(fs::Permissions::from_mode(0o600)).is_err() {
-                return None;
-            }
-        }
-    }
+    let m = validate_and_tighten_private_file(&f).ok()?;
+    #[cfg(not(unix))]
+    let m = f.metadata().ok().filter(|m| m.is_file())?;
     Some((f, m))
 }
 
@@ -464,8 +395,6 @@ pub(crate) fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()
     }
     #[cfg(windows)]
     {
-        // Use `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` with short backoff on Windows sharing
-        // violations (error 5 / 32 / 33) so readers never observe a missing target file.
         for attempt in 0..6u8 {
             match fs::rename(staged, target) {
                 Ok(()) => return Ok(()),
@@ -502,9 +431,6 @@ pub(crate) fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()
 }
 
 pub(crate) fn atomic_write_private(target: &Path, tag: &str, payload: &[u8]) -> io::Result<()> {
-    if let Some(parent) = target.parent() {
-        ensure_private_dir_cached(parent)?;
-    }
     let (mut f, tmp) = open_private_temp(target, tag)?;
     let res = f.write_all(payload);
     drop(f);
@@ -515,28 +441,19 @@ pub(crate) fn atomic_write_private(target: &Path, tag: &str, payload: &[u8]) -> 
     res
 }
 
-/// Writes an ordinary user file (`0644` on Unix) atomically via a sibling temp file WITHOUT
-/// tightening existing parent directory permissions (`0755` -> `0700`) and refusing symlinks
-/// inside the user's home/target subtree (while allowing OS-level `/home -> /usr/home` on FreeBSD!).
 pub(crate) fn atomic_write_public_file(target: &Path, tag: &str, payload: &[u8]) -> io::Result<()> {
     let Some(parent) = target.parent() else {
         return Err(io::Error::new(ErrorKind::InvalidInput, "missing parent dir"));
     };
     let stop_root = user_home_dir();
     for anc in parent.ancestors() {
-        if anc.as_os_str().is_empty() {
-            break;
-        }
-        if stop_root.as_deref() == Some(anc) {
-            break;
-        }
-        // Stop before top-level `/home` or `/Users` system symlinks (e.g. FreeBSD `/home -> /usr/home`).
-        if anc.parent().is_some_and(|p| p.parent().is_none()) {
-            break;
-        }
-        if let Ok(m) = fs::symlink_metadata(anc)
-            && m.file_type().is_symlink()
+        if anc.as_os_str().is_empty()
+            || stop_root.as_deref() == Some(anc)
+            || anc.parent().is_some_and(|p| p.parent().is_none())
         {
+            break;
+        }
+        if fs::symlink_metadata(anc).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
                 "refusing symlinked parent directory",
@@ -544,13 +461,10 @@ pub(crate) fn atomic_write_public_file(target: &Path, tag: &str, payload: &[u8])
         }
     }
     fs::create_dir_all(parent)?;
-    let m = fs::symlink_metadata(parent)?;
-    if m.file_type().is_symlink() {
+    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "symlinked directory"));
     }
-    if let Ok(tm) = fs::symlink_metadata(target)
-        && tm.file_type().is_symlink()
-    {
+    if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::new(ErrorKind::PermissionDenied, "refusing symlinked target file"));
     }
     let (mut f, tmp) = open_private_temp(target, tag)?;
@@ -585,11 +499,6 @@ pub(crate) fn read_exact_at_file(file: &File, buf: &mut [u8], offset: u64) -> io
         }
         Ok(())
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (file, buf, offset);
-        Err(io::Error::new(ErrorKind::Unsupported, "unsupported platform"))
-    }
 }
 
 #[inline]
@@ -610,17 +519,11 @@ pub(crate) fn write_all_at_file(file: &File, buf: &[u8], offset: u64) -> io::Res
         }
         Ok(())
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (file, buf, offset);
-        Err(io::Error::new(ErrorKind::Unsupported, "unsupported platform"))
-    }
 }
 
 pub(crate) fn ensure_private_dir_cached(dir: &Path) -> io::Result<()> {
     if let Ok(g) = VALIDATED_DIRS.lock()
         && g.iter().any(|p| p == dir)
-        && dir.is_dir()
     {
         return Ok(());
     }
@@ -667,7 +570,21 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     env_path("HOME").or_else(|| env_path("USERPROFILE")).filter(|p| p.is_absolute())
 }
 
-pub(crate) fn is_ramdisk_prefix(p: &Path) -> bool {
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
+    if let Some(custom) = env_path("ZTEST_CONFIG_DIR").filter(|p| is_safe_cache_path(p)) {
+        return Some(custom);
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = env_path("APPDATA").filter(|p| p.is_absolute()) {
+        return Some(appdata.join("ztest"));
+    }
+    if let Some(xdg) = env_path("XDG_CONFIG_HOME").filter(|p| is_safe_cache_path(p)) {
+        return Some(xdg.join("ztest"));
+    }
+    Some(user_home_dir()?.join(".config").join("ztest"))
+}
+
+fn is_ramdisk_prefix(p: &Path) -> bool {
     ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run/shm"]
         .iter()
         .any(|x| p.starts_with(x))
@@ -728,9 +645,10 @@ fn resolved_cache_dirs() -> Option<&'static CacheDirs> {
         } else {
             #[cfg(windows)]
             if let Some(la) = env_path("LOCALAPPDATA").filter(|p| p.is_absolute()) {
-                let v1 = la.join("ztest").join("v1");
-                let runs = la.join("ztest").join("runs");
-                return Some(CacheDirs { base: la.join("ztest"), v1, runs });
+                let base = la.join("ztest");
+                let v1 = base.join("v1");
+                let runs = base.join("runs");
+                return Some(CacheDirs { base, v1, runs });
             }
             check_owner(user_home_dir().filter(|p| is_safe_cache_path(p))?.join(".cache/ztest"))?
         };
@@ -741,7 +659,6 @@ fn resolved_cache_dirs() -> Option<&'static CacheDirs> {
     .as_ref()
 }
 
-/// Zero-allocation static path references for hot cache/run lookups.
 #[inline]
 pub(crate) fn cache_base_dir_ref() -> Option<&'static Path> {
     resolved_cache_dirs().map(|d| d.base.as_path())
@@ -757,9 +674,6 @@ pub(crate) fn runs_dir_ref() -> Option<&'static Path> {
     resolved_cache_dirs().map(|d| d.runs.as_path())
 }
 
-/// Returns a unique `(volume_or_dev, file_index_or_ino)` pair for any file or directory
-/// (using `GetFileInformationByHandle` with `FILE_FLAG_BACKUP_SEMANTICS` on Windows so hardlinks
-/// and directory junctions are identified accurately without `len+mtime` collisions!).
 pub(crate) fn path_unique_id(path: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
@@ -767,17 +681,10 @@ pub(crate) fn path_unique_id(path: &Path) -> Option<(u64, u64)> {
         Some((m.dev(), m.ino()))
     }
     #[cfg(windows)]
-    {
-        win_path_file_id(path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = path;
-        None
-    }
+    win_path_file_id(path)
 }
 
-pub(crate) fn file_handle_unique_id(file: &File) -> Option<(u64, u64)> {
+fn file_handle_unique_id(file: &File) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let m = file.metadata().ok()?;
@@ -787,11 +694,6 @@ pub(crate) fn file_handle_unique_id(file: &File) -> Option<(u64, u64)> {
     {
         use std::os::windows::io::AsRawHandle;
         win_raw_handle_file_id(file.as_raw_handle())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        None
     }
 }
 
@@ -823,12 +725,7 @@ fn win_raw_handle_file_id(handle: *mut core::ffi::c_void) -> Option<(u64, u64)> 
             return None;
         }
         let idx = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
-        // `idx == 0` occurs on FAT32/exFAT/ReFS-128/SMB/Wine volumes that do not expose 64-bit
-        // file IDs; returning `None` prevents false `Some((vol, 0)) == Some((vol, 0))` collisions!
-        if idx == 0 {
-            return None;
-        }
-        Some((info.volume_serial_number as u64, idx))
+        (idx != 0).then_some((info.volume_serial_number as u64, idx))
     }
 }
 
@@ -851,14 +748,12 @@ fn win_path_file_id(path: &Path) -> Option<(u64, u64)> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     unsafe {
-        // `dwDesiredAccess = 0` queries attributes/ID without requiring read permission;
-        // `FILE_FLAG_BACKUP_SEMANTICS` (0x0200_0000) supports directories and junctions!
         let h = CreateFileW(
             wide.as_ptr(),
             0,
             0x0000_0001 | 0x0000_0002 | 0x0000_0004,
             std::ptr::null_mut(),
-            3, // OPEN_EXISTING
+            3,
             0x0200_0000,
             std::ptr::null_mut(),
         );
@@ -871,17 +766,13 @@ fn win_path_file_id(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-/// Verifies that an open `File` handle still refers to the current directory entry at `path`
-/// (split-brain-free lock identity check across both Unix inodes and Windows NTFS/ReFS file IDs).
 pub(crate) fn same_handle_and_path(file: &File, path: &Path) -> bool {
     if let (Some(hid), Some(pid)) = (file_handle_unique_id(file), path_unique_id(path)) {
         return hid == pid;
     }
     #[cfg(not(unix))]
-    {
-        if let (Ok(fm), Ok(pm)) = (file.metadata(), fs::metadata(path)) {
-            return fm.len() == pm.len() && fm.modified().ok() == pm.modified().ok();
-        }
+    if let (Ok(fm), Ok(pm)) = (file.metadata(), fs::metadata(path)) {
+        return fm.len() == pm.len() && fm.modified().ok() == pm.modified().ok();
     }
     false
 }
@@ -894,16 +785,12 @@ pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
         return ia == ib;
     }
     #[cfg(not(unix))]
-    {
-        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-            return ca == cb;
-        }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return ca == cb;
     }
     false
 }
 
-/// Strips Windows `\\?\` verbatim prefix for display or tools (`cmd.exe`) that reject verbatim paths,
-/// while leaving `\\?\UNC\server\share` converted cleanly to `\\server\share` ONLY when not used as `cmd.exe` cwd.
 #[cfg(windows)]
 pub(crate) fn strip_windows_verbatim(p: PathBuf) -> PathBuf {
     if let Some(s) = p.to_str() {
@@ -928,43 +815,41 @@ pub(crate) fn now_epoch_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64
 }
 
-/// Returns a per-call unique 64-bit random value seeded once per process from OS CSPRNG.
+/// Fills `buf` from the operating system CSPRNG (`getrandom` / `/dev/urandom` / `BCryptGenRandom`).
+pub(crate) fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) == buf.len() as isize
+            && buf.iter().any(|&b| b != 0)
+        {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        OpenOptions::new()
+            .read(true)
+            .open("/dev/urandom")
+            .is_ok_and(|mut u| u.read_exact(buf).is_ok() && buf.iter().any(|&b| b != 0))
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
+        }
+        let st =
+            unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, 2) };
+        st == 0 && buf.iter().any(|&b| b != 0)
+    }
+}
+
 pub(crate) fn os_csprng_u64() -> u64 {
     static SEED: OnceLock<u64> = OnceLock::new();
     let base = *SEED.get_or_init(|| {
         let mut b = [0u8; 8];
-        let ok = {
-            #[cfg(target_os = "linux")]
-            unsafe {
-                libc::getrandom(b.as_mut_ptr().cast(), 8, libc::GRND_NONBLOCK) == 8
-            }
-            #[cfg(all(unix, not(target_os = "linux")))]
-            {
-                use std::io::Read as _;
-                OpenOptions::new()
-                    .read(true)
-                    .open("/dev/urandom")
-                    .is_ok_and(|mut f| f.read_exact(&mut b).is_ok())
-            }
-            #[cfg(windows)]
-            {
-                #[link(name = "bcrypt")]
-                unsafe extern "system" {
-                    fn BCryptGenRandom(
-                        h: *mut core::ffi::c_void,
-                        p: *mut u8,
-                        n: u32,
-                        f: u32,
-                    ) -> i32;
-                }
-                unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), 8, 2) == 0 }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                false
-            }
-        };
-        if ok && b != [0u8; 8] {
+        if fill_os_random(&mut b) {
             u64::from_le_bytes(b)
         } else {
             monotonic_nanos() ^ ((std::process::id() as u64).rotate_left(32))
@@ -974,7 +859,6 @@ pub(crate) fn os_csprng_u64() -> u64 {
     crate::auth::mix64(base.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
 }
 
-/// Strictly monotonic nanosecond clock (`CLOCK_MONOTONIC` on Unix, `QueryPerformanceCounter` on Windows).
 #[inline]
 pub(crate) fn monotonic_nanos() -> u64 {
     #[cfg(unix)]
@@ -1008,27 +892,20 @@ pub(crate) fn monotonic_nanos() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
 }
 
-/// Returns available logical CPU parallelism (`1..=256`).
 #[inline]
 pub(crate) fn logical_cpu_cores() -> usize {
     static CORES: OnceLock<usize> = OnceLock::new();
     *CORES.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 256)))
 }
 
-/// Formats fixed-point `value / 100` (`2` decimal places) without pulling `core::fmt::float`
-/// (~40 KiB of Dragonbox tables) into the binary!
 #[inline]
 pub(crate) fn write_fixed_2dp(out: &mut String, hundredths: u64) {
     use std::fmt::Write as _;
-    let whole = hundredths / 100;
-    let frac = hundredths % 100;
-    let _ = write!(out, "{whole}.{frac:02}");
+    let _ = write!(out, "{}.{:02}", hundredths / 100, hundredths % 100);
 }
 
 #[inline]
 pub(crate) fn write_fixed_1dp(out: &mut String, tenths: u64) {
     use std::fmt::Write as _;
-    let whole = tenths / 10;
-    let frac = tenths % 10;
-    let _ = write!(out, "{whole}.{frac}");
+    let _ = write!(out, "{}.{}", tenths / 10, tenths % 10);
 }
