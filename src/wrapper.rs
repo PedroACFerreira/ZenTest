@@ -25,7 +25,7 @@ const MAX_WRAPPER_HOPS: usize = 6;
 const ZTEST_MARKER: &[u8; 16] = b"ZTEST_SELF7C3E9A";
 
 pub const DEFAULT_WRAPPER_TOOLS: &[&str] =
-    &["cargo", "cargo-nextest", "vitest", "jest", "go", "ruff", "ty", "oxlint"];
+    &["cargo", "cargo-nextest", "uv", "vitest", "jest", "go", "ruff", "ty", "oxlint"];
 
 struct SelfExeIdentity {
     canon: Option<PathBuf>,

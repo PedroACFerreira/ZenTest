@@ -11,6 +11,9 @@ enum PySection {
     ShortSummary,
 }
 
+const MAX_BUFFERED_PY_BLOCK_BYTES: usize = 256 * 1024;
+const MAX_ROOT_CAUSE_SIGS: usize = 64;
+
 pub(crate) struct PythonParser {
     kind: RunnerKind,
     section: PySection,
@@ -25,6 +28,15 @@ pub(crate) struct PythonParser {
     dot_passed: usize,
     dot_skipped: usize,
     fail_dot_lines: Vec<String>,
+    cur_block_header: Option<String>,
+    cur_block_name: String,
+    cur_block_lines: Vec<String>,
+    cur_block_bytes: usize,
+    cur_block_has_captured: bool,
+    cur_block_nested: bool,
+    cur_block_overflowed: bool,
+    /// `(hash, loc_line, joined_e_lines, first_test_name)`
+    seen_root_causes: Vec<(u64, String, String, String)>,
 }
 
 impl PythonParser {
@@ -41,7 +53,85 @@ impl PythonParser {
             dot_passed: 0,
             dot_skipped: 0,
             fail_dot_lines: Vec::new(),
+            cur_block_header: None,
+            cur_block_name: String::new(),
+            cur_block_lines: Vec::new(),
+            cur_block_bytes: 0,
+            cur_block_has_captured: false,
+            cur_block_nested: false,
+            cur_block_overflowed: false,
+            seen_root_causes: Vec::new(),
         }
+    }
+
+    fn push_cur_block_or_diag(&mut self, line: &str, acc: &mut DistillAccumulator) {
+        if self.cur_block_header.is_some() && !self.cur_block_overflowed {
+            if self.cur_block_bytes + line.len() <= MAX_BUFFERED_PY_BLOCK_BYTES {
+                self.cur_block_bytes += line.len() + 1;
+                self.cur_block_lines.push(line.to_string());
+                return;
+            }
+            self.cur_block_overflowed = true;
+            if let Some(ref hdr) = self.cur_block_header {
+                acc.push_diag(hdr);
+            }
+            for l in self.cur_block_lines.drain(..) {
+                acc.push_diag_with_stack_filter(&l, self.kind);
+            }
+            self.cur_block_bytes = 0;
+        }
+        acc.push_diag_with_stack_filter(line, self.kind);
+    }
+
+    fn flush_failure_block(&mut self, acc: &mut DistillAccumulator) {
+        let Some(hdr) = self.cur_block_header.take() else {
+            acc.flush_stack();
+            return;
+        };
+        if self.cur_block_overflowed {
+            self.cur_block_lines.clear();
+            self.cur_block_bytes = 0;
+            self.cur_block_overflowed = false;
+            acc.flush_stack();
+            return;
+        }
+        let can_dedup = !self.cur_block_has_captured
+            && !self.cur_block_nested
+            && self.cur_block_lines.len() >= 6;
+        if can_dedup
+            && let Some((loc_line, e_joined)) = extract_py_root_cause_sig(&self.cur_block_lines)
+        {
+            let mut sig_bytes = Vec::with_capacity(loc_line.len() + 1 + e_joined.len());
+            sig_bytes.extend_from_slice(loc_line.as_bytes());
+            sig_bytes.push(0xff);
+            sig_bytes.extend_from_slice(e_joined.as_bytes());
+            let h = crate::auth::fast_hash64(&sig_bytes);
+            if let Some((_, _, _, first_name)) = self
+                .seen_root_causes
+                .iter()
+                .find(|(eh, eloc, ee, _)| *eh == h && eloc == &loc_line && ee == &e_joined)
+            {
+                let folded = self.cur_block_lines.len();
+                self.cur_block_lines.clear();
+                self.cur_block_bytes = 0;
+                acc.folded_lines += folded;
+                acc.push_diag(&format!(
+                    "___ {} ___ [same failure as {first_name} -> {loc_line}]",
+                    self.cur_block_name
+                ));
+                return;
+            }
+            if self.seen_root_causes.len() < MAX_ROOT_CAUSE_SIGS {
+                self.seen_root_causes.push((h, loc_line, e_joined, self.cur_block_name.clone()));
+            }
+        }
+
+        acc.push_diag(&hdr);
+        for l in self.cur_block_lines.drain(..) {
+            acc.push_diag_with_stack_filter(&l, self.kind);
+        }
+        self.cur_block_bytes = 0;
+        acc.flush_stack();
     }
 }
 
@@ -66,10 +156,12 @@ impl LanguageParser for PythonParser {
             }
             if line.starts_with("---") && trimmed.ends_with("---") && line.contains("Captured ") {
                 self.in_captured_call = true;
-                acc.push_diag(line);
+                self.cur_block_has_captured = true;
+                self.push_cur_block_or_diag(line, acc);
                 return;
             }
             if self.nested_session_depth > 0 {
+                self.cur_block_nested = true;
                 if line.starts_with("===") && trimmed.ends_with("===") && trimmed.len() >= 10 {
                     let inner = trimmed.trim_matches('=').trim();
                     if inner == "test session starts" {
@@ -86,7 +178,7 @@ impl LanguageParser for PythonParser {
                     self.nested_targets
                         .push(strip_pytest_reason_outside_brackets(rest).to_string());
                 }
-                acc.push_diag(line);
+                self.push_cur_block_or_diag(line, acc);
                 return;
             }
             if self.in_captured_call
@@ -96,13 +188,25 @@ impl LanguageParser for PythonParser {
                 && trimmed.trim_matches('=').trim() == "test session starts"
             {
                 self.nested_session_depth = 1;
-                acc.push_diag(line);
+                self.cur_block_nested = true;
+                self.push_cur_block_or_diag(line, acc);
                 return;
             }
             if line.starts_with("___") && trimmed.ends_with("___") && trimmed.len() >= 10 {
+                self.flush_failure_block(acc);
                 self.in_captured_call = false;
-                acc.flush_stack();
-                acc.push_diag(line);
+                let bname = trimmed.trim_matches('_').trim();
+                if let Some(ct) = bname.strip_prefix("ERROR collecting ") {
+                    acc.record_failed_target(ct.trim());
+                }
+                self.cur_block_name.clear();
+                self.cur_block_name.push_str(bname);
+                self.cur_block_header = Some(line.to_string());
+                self.cur_block_lines.clear();
+                self.cur_block_bytes = 0;
+                self.cur_block_has_captured = false;
+                self.cur_block_nested = false;
+                self.cur_block_overflowed = false;
                 return;
             }
         }
@@ -111,7 +215,7 @@ impl LanguageParser for PythonParser {
         if line.starts_with("===") && trimmed.ends_with("===") && trimmed.len() >= 10 {
             let inner = trimmed.trim_matches('=').trim();
             if inner == "short test summary info" {
-                acc.flush_stack();
+                self.flush_failure_block(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
                 self.section = PySection::ShortSummary;
@@ -119,7 +223,7 @@ impl LanguageParser for PythonParser {
                 return;
             }
             if inner == "FAILURES" || inner == "ERRORS" {
-                acc.flush_stack();
+                self.flush_failure_block(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
                 self.section = PySection::FailuresOrErrors;
@@ -129,7 +233,7 @@ impl LanguageParser for PythonParser {
             }
             if !(self.section == PySection::FailuresOrErrors && self.in_captured_call) {
                 if inner == "warnings summary" {
-                    acc.flush_stack();
+                    self.flush_failure_block(acc);
                     self.section = PySection::Warnings;
                     acc.folded_lines += 1;
                     return;
@@ -137,14 +241,14 @@ impl LanguageParser for PythonParser {
                 if (inner == "test session starts" || inner.starts_with("slowest "))
                     && self.section != PySection::FailuresOrErrors
                 {
-                    acc.flush_stack();
+                    self.flush_failure_block(acc);
                     self.section = PySection::SessionOrProgress;
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
                     return;
                 }
                 if parse_pytest_final_banner(inner, acc) {
-                    acc.flush_stack();
+                    self.flush_failure_block(acc);
                     self.section = PySection::SessionOrProgress;
                     acc.folded_lines += 1;
                     return;
@@ -160,7 +264,14 @@ impl LanguageParser for PythonParser {
 
         match self.section {
             PySection::FailuresOrErrors => {
-                acc.push_diag_with_stack_filter(line, self.kind);
+                if !self.in_captured_call
+                    && trimmed
+                        == "Hint: make sure your test modules/packages have valid Python names."
+                {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                self.push_cur_block_or_diag(line, acc);
             }
             PySection::Warnings => {
                 if trimmed.starts_with("-- Docs: https://docs.pytest.org") {
@@ -188,6 +299,10 @@ impl LanguageParser for PythonParser {
                     acc.push_diag(line);
                 } else if trimmed.starts_with("SKIPPED ")
                     || trimmed.starts_with("XFAIL ")
+                    || (trimmed.starts_with("!!!")
+                        && trimmed.ends_with("!!!")
+                        && trimmed.contains("Interrupted:")
+                        && acc.has_diag())
                     || (trimmed.contains(" in ") && parse_pytest_final_banner(trimmed, acc))
                 {
                     acc.folded_lines += 1;
@@ -270,7 +385,7 @@ impl LanguageParser for PythonParser {
     }
 
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
-        acc.flush_stack();
+        self.flush_failure_block(acc);
         if self.kind == RunnerKind::PythonCheck {
             acc.saw_structured_summary = true;
         }
@@ -393,6 +508,42 @@ impl PythonParser {
         }
         acc.note_non_passing_tail(line);
     }
+}
+
+/// Extracts `(terminal_py_loc_line, normalized_e_lines)` for lossless root-cause deduplication.
+/// Only returns `Some` when the block ends with a clear `<path>.py:<line>: <Error>` anchor AND
+/// has at least one `E   ...` exception line, ensuring distinct assertion values never collide.
+fn extract_py_root_cause_sig(lines: &[String]) -> Option<(String, String)> {
+    let mut e_joined = String::new();
+    let mut last_loc: Option<&str> = None;
+    for l in lines {
+        let t = l.trim_ascii();
+        if t.is_empty() {
+            continue;
+        }
+        if t == "E" || t.starts_with("E ") {
+            let norm = t.strip_prefix('E').unwrap_or("").trim_ascii();
+            if !e_joined.is_empty() {
+                e_joined.push('\n');
+            }
+            e_joined.push_str(norm);
+            continue;
+        }
+        if !l.starts_with(' ')
+            && !l.starts_with('\t')
+            && !l.starts_with('>')
+            && !l.starts_with('_')
+            && t.contains(".py:")
+            && t.contains(": ")
+        {
+            last_loc = Some(t);
+        }
+    }
+    let loc = last_loc?;
+    if e_joined.is_empty() {
+        return None;
+    }
+    Some((loc.to_string(), e_joined))
 }
 
 /// Strips ` - <AssertionError...>` from `FAILED <nodeid> - <reason>` ONLY outside `[...]` brackets,

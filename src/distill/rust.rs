@@ -1,7 +1,11 @@
 //! Lossless-on-failure streaming parser for Rust (`cargo test`, `cargo nextest`, `cargo check`/`clippy`/`build`).
 
+use std::collections::HashSet;
+
 use super::{DistillAccumulator, LanguageParser};
 use crate::cli::RunnerKind;
+
+const MAX_NEXTEST_STDOUT_BUF_LINES: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -10,6 +14,7 @@ enum State {
     CompilerWarning,
     LibtestFailures,
     NextestFailure,
+    NextestDuplicateRecap,
     CustomBuildFailure,
 }
 
@@ -18,6 +23,10 @@ pub(crate) struct RustParser {
     state: State,
     saw_libtest_failures_banner: bool,
     saw_nextest_summary: bool,
+    in_nextest_stdout: bool,
+    nextest_stdout_buf: Vec<String>,
+    cur_nextest_target: String,
+    nextest_targets_with_body: HashSet<String>,
     cur_bin_passed: usize,
     cur_bin_failed: usize,
     cur_bin_skipped: usize,
@@ -30,21 +39,75 @@ impl RustParser {
             state: State::Normal,
             saw_libtest_failures_banner: false,
             saw_nextest_summary: false,
+            in_nextest_stdout: false,
+            nextest_stdout_buf: Vec::new(),
+            cur_nextest_target: String::new(),
+            nextest_targets_with_body: HashSet::new(),
             cur_bin_passed: 0,
             cur_bin_failed: 0,
             cur_bin_skipped: 0,
         }
     }
 
+    fn note_nextest_body(&mut self) {
+        if !self.cur_nextest_target.is_empty() && self.nextest_targets_with_body.len() < 512 {
+            self.nextest_targets_with_body.insert(self.cur_nextest_target.clone());
+        }
+    }
+
+    /// Flushes buffered `stdout ───` lines inside a `NextestFailure`.
+    /// Returns `true` if `has_following_stderr` was `true` AND the buffered stdout consisted
+    /// solely of empty libtest harness scaffolding (`running 1 test` .. `test result: FAILED`),
+    /// in which case both `stdout ───` and the immediately following `stderr ───` divider can fold.
+    fn flush_nextest_stdout(
+        &mut self,
+        acc: &mut DistillAccumulator,
+        has_following_stderr: bool,
+    ) -> bool {
+        if !self.in_nextest_stdout {
+            return false;
+        }
+        self.in_nextest_stdout = false;
+        if self.nextest_stdout_buf.is_empty() {
+            return false;
+        }
+        if has_following_stderr && is_pure_libtest_stdout_scaffolding(&self.nextest_stdout_buf) {
+            let n = self.nextest_stdout_buf.len();
+            self.nextest_stdout_buf.clear();
+            acc.folded_lines += n;
+            return true;
+        }
+        self.note_nextest_body();
+        for l in self.nextest_stdout_buf.drain(..) {
+            acc.push_diag_with_stack_filter(&l, self.kind);
+        }
+        false
+    }
+
+    fn leave_nextest_failure(&mut self, acc: &mut DistillAccumulator) {
+        self.flush_nextest_stdout(acc, false);
+        self.cur_nextest_target.clear();
+        acc.flush_stack();
+    }
+
     fn feed_line_slow(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
         let trimmed = line.trim_ascii_start();
         let Some(&b0) = trimmed.as_bytes().first() else {
+            if self.state == State::NextestFailure && self.in_nextest_stdout {
+                if self.nextest_stdout_buf.len() < MAX_NEXTEST_STDOUT_BUF_LINES {
+                    self.nextest_stdout_buf.push(line.to_string());
+                } else {
+                    self.flush_nextest_stdout(acc, false);
+                    acc.push_diag_with_stack_filter(line, self.kind);
+                }
+                return;
+            }
             match self.state {
                 State::CompilerError
                 | State::CustomBuildFailure
                 | State::LibtestFailures
                 | State::NextestFailure => acc.push_diag_with_stack_filter(line, self.kind),
-                State::CompilerWarning => acc.folded_lines += 1,
+                State::CompilerWarning | State::NextestDuplicateRecap => acc.folded_lines += 1,
                 State::Normal => {}
             }
             return;
@@ -52,7 +115,13 @@ impl RustParser {
 
         // 1. Warnings (`b0 == b'w'`) checked FIRST so warnings never run error/progress/linker checks!
         if b0 == b'w'
-            && matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
+            && matches!(
+                self.state,
+                State::Normal
+                    | State::CompilerWarning
+                    | State::CompilerError
+                    | State::NextestDuplicateRecap
+            )
         {
             if let Some(wbody) = trimmed.strip_prefix("warning:") {
                 acc.flush_stack();
@@ -61,6 +130,10 @@ impl RustParser {
                     || wtrim.ends_with("warning emitted")
                     || ((wtrim.ends_with("warning") || wtrim.ends_with("warnings"))
                         && wtrim.contains("generated "))
+                    || (self.saw_nextest_summary
+                        && acc.has_diag()
+                        && (wtrim.contains("tests were not run due to test failure")
+                            || wtrim.contains("test was not run due to test failure")))
                 {
                     self.state = State::Normal;
                     acc.folded_lines += 1;
@@ -81,8 +154,10 @@ impl RustParser {
         }
 
         // 2. Cargo build / fetch chatter — first-byte dispatched
-        if matches!(self.state, State::Normal | State::CompilerWarning)
-            && matches!(b0, b'C' | b'D' | b'F' | b'L' | b'U' | b'R' | b'B')
+        if matches!(
+            self.state,
+            State::Normal | State::CompilerWarning | State::NextestDuplicateRecap
+        ) && matches!(b0, b'C' | b'D' | b'F' | b'L' | b'U' | b'R' | b'B')
             && (is_stderr
                 || line.starts_with("   ")
                 || trimmed.starts_with("Doc-tests ")
@@ -92,7 +167,7 @@ impl RustParser {
                 || trimmed.starts_with("Running `"))
             && is_cargo_progress_line(trimmed)
         {
-            if self.state == State::CompilerWarning {
+            if matches!(self.state, State::CompilerWarning | State::NextestDuplicateRecap) {
                 acc.flush_stack();
                 self.state = State::Normal;
             }
@@ -108,13 +183,32 @@ impl RustParser {
             return;
         }
 
-        // 3. `cargo nextest` structured lines
+        // 3. `cargo nextest` structured lines & run banners
+        if matches!(
+            self.state,
+            State::Normal | State::CompilerWarning | State::NextestDuplicateRecap
+        ) && ((b0 == b'N'
+            && trimmed.starts_with("Nextest run ID ")
+            && trimmed.contains(" with nextest profile:"))
+            || (b0 == b'S'
+                && trimmed.starts_with("Starting ")
+                && (trimmed.contains(" tests across ") || trimmed.contains(" test across ")))
+            || (trimmed.starts_with("────────────")
+                && trimmed.trim_ascii_end().chars().all(|c| c == '─')))
+        {
+            acc.saw_structured_summary = true;
+            acc.folded_lines += 1;
+            return;
+        }
         if matches!(b0, b'P' | b'F' | b'L' | b'S' | b'T' | b'A') {
             if let Some((status_kw, after_kw)) = strip_nextest_status_prefix(trimmed) {
                 match status_kw {
                     NextestStatus::Pass | NextestStatus::Flaky => {
-                        if self.state == State::NextestFailure {
-                            acc.flush_stack();
+                        if matches!(
+                            self.state,
+                            State::NextestFailure | State::NextestDuplicateRecap
+                        ) {
+                            self.leave_nextest_failure(acc);
                             self.state = State::Normal;
                         }
                         if status_kw == NextestStatus::Flaky || trimmed.starts_with("TRY ") {
@@ -133,8 +227,11 @@ impl RustParser {
                         return;
                     }
                     NextestStatus::Leak => {
-                        if self.state == State::NextestFailure {
-                            acc.flush_stack();
+                        if matches!(
+                            self.state,
+                            State::NextestFailure | State::NextestDuplicateRecap
+                        ) {
+                            self.leave_nextest_failure(acc);
                             self.state = State::Normal;
                         }
                         if !self.saw_nextest_summary {
@@ -146,8 +243,11 @@ impl RustParser {
                         return;
                     }
                     NextestStatus::Skip => {
-                        if self.state == State::NextestFailure {
-                            acc.flush_stack();
+                        if matches!(
+                            self.state,
+                            State::NextestFailure | State::NextestDuplicateRecap
+                        ) {
+                            self.leave_nextest_failure(acc);
                             self.state = State::Normal;
                         }
                         if !self.saw_nextest_summary {
@@ -158,14 +258,30 @@ impl RustParser {
                         return;
                     }
                     NextestStatus::Fail => {
-                        acc.flush_stack();
+                        self.leave_nextest_failure(acc);
+                        let target_opt = extract_nextest_target_after_bracket(after_kw);
+                        if self.saw_nextest_summary
+                            && let Some(ref tname) = target_opt
+                            && acc.failed_target_set.contains(tname)
+                        {
+                            acc.folded_lines += 1;
+                            if self.nextest_targets_with_body.contains(tname) {
+                                self.state = State::NextestDuplicateRecap;
+                            } else {
+                                // `failure-output = "final"`: header already pushed, emit body now!
+                                self.cur_nextest_target.clone_from(tname);
+                                self.state = State::NextestFailure;
+                            }
+                            return;
+                        }
                         self.state = State::NextestFailure;
                         if !self.saw_nextest_summary {
                             acc.failed += 1;
                         }
                         acc.saw_structured_summary = true;
-                        if let Some(tname) = extract_nextest_target_after_bracket(after_kw) {
+                        if let Some(tname) = target_opt {
                             acc.record_failed_target(&tname);
+                            self.cur_nextest_target = tname;
                         }
                         acc.push_diag(line);
                         return;
@@ -175,8 +291,8 @@ impl RustParser {
             if b0 == b'S'
                 && let Some(rest) = trimmed.strip_prefix("Summary [")
             {
-                if self.state == State::NextestFailure {
-                    acc.flush_stack();
+                if matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap) {
+                    self.leave_nextest_failure(acc);
                     self.state = State::Normal;
                 }
                 self.saw_nextest_summary = true;
@@ -186,8 +302,72 @@ impl RustParser {
             }
         }
 
+        // 3b. `cargo nextest` `stdout ───` / `stderr ───` sub-sections & libtest noise folding
+        if self.state == State::NextestDuplicateRecap {
+            if b0 == b'e' && trimmed.trim_ascii_end() == "error: test run failed" && acc.has_diag()
+            {
+                self.state = State::Normal;
+                acc.folded_lines += 1;
+                return;
+            }
+            if b0 != b'e' || !trimmed.starts_with("error") {
+                acc.folded_lines += 1;
+                return;
+            }
+            self.state = State::Normal;
+        }
+        if self.state == State::NextestFailure {
+            if trimmed.starts_with("stdout ───") || trimmed.starts_with("stdout ---") {
+                self.flush_nextest_stdout(acc, false);
+                self.in_nextest_stdout = true;
+                self.nextest_stdout_buf.push(line.to_string());
+                return;
+            }
+            if self.in_nextest_stdout {
+                if trimmed.starts_with("stderr ───") || trimmed.starts_with("stderr ---") {
+                    if self.flush_nextest_stdout(acc, true) {
+                        acc.folded_lines += 1;
+                    } else {
+                        acc.push_diag(line);
+                    }
+                    return;
+                }
+                if self.nextest_stdout_buf.len() < MAX_NEXTEST_STDOUT_BUF_LINES {
+                    self.nextest_stdout_buf.push(line.to_string());
+                    return;
+                }
+                self.flush_nextest_stdout(acc, false);
+            } else if trimmed.starts_with("stderr ───") || trimmed.starts_with("stderr ---") {
+                // Bare `stderr ───` with no preceding `stdout ───`: redundant under `FAIL [...]`
+                acc.folded_lines += 1;
+                return;
+            }
+            if trimmed.starts_with("────────────")
+                && trimmed.trim_ascii_end().chars().all(|c| c == '─')
+            {
+                self.leave_nextest_failure(acc);
+                self.state = State::Normal;
+                acc.folded_lines += 1;
+                return;
+            }
+            if (is_stderr || line.starts_with("  "))
+                && trimmed.starts_with("Cancelling due to test failure:")
+            {
+                acc.folded_lines += 1;
+                return;
+            }
+        }
+        if matches!(self.state, State::NextestFailure | State::LibtestFailures)
+            && b0 == b'n'
+            && trimmed.trim_ascii_end()
+                == "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+        {
+            acc.folded_lines += 1;
+            return;
+        }
+
         // 4. `libtest` (`cargo test`) banners & footers
-        if self.state != State::NextestFailure {
+        if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap) {
             if b0 == b'r'
                 && ((trimmed.starts_with("running ") && trimmed.ends_with(" tests"))
                     || trimmed.starts_with("running 1 test"))
@@ -270,6 +450,13 @@ impl RustParser {
                 acc.folded_lines += 1;
                 return;
             }
+            if self.saw_nextest_summary
+                && trimmed.trim_ascii_end() == "error: test run failed"
+                && acc.has_diag()
+            {
+                acc.folded_lines += 1;
+                return;
+            }
             acc.flush_stack();
             self.state = State::CompilerError;
             acc.push_diag(line);
@@ -277,7 +464,9 @@ impl RustParser {
         }
         if b0 == b'e'
             && matches!(self.state, State::LibtestFailures | State::NextestFailure)
-            && trimmed.starts_with("error: test failed, to rerun pass ")
+            && (trimmed.starts_with("error: test failed, to rerun pass ")
+                || (self.saw_nextest_summary
+                    && trimmed.trim_ascii_end() == "error: test run failed"))
             && acc.has_diag()
         {
             acc.note_non_passing_tail(line);
@@ -292,16 +481,24 @@ impl RustParser {
         if b0 == b't' && trimmed.starts_with("thread '") && trimmed.contains(" panicked at ") {
             if matches!(self.state, State::Normal | State::CompilerWarning) {
                 self.state = State::LibtestFailures;
+            } else if self.state == State::NextestFailure {
+                self.note_nextest_body();
             }
             acc.push_diag(line);
             return;
         }
 
         match self.state {
-            State::CompilerError
-            | State::CustomBuildFailure
-            | State::LibtestFailures
-            | State::NextestFailure => acc.push_diag_with_stack_filter(line, self.kind),
+            State::CompilerError | State::CustomBuildFailure | State::LibtestFailures => {
+                acc.push_diag_with_stack_filter(line, self.kind);
+            }
+            State::NextestFailure => {
+                self.note_nextest_body();
+                acc.push_diag_with_stack_filter(line, self.kind);
+            }
+            State::NextestDuplicateRecap => {
+                acc.folded_lines += 1;
+            }
             State::CompilerWarning => {
                 if is_rustc_snippet_continuation(line) {
                     acc.folded_lines += 1;
@@ -334,7 +531,7 @@ impl LanguageParser for RustParser {
 
         // After the `failures:` banner, `test ...` lines are captured output of failing tests, not results.
         let bytes = line.as_bytes();
-        if self.state != State::NextestFailure
+        if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap)
             && !self.saw_libtest_failures_banner
             && bytes.len() >= 12
             && eq_5(bytes, 0, b"test ")
@@ -368,7 +565,7 @@ impl LanguageParser for RustParser {
     }
 
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
-        acc.flush_stack();
+        self.leave_nextest_failure(acc);
         if matches!(self.kind, RunnerKind::CargoCheck) {
             acc.saw_structured_summary = true;
         }
@@ -382,7 +579,7 @@ impl LanguageParser for RustParser {
         first_esc: usize,
         acc: &mut DistillAccumulator,
     ) -> bool {
-        if self.state != State::NextestFailure
+        if !matches!(self.state, State::NextestFailure | State::NextestDuplicateRecap)
             && !self.saw_libtest_failures_banner
             && first_esc >= 10
             && eq_5(raw_line, 0, b"test ")
@@ -690,4 +887,42 @@ fn parse_nextest_summary(rest: &str, acc: &mut DistillAccumulator) {
             }
         }
     }
+}
+
+/// Returns `true` iff a `cargo nextest` `stdout ───` buffer contains zero user output and
+/// consists solely of empty Rust `libtest` 1-test boilerplate (`running 1 test`, `test X ... FAILED`,
+/// `failures:`, `X`, `test result: FAILED. ...`).
+fn is_pure_libtest_stdout_scaffolding(buf: &[String]) -> bool {
+    let Some(first) = buf.first() else {
+        return false;
+    };
+    let ft = first.trim_ascii();
+    if !(ft.starts_with("stdout ───") || ft.starts_with("stdout ---")) {
+        return false;
+    }
+    let mut saw_marker = false;
+    let mut in_failures_list = false;
+    for line in &buf[1..] {
+        let t = line.trim_ascii();
+        if t.is_empty() {
+            continue;
+        }
+        if t == "running 1 test"
+            || t == "running 0 tests"
+            || (t.starts_with("test ") && t.ends_with(" ... FAILED"))
+            || (t.starts_with("test result: FAILED.")
+                && t.contains(" passed;")
+                && t.contains(" failed;"))
+        {
+            saw_marker = true;
+            in_failures_list = false;
+        } else if t == "failures:" {
+            in_failures_list = true;
+        } else if in_failures_list && !t.contains(' ') && !t.starts_with("----") {
+            // Single bare test identifier listed under the second `failures:` heading
+        } else {
+            return false;
+        }
+    }
+    saw_marker
 }

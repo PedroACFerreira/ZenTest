@@ -193,26 +193,140 @@ fn scan_flag_prefixed_inner<'a>(
     None
 }
 
-const UV_VAL_FLAGS: &[&str] = &[
+const UV_GLOBAL_VAL_FLAGS: &[&str] = &[
+    "--directory",
+    "--project",
+    "--config-file",
+    "-c",
+    "--cache-dir",
+    "--color",
+    "--python-preference",
+    "--allow-insecure-host",
+    "--tls-ca-store",
+];
+
+const UV_RUN_VAL_FLAGS: &[&str] = &[
     "--directory",
     "--project",
     "--package",
     "--python",
     "-p",
+    "--python-platform",
+    "--python-preference",
     "--env-file",
     "--with",
+    "-w",
     "--with-editable",
     "--with-requirements",
     "--group",
+    "--no-group",
+    "--only-group",
     "--extra",
+    "--no-extra",
+    "--no-editable-package",
     "--index",
     "--index-url",
+    "-i",
+    "--extra-index-url",
     "--default-index",
+    "--index-strategy",
+    "--keyring-provider",
     "--find-links",
+    "-f",
+    "--upgrade-package",
+    "-P",
+    "--upgrade-group",
+    "--reinstall-package",
+    "--refresh-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-binary-package",
+    "--no-sources-package",
+    "--link-mode",
+    "--resolution",
+    "--prerelease",
+    "--prerelease-package",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--config-setting",
+    "-C",
+    "--config-settings-package",
     "--cache-dir",
     "--config-file",
     "-c",
+    "--color",
+    "--tls-ca-store",
+    "--allow-insecure-host",
 ];
+
+fn unwrap_uv_launcher<'a>(base: &'a str, args: &'a [OsString]) -> (&'a str, &'a [OsString]) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return (base, args);
+        };
+        if UV_GLOBAL_VAL_FLAGS.contains(&s) {
+            i += 2;
+        } else if s.starts_with('-') {
+            i += 1;
+        } else if s == "run" {
+            i += 1;
+            break;
+        } else {
+            return (base, args);
+        }
+    }
+    if i >= args.len() {
+        return (base, args);
+    }
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return (base, args);
+        };
+        if s == "--" {
+            let Some(inner) = args.get(i + 1).and_then(|x| x.to_str()) else {
+                return (base, args);
+            };
+            return (tool_basename(inner), &args[i + 2..]);
+        }
+        if matches!(s, "-s" | "--script" | "--gui-script")
+            || s.starts_with("--script=")
+            || s.starts_with("--gui-script=")
+        {
+            return (base, args);
+        }
+        if s == "-m" {
+            return ("python", &args[i..]);
+        }
+        if s == "--module" {
+            let Some(m) = args.get(i + 1).and_then(|x| x.to_str()) else {
+                return (base, args);
+            };
+            return match py_mod_to_kind(m) {
+                RunnerKind::Pytest => ("pytest", &args[i + 2..]),
+                RunnerKind::Unittest => ("python", &args[i..]),
+                RunnerKind::PythonCheck => (m, &args[i + 2..]),
+                _ => (base, args),
+            };
+        }
+        if let Some(m) = s.strip_prefix("--module=").filter(|m| !m.is_empty()) {
+            return match py_mod_to_kind(m) {
+                RunnerKind::Pytest => ("pytest", &args[i + 1..]),
+                RunnerKind::PythonCheck => (m, &args[i + 1..]),
+                _ => (base, args),
+            };
+        }
+        if UV_RUN_VAL_FLAGS.contains(&s) {
+            i += 2;
+        } else if s.starts_with('-') {
+            i += 1;
+        } else {
+            return (tool_basename(s), &args[i + 1..]);
+        }
+    }
+    (base, args)
+}
 
 /// True when `npx`'s own flags (before the package name) hold a `-c`/`--call` shell command line.
 /// `npx vitest -c vitest.config.ts` is not one: that `-c` belongs to `vitest`.
@@ -236,9 +350,7 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
 ) -> (&'a str, &'a [OsString]) {
     let mut lb = [0u8; 32];
     match lower_ascii_stack(base, &mut lb) {
-        "uv" if args.first().and_then(|a| a.to_str()) == Some("run") => {
-            scan_flag_prefixed_inner(args, 1, UV_VAL_FLAGS).unwrap_or((base, args))
-        }
+        "uv" => unwrap_uv_launcher(base, args),
         "npx" | "pnpx" | "bunx" if !has_npx_shell_call(args) => {
             scan_flag_prefixed_inner(args, 0, &["-p", "--package"]).unwrap_or((base, args))
         }
@@ -327,7 +439,7 @@ fn classify_python_dash_m(args: &[OsString]) -> RunnerKind {
     let mut i = 0usize;
     while i < args.len() {
         let Some(s) = args[i].to_str() else { break };
-        if s == "-m" {
+        if s == "-m" || s == "--module" {
             return args
                 .get(i + 1)
                 .and_then(|x| x.to_str())
@@ -428,6 +540,9 @@ pub(crate) fn should_passthrough(
             }
         }
         s if is_python_exe(s) && classify_python_dash_m(eff_args) == RunnerKind::Generic => {
+            return true;
+        }
+        _ if detect_runner(tool_name, args) == RunnerKind::Generic => {
             return true;
         }
         _ => {}

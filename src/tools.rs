@@ -282,13 +282,18 @@ fn audit_log_bytes(
 
 fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
     let sample = String::from_utf8_lossy(&raw[..raw.len().min(16_384)]);
-    if sample.contains("test session starts") || sample.contains("=== FAILURES ===") {
+    if sample.contains("test session starts")
+        || sample.contains("=== FAILURES ===")
+        || sample.contains("=== ERRORS ===")
+        || sample.contains("short test summary info")
+    {
         RunnerKind::Pytest
     } else if sample.contains("=== RUN ") || sample.contains("--- FAIL:") {
         RunnerKind::GoTest
     } else if sample.contains("RUN  v") || sample.contains("Test Suites:") {
         RunnerKind::Vitest
-    } else if sample.contains("PASS [") || sample.contains("Summary [") {
+    } else if sample.contains("PASS [") || sample.contains("FAIL [") || sample.contains("Summary [")
+    {
         RunnerKind::CargoNextest
     } else if ["running ", "error[E", "Compiling "].iter().any(|k| sample.contains(k)) {
         RunnerKind::CargoTest
@@ -374,6 +379,7 @@ pub(crate) fn run_doctor(json: bool) -> i32 {
     let probes = [
         "cargo",
         "cargo-nextest",
+        "uv",
         "pytest",
         "ruff",
         "ty",

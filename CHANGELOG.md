@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.2 (2026-12-30)
+
+- **Root-cause traceback deduplication in `pytest`:** When multiple tests or parametrized cases fail with the exact same file, line, and exception text (and have no captured test output), `ztest` prints the full traceback once on the first failure and collapses later identical tracebacks to a single reference line while keeping every `FAILED` node ID in the summary and every distinct assertion diff in full.
+- **Tighter `cargo nextest` failure output:** Strips empty per-test `libtest` `stdout` boilerplate (`running 1 test` .. `test result: FAILED`), repeated `RUST_BACKTRACE=1` hints, and duplicate post-`Summary` failure recaps while preserving any real user `stdout` and `failure-output = "final"` diagnostics.
+- **Smart repository attribution for scratch clones:** When tests run inside generic temporary directories such as `repo`, `worktree`, or `checkout`, `ztest --stats` resolves the real repository name from `.git/config` (`remote.origin.url`) or package manifests (`Cargo.toml`, `pyproject.toml`, `package.json`) so worker clones roll into their parent project instead of showing up as `repo`.
+- **Safe automatic `uv` wrapper support:** `ztest` stand-ins for `uv` now pass non-test commands (`uv sync`, `uv lock`, `uv pip`, `uv add`, `uv run script.py`, `uv run -s ...`) straight through to `uv` untouched while automatically unwrapping and distilling `uv run pytest`, `uv run -m pytest`, `uv run -w <pkg> pytest`, `uv run ruff check`, and `uv run ty check`.
+
 ## 0.1.1 (2026-12-30)
 
 - **Per-project, per-runner, and invocation-mode telemetry:** `ztest --stats` (and `--json`) now breaks local runs and token savings down by project (rolling linked Git worktrees up to their shared repository name), by test runner or checker, and by explicit `ztest` calls versus automatic runner stand-ins, while migrating existing `0.1.0` stats files seamlessly.

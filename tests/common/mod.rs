@@ -63,6 +63,7 @@ impl TestScratchDir {
         let mut c = Command::new(ztest_bin());
         c.env("ZTEST_CACHE_DIR", &self.cache_dir);
         c.env("TMPDIR", &self.tmp_dir);
+        c.env_remove("ZTEST_PASSTHROUGH");
         c.env_remove("ZTEST_RAW");
         c.env_remove("ZTEST_BYPASS");
         c.env_remove("ZTEST_SEEN_BINS");

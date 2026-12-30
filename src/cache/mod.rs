@@ -66,38 +66,207 @@ impl WorkspaceIdentity {
 }
 
 /// Resolves `(project_key_hash, project_label)` once per process, rolling linked Git worktrees
-/// up to their shared repository root folder name (e.g. `Canvas/worktrees/feat-x` -> `Canvas`).
+/// and generic scratch clones (`.../scratch/task-1/repo`) up to their real repository identity.
 pub(crate) fn resolve_project_identity() -> Option<(u64, String)> {
     static PROJ: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
     PROJ.get_or_init(|| {
         let cwd = env::current_dir().ok()?;
-        let already_canon = cfg!(target_os = "linux")
-            && cwd.is_absolute()
-            && fs::symlink_metadata(&cwd).is_ok_and(|m| !m.file_type().is_symlink());
-        let canon_cwd = if already_canon {
-            cwd
+        resolve_project_identity_from(&cwd)
+    })
+    .clone()
+}
+
+pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)> {
+    let already_canon = cfg!(target_os = "linux")
+        && cwd.is_absolute()
+        && fs::symlink_metadata(cwd).is_ok_and(|m| !m.file_type().is_symlink());
+    let canon_cwd = if already_canon {
+        cwd.to_path_buf()
+    } else {
+        crate::sys::strip_windows_verbatim(
+            fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+        )
+    };
+    let git_dirs = resolve_git_dirs_fast(&canon_cwd);
+    let root = if let Some((ref wt_root, ref common_dir)) = git_dirs {
+        if common_dir.file_name().is_some_and(|n| n == ".git") {
+            common_dir.parent().map_or_else(|| wt_root.clone(), Path::to_path_buf)
         } else {
-            crate::sys::strip_windows_verbatim(fs::canonicalize(&cwd).unwrap_or(cwd))
-        };
-        let root = if let Some((wt_root, common_dir)) = resolve_git_dirs_fast(&canon_cwd) {
-            if common_dir.file_name().is_some_and(|n| n == ".git") {
-                common_dir.parent().map_or(wt_root, Path::to_path_buf)
-            } else {
-                common_dir
+            common_dir.clone()
+        }
+    } else {
+        canon_cwd
+    };
+    let raw_name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.strip_suffix(".git").filter(|p| !p.is_empty()).unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("root");
+
+    if is_generic_checkout_dirname(raw_name) {
+        if let Some((_, ref common_dir)) = git_dirs
+            && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir)
+        {
+            return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
+        }
+        if let Some(pkg_name) = resolve_manifest_project_name(&root) {
+            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            return Some((hash, truncate_utf8(&pkg_name, 31)));
+        }
+        if let Some(parent_name) = root
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && !is_generic_parent_dirname(s))
+        {
+            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            return Some((hash, truncate_utf8(parent_name, 31)));
+        }
+    }
+
+    let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+    Some((hash, truncate_utf8(raw_name, 31)))
+}
+
+fn is_generic_checkout_dirname(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "repo"
+            | "repository"
+            | "worktree"
+            | "workspace"
+            | "checkout"
+            | "clone"
+            | "main"
+            | "master"
+            | "head"
+            | "src"
+            | "app"
+            | "code"
+            | "project"
+            | "current"
+            | "build"
+    )
+}
+
+fn is_generic_parent_dirname(name: &str) -> bool {
+    is_generic_checkout_dirname(name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "tmp" | "temp" | "scratch" | "worktrees" | "repos" | "clones" | "cache" | "runs"
+        )
+}
+
+fn resolve_git_origin_identity(common_dir: &Path) -> Option<(u64, String)> {
+    let cfg = fs::read_to_string(common_dir.join("config")).ok()?;
+    let mut in_origin = false;
+    let mut in_any_remote = false;
+    let mut origin_url: Option<&str> = None;
+    let mut fallback_url: Option<&str> = None;
+    for raw_line in cfg.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_origin = line == "[remote \"origin\"]";
+            in_any_remote = line.starts_with("[remote \"");
+            continue;
+        }
+        if (in_origin || in_any_remote)
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("url")
+        {
+            let u = v.trim().trim_matches('"');
+            if !u.is_empty() {
+                if in_origin {
+                    origin_url = Some(u);
+                    break;
+                } else if fallback_url.is_none() {
+                    fallback_url = Some(u);
+                }
             }
+        }
+    }
+    let url = origin_url.or(fallback_url)?;
+    let stripped_scheme = url.strip_prefix("file://").unwrap_or(url);
+    let clean = stripped_scheme.trim_end_matches(['/', '\\']);
+    let no_git = clean.strip_suffix(".git").filter(|s| !s.is_empty()).unwrap_or(clean);
+    let repo_name = no_git
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .filter(|s| !s.is_empty() && !is_generic_checkout_dirname(s))?;
+
+    // If cloned from a local directory on disk (e.g. `/home/.../ZenGit`), roll up into its exact key!
+    let candidate_local = Path::new(stripped_scheme);
+    let resolved_local = if candidate_local.is_absolute() {
+        Some(candidate_local.to_path_buf())
+    } else if !url.contains("://") && !url.contains('@') {
+        Some(common_dir.join(candidate_local))
+    } else {
+        None
+    };
+    if let Some(lp) = resolved_local
+        && let Ok(canon) = fs::canonicalize(&lp)
+    {
+        let canon = crate::sys::strip_windows_verbatim(canon);
+        let target_root = if canon.file_name().is_some_and(|n| n == ".git") {
+            canon.parent().map_or(canon.clone(), Path::to_path_buf)
         } else {
-            canon_cwd
+            canon
         };
-        let raw_name = root
+        let local_name = target_root
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.strip_suffix(".git").filter(|p| !p.is_empty()).unwrap_or(s))
-            .filter(|s| !s.is_empty())
-            .unwrap_or("root");
-        let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
-        Some((hash, truncate_utf8(raw_name, 31)))
-    })
-    .clone()
+            .filter(|s| !s.is_empty() && !is_generic_checkout_dirname(s))
+            .unwrap_or(repo_name);
+        return Some((
+            fast_hash64(target_root.as_os_str().as_encoded_bytes()),
+            local_name.to_string(),
+        ));
+    }
+
+    let mut norm_key = String::from("git-remote:");
+    norm_key.push_str(&no_git.to_ascii_lowercase());
+    Some((fast_hash64(norm_key.as_bytes()), repo_name.to_string()))
+}
+
+fn resolve_manifest_project_name(root: &Path) -> Option<String> {
+    for toml_name in ["Cargo.toml", "pyproject.toml"] {
+        if let Ok(txt) = fs::read_to_string(root.join(toml_name)) {
+            let mut in_pkg = false;
+            for raw in txt.lines().take(120) {
+                let line = raw.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    in_pkg = matches!(line, "[package]" | "[project]" | "[tool.poetry]");
+                    continue;
+                }
+                if in_pkg
+                    && let Some((k, v)) = line.split_once('=')
+                    && k.trim() == "name"
+                {
+                    let val = v.split('#').next().unwrap_or(v).trim().trim_matches(['"', '\'']);
+                    if !val.is_empty() && !is_generic_checkout_dirname(val) {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(txt) = fs::read_to_string(root.join("package.json")) {
+        for raw in txt.lines().take(60) {
+            let line = raw.trim();
+            if let Some(rest) = line.strip_prefix("\"name\"")
+                && let Some((_, rhs)) = rest.split_once(':')
+            {
+                let val = rhs.trim().trim_end_matches(',').trim().trim_matches('"');
+                let short = val.rsplit('/').next().unwrap_or(val);
+                if !short.is_empty() && !is_generic_checkout_dirname(short) {
+                    return Some(short.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {

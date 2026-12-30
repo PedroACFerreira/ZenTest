@@ -425,3 +425,278 @@ fn parallel_polyglot_check_and_sound_rust_workspace_external_crate_imports() {
         "expected `beta` (which only uses external `serde`) to be skipped! got args: {logged}"
     );
 }
+
+#[test]
+fn v012_fleet_telemetry_upgrades_root_cause_dedup_nextest_scaffolding_scratch_clone_and_uv_shim() {
+    let scratch = TestScratchDir::new("v012-fleet");
+    assert!(scratch.cmd().args(["--stats", "enable"]).status().unwrap().success());
+    let cache_dir = scratch.cache_dir.clone();
+    let fake_bin = scratch.path().join("fake-bin");
+    let shim_dir = scratch.path().join("shims");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&shim_dir).unwrap();
+
+    let zbin = ztest_bin();
+
+    // 1. Automatic `uv` shim: non-test commands (`uv sync`, `uv run python ...`, `uv run -s ...`)
+    //    must passthrough byte-for-byte with 0 stats runs, while `uv --directory . run -w pkg pytest`
+    //    must distill AND record `shim_runs = 1` under `pytest`!
+    let py_fixture = scratch.path().join("pytest_out.txt");
+    let mut py_raw = String::from(
+        "============================= test session starts ==============================\n",
+    );
+    py_raw.push_str("============================= FAILURES ==============================\n");
+    for idx in 0..10 {
+        py_raw.push_str(&format!(
+            "_____________________ test_forbidden_token[{idx}] _____________________\n\
+             tests/test_verify.py:412: in test_forbidden_token\n\
+             \x20   run_verify(tar_path)\n\
+             pkg/verify.py:1050: in run_verify\n\
+             \x20   return raw.decode('utf-8')\n\
+             E   AttributeError: 'str' object has no attribute 'decode'\n\
+             pkg/verify.py:1050: AttributeError\n"
+        ));
+    }
+    // Same file/line, DIFFERENT assertion value -> must NOT fold!
+    py_raw.push_str(
+        "_____________________ test_different_assertion _____________________\n\
+         pkg/verify.py:1050: in run_verify\n\
+         \x20   assert count == 99\n\
+         E   AssertionError: assert 42 == 99\n\
+         pkg/verify.py:1050: AssertionError\n",
+    );
+    // Same root cause WITH captured stdout -> must NOT fold!
+    py_raw.push_str(
+        "_____________________ test_with_captured_stdout _____________________\n\
+         pkg/verify.py:1050: in run_verify\n\
+         \x20   return raw.decode('utf-8')\n\
+         E   AttributeError: 'str' object has no attribute 'decode'\n\
+         pkg/verify.py:1050: AttributeError\n\
+         --------------------------- Captured stdout call ---------------------------\n\
+         USER_DIAG_PAYLOAD=777\n",
+    );
+    py_raw.push_str(
+        "=========================== short test summary info ============================\n",
+    );
+    for idx in 0..10 {
+        py_raw.push_str(&format!(
+            "FAILED tests/test_verify.py::test_forbidden_token[{idx}] - AttributeError\n"
+        ));
+    }
+    py_raw.push_str("FAILED tests/test_verify.py::test_different_assertion - AssertionError\n");
+    py_raw.push_str("FAILED tests/test_verify.py::test_with_captured_stdout - AttributeError\n");
+    py_raw.push_str(
+        "!!!!!!!!!!!!!!!!!!!! Interrupted: stopping after 12 failures !!!!!!!!!!!!!!!!!!!!\n",
+    );
+    py_raw.push_str(
+        "========================= 12 failed, 3 passed in 1.20s =========================\n",
+    );
+    fs::write(&py_fixture, &py_raw).unwrap();
+
+    write_executable(
+        &fake_bin.join("uv"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [ \"$1\" = \"sync\" ]; then printf 'EXACT_UV_SYNC_BYTES\\n'; exit 0; fi\n\
+             if [ \"$1\" = \"run\" ] && [ \"$2\" = \"python\" ]; then printf 'EXACT_UV_PY_SCRIPT\\n'; exit 0; fi\n\
+             if [ \"$1\" = \"run\" ] && [ \"$2\" = \"-s\" ]; then printf 'EXACT_UV_PEP723\\n'; exit 0; fi\n\
+             cat '{}'\n\
+             exit 1\n",
+            py_fixture.display()
+        ),
+    );
+    std::os::unix::fs::symlink(&zbin, shim_dir.join("uv")).unwrap();
+    std::os::unix::fs::symlink(&zbin, shim_dir.join("cargo-nextest")).unwrap();
+    let path_env = format!("{}:{}", shim_dir.display(), prepend_path(&fake_bin));
+
+    // Create `ZenGit` repo and clone it into a generic `.../scratch-w2/repo` folder!
+    let origin_repo = scratch.path().join("ZenGit");
+    init_git_repo(&origin_repo);
+    fs::write(origin_repo.join("README.md"), "zengit\n").unwrap();
+    git_commit_all(&origin_repo, "init");
+
+    let worker_parent = scratch.path().join("zengit-w2r2-a1");
+    fs::create_dir_all(&worker_parent).unwrap();
+    let clone_status = std::process::Command::new("git")
+        .args(["clone", "-q", origin_repo.to_str().unwrap(), "repo"])
+        .current_dir(&worker_parent)
+        .status()
+        .unwrap();
+    assert!(clone_status.success(), "git clone failed");
+    let generic_clone_dir = worker_parent.join("repo");
+
+    let run_shim = |bin: std::path::PathBuf, cwd: &std::path::Path, args: &[&str]| {
+        std::process::Command::new(bin)
+            .args(args)
+            .current_dir(cwd)
+            .env("PATH", &path_env)
+            .env("ZTEST_CACHE_DIR", &cache_dir)
+            .env("TMPDIR", &scratch.tmp_dir)
+            .env_remove("ZTEST_PASSTHROUGH")
+            .env_remove("ZTEST_RAW")
+            .env_remove("ZTEST_BYPASS")
+            .env_remove("ZTEST_SEEN_BINS")
+            .env_remove("CI")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+
+    for (args, expected) in [
+        (&["sync"][..], "EXACT_UV_SYNC_BYTES\n"),
+        (&["run", "python", "train.py"][..], "EXACT_UV_PY_SCRIPT\n"),
+        (&["run", "-s", "pep723.py"][..], "EXACT_UV_PEP723\n"),
+    ] {
+        let out = run_shim(shim_dir.join("uv"), &generic_clone_dir, args);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected);
+    }
+
+    // Verify 0 telemetry runs recorded for non-test `uv` commands!
+    let st0 = scratch.cmd().args(["--stats", "--json"]).output().unwrap();
+    let st0_s = String::from_utf8_lossy(&st0.stdout);
+    assert!(st0_s.contains("\"runs\":0"), "non-test uv commands must passthrough: {st0_s}");
+
+    // Now run `uv --directory . run -w zstandard pytest -q` inside `generic_clone_dir`!
+    let py_out = run_shim(
+        shim_dir.join("uv"),
+        &generic_clone_dir,
+        &["--directory", ".", "run", "-w", "zstandard", "pytest", "-q"],
+    );
+    assert_eq!(py_out.status.code(), Some(1));
+    let py_dist = String::from_utf8_lossy(&py_out.stdout);
+    // Block 0 emitted once; blocks 1..9 folded to `[same failure as ...]`; distinct assertion & captured stdout preserved!
+    assert_eq!(
+        py_dist.matches("return raw.decode('utf-8')").count(),
+        2,
+        "expected exactly 2 full tracebacks (block 0 + captured-stdout block), got:\n{py_dist}"
+    );
+    assert_eq!(
+        py_dist
+            .matches(
+                "[same failure as test_forbidden_token[0] -> pkg/verify.py:1050: AttributeError]"
+            )
+            .count(),
+        9,
+        "expected 9 deduplicated one-liners:\n{py_dist}"
+    );
+    assert!(
+        py_dist.contains("assert 42 == 99"),
+        "distinct assertion diff must be preserved:\n{py_dist}"
+    );
+    assert!(
+        py_dist.contains("USER_DIAG_PAYLOAD=777"),
+        "captured stdout block must be preserved:\n{py_dist}"
+    );
+    assert!(
+        !py_dist.contains("Interrupted: stopping after"),
+        "Interrupted banner should fold:\n{py_dist}"
+    );
+    for idx in 0..10 {
+        assert!(
+            py_dist.contains(&format!("FAILED tests/test_verify.py::test_forbidden_token[{idx}]"))
+        );
+    }
+
+    // `ztest --verify` must pass 100% on the deduplicated pytest run!
+    let ver1 = scratch.cmd().arg("--verify").output().unwrap();
+    assert!(
+        ver1.status.success(),
+        "ztest --verify failed on pytest dedup: {}",
+        String::from_utf8_lossy(&ver1.stderr)
+    );
+
+    // 2. `cargo nextest` empty-libtest `stdout ───` stripping + `RUST_BACKTRACE=1` + post-Summary recap folding,
+    //    run from `origin_repo` (`ZenGit`) to prove `generic_clone_dir` (`repo`) merges into the same `ZenGit` slot!
+    let nx_fixture = scratch.path().join("nextest_out.txt");
+    fs::write(
+        &nx_fixture,
+        "    Starting 3 tests across 1 binary\n\
+         \x20   FAIL [   0.004s] (1/3) zengit::bin cli::tests::empty_stdout_panic\n\
+         \x20 stdout ───\n\
+         \n\
+         \x20   running 1 test\n\
+         \x20   test cli::tests::empty_stdout_panic ... FAILED\n\
+         \n\
+         \x20   failures:\n\
+         \n\
+         \x20   failures:\n\
+         \x20       cli::tests::empty_stdout_panic\n\
+         \n\
+         \x20   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n\
+         \x20 stderr ───\n\
+         \n\
+         \x20   thread 'cli::tests::empty_stdout_panic' panicked at src/cli.rs:88:9:\n\
+         \x20   assertion `left == right` failed\n\
+         \x20   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\
+         \x20 Cancelling due to test failure: 1 test still running\n\
+         \x20   FAIL [   0.005s] (2/3) zengit::bin cli::tests::real_user_stdout\n\
+         \x20 stdout ───\n\
+         \x20   USER_PRINTLN_KEEP_ME=1\n\
+         \x20   running 1 test\n\
+         \x20   test cli::tests::real_user_stdout ... FAILED\n\
+         \x20 stderr ───\n\
+         \x20   thread 'cli::tests::real_user_stdout' panicked at src/cli.rs:99:5:\n\
+         \x20   boom\n\
+         ────────────\n\
+         \x20    Summary [   0.010s] 2/3 tests run: 0 passed, 2 failed, 0 skipped\n\
+         \x20       FAIL [   0.004s] (1/3) zengit::bin cli::tests::empty_stdout_panic\n\
+         \x20       FAIL [   0.005s] (2/3) zengit::bin cli::tests::real_user_stdout\n\
+         warning: 1/3 test was not run due to test failure (run with --no-fail-fast to run all tests, or run with --max-fail)\n\
+         error: test run failed\n",
+    )
+    .unwrap();
+    write_executable(
+        &fake_bin.join("cargo-nextest"),
+        &format!("#!/usr/bin/env bash\ncat '{}'\nexit 100\n", nx_fixture.display()),
+    );
+
+    let nx_out = run_shim(shim_dir.join("cargo-nextest"), &origin_repo, &["nextest", "run"]);
+    assert_eq!(nx_out.status.code(), Some(100));
+    let nx_dist = String::from_utf8_lossy(&nx_out.stdout);
+    assert!(
+        !nx_dist.contains("running 1 test\n    test cli::tests::empty_stdout_panic"),
+        "empty libtest stdout must fold:\n{nx_dist}"
+    );
+    assert!(
+        nx_dist.contains("USER_PRINTLN_KEEP_ME=1"),
+        "real user stdout must be preserved:\n{nx_dist}"
+    );
+    assert!(!nx_dist.contains("RUST_BACKTRACE=1"), "RUST_BACKTRACE hint must fold:\n{nx_dist}");
+    assert!(
+        !nx_dist.contains("Cancelling due to test failure"),
+        "Cancelling notice must fold:\n{nx_dist}"
+    );
+    assert!(
+        !nx_dist.contains("not run due to test failure"),
+        "post-Summary warning must fold:\n{nx_dist}"
+    );
+    assert!(
+        !nx_dist.contains("error: test run failed"),
+        "post-Summary error footer must fold:\n{nx_dist}"
+    );
+    assert_eq!(
+        nx_dist.matches("cli::tests::empty_stdout_panic").count(),
+        2,
+        "expected 1 FAIL header + 1 panic thread line (no post-Summary duplicate FAIL):\n{nx_dist}"
+    );
+
+    let ver2 = scratch.cmd().arg("--verify").output().unwrap();
+    assert!(
+        ver2.status.success(),
+        "ztest --verify failed on nextest: {}",
+        String::from_utf8_lossy(&ver2.stderr)
+    );
+
+    // Verify `generic_clone_dir` (`.../zengit-w2r2-a1/repo`) and `origin_repo` (`.../ZenGit`) rolled into ONE `"ZenGit"` project!
+    let st_final = scratch.cmd().args(["--stats", "--json"]).output().unwrap();
+    let st_json = String::from_utf8_lossy(&st_final.stdout);
+    assert!(
+        st_json.contains("\"project\":\"ZenGit\",\"runs\":2,\"explicit_runs\":0,\"shim_runs\":2"),
+        "expected scratch clone `repo` + `ZenGit` to merge into 1 `ZenGit` entry with 2 shim runs: {st_json}"
+    );
+    assert!(
+        !st_json.contains("\"project\":\"repo\""),
+        "generic `repo` label must never leak: {st_json}"
+    );
+}
