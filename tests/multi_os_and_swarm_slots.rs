@@ -238,10 +238,7 @@ fn telemetry_rolls_up_linked_worktrees_splits_shim_vs_explicit_and_migrates_v3()
     let shim_dir = scratch.path().join("shims");
     let real_dir = scratch.path().join("real-bin");
     fs::create_dir_all(&shim_dir).unwrap();
-    write_executable(
-        &real_dir.join("pytest"),
-        "#!/usr/bin/env bash\necho '10 passed in 0.02s'\n",
-    );
+    write_executable(&real_dir.join("pytest"), "#!/usr/bin/env bash\necho '10 passed in 0.02s'\n");
     #[cfg(unix)]
     std::os::unix::fs::symlink(common::ztest_bin(), shim_dir.join("pytest")).unwrap();
     #[cfg(windows)]
@@ -265,7 +262,8 @@ fn telemetry_rolls_up_linked_worktrees_splits_shim_vs_explicit_and_migrates_v3()
     assert!(r1.status.success());
 
     // 2. Automatic stand-in `pytest` inside linked worktree `feat-lane-1` (must roll up into `CanvasApp`!)
-    let shim_bin = if cfg!(windows) { shim_dir.join("pytest.exe") } else { shim_dir.join("pytest") };
+    let shim_bin =
+        if cfg!(windows) { shim_dir.join("pytest.exe") } else { shim_dir.join("pytest") };
     let r2 = std::process::Command::new(&shim_bin)
         .current_dir(&wt_dir)
         .env("PATH", &path_env)
