@@ -8,53 +8,69 @@ use std::sync::atomic::AtomicBool;
 use std::{
     env,
     fs::{self, File, OpenOptions},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
-        atomic::{AtomicU32, Ordering},
+        Mutex, OnceLock,
+        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use crate::simd::find_byte;
+
 static TEMP_SEQ: AtomicU32 = AtomicU32::new(1);
+static NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(unix)]
+static CACHED_EUID: AtomicU32 = AtomicU32::new(u32::MAX);
+static CACHED_SETID: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = normal, 2 = elevated
+static STDOUT_KIND: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = other, 2 = pipe, 3 = socket
 #[cfg(unix)]
 static FILE_SIZE_SIG_SET: AtomicBool = AtomicBool::new(false);
+static VALIDATED_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-macro_rules! int_at {
-    ($name:ident, $ty:ty, $conv:ident, $n:literal) => {
-        #[inline(always)]
-        pub(crate) fn $name(b: &[u8], off: usize) -> $ty {
-            <$ty>::$conv(b[off..off + $n].try_into().unwrap())
-        }
-    };
+#[inline(always)]
+pub(crate) fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(b[off..off + 8].try_into().unwrap())
 }
-int_at!(le_u16, u16, from_le_bytes, 2);
-int_at!(le_u32, u32, from_le_bytes, 4);
-int_at!(le_i32, i32, from_le_bytes, 4);
-int_at!(le_u64, u64, from_le_bytes, 8);
 
 #[cfg(unix)]
 #[inline]
 pub(crate) fn euid() -> u32 {
-    unsafe { libc::geteuid() }
+    let cached = CACHED_EUID.load(Ordering::Relaxed);
+    if cached != u32::MAX {
+        return cached;
+    }
+    let v = unsafe { libc::geteuid() };
+    CACHED_EUID.store(v, Ordering::Relaxed);
+    v
 }
 
 /// True when running setuid, setgid, or `AT_SECURE` (untrusted caller environment).
 #[inline]
 pub(crate) fn is_elevated_setid() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    unsafe {
-        libc::getauxval(libc::AT_SECURE) != 0
-            || libc::getuid() != libc::geteuid()
-            || libc::getgid() != libc::getegid()
+    let cached = CACHED_SETID.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached == 2;
     }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    unsafe {
-        libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid()
-    }
-    #[cfg(not(unix))]
-    false
+    let elevated = {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            libc::getauxval(libc::AT_SECURE) != 0
+                || libc::getuid() != libc::geteuid()
+                || libc::getgid() != libc::getegid()
+        }
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        unsafe {
+            libc::getuid() != libc::geteuid() || libc::getgid() != libc::getegid()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    CACHED_SETID.store(if elevated { 2 } else { 1 }, Ordering::Relaxed);
+    elevated
 }
 
 /// Ignore `SIGXFSZ` during internal cache/log writes so small `ulimit -f` degrades cache writes cleanly.
@@ -73,17 +89,18 @@ pub(crate) fn ignore_file_size_signal() {
     }
 }
 
-/// Async-signal-safe restore before `exec`ing or spawning user commands.
+/// Async-signal-safe restore right before `exec`ing a passthrough tool.
 pub(crate) fn restore_file_size_signal() {
     #[cfg(unix)]
-    if FILE_SIZE_SIG_SET.load(Ordering::Relaxed) {
+    if FILE_SIZE_SIG_SET.swap(false, Ordering::Relaxed) {
         unsafe {
             libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
         }
     }
 }
 
-/// Fast `memchr`-accelerated byte subslice search.
+/// SIMD-accelerated byte subslice search (fast on both glibc and static `musl`).
+#[inline]
 pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -91,19 +108,15 @@ pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if haystack.len() < needle.len() {
         return false;
     }
-    let (first, limit, mut off) = (needle[0], haystack.len() - needle.len() + 1, 0usize);
+    let (first, last, nlen) = (needle[0], needle[needle.len() - 1], needle.len());
+    let limit = haystack.len() - nlen + 1;
+    let mut off = 0usize;
     while off < limit {
-        #[cfg(unix)]
-        let rel = unsafe {
-            let base = haystack.as_ptr().add(off);
-            let found = libc::memchr(base.cast(), i32::from(first), limit - off);
-            (!found.is_null()).then(|| (found as usize) - (base as usize))
+        let Some(r) = find_byte(&haystack[off..limit], first) else {
+            return false;
         };
-        #[cfg(not(unix))]
-        let rel = haystack[off..limit].iter().position(|&b| b == first);
-        let Some(r) = rel else { return false };
         let idx = off + r;
-        if &haystack[idx..idx + needle.len()] == needle {
+        if haystack[idx + nlen - 1] == last && &haystack[idx..idx + nlen] == needle {
             return true;
         }
         off = idx + 1;
@@ -111,72 +124,38 @@ pub(crate) fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// Returns `2` if `STDOUT_FILENO` is a FIFO pipe, `3` if a socket, or `1` otherwise.
 #[inline]
-pub(crate) fn stdout_is_tty() -> bool {
-    #[cfg(unix)]
-    unsafe {
-        libc::isatty(libc::STDOUT_FILENO) == 1
+pub(crate) fn stdout_pipe_or_socket_kind() -> u8 {
+    let cached = STDOUT_KIND.load(Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
     }
-    #[cfg(windows)]
-    {
-        win_handle_is_console(-11i32 as u32)
-    }
-    #[cfg(not(any(unix, windows)))]
-    false
-}
-
-#[inline]
-pub(crate) fn has_stdio_tty() -> bool {
-    static TTY: OnceLock<bool> = OnceLock::new();
-    *TTY.get_or_init(|| {
+    let kind = {
         #[cfg(unix)]
         unsafe {
-            libc::isatty(libc::STDIN_FILENO) == 1
-                || libc::isatty(libc::STDOUT_FILENO) == 1
-                || libc::isatty(libc::STDERR_FILENO) == 1
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(libc::STDOUT_FILENO, &mut st) == 0 {
+                match st.st_mode & libc::S_IFMT {
+                    libc::S_IFIFO => 2,
+                    libc::S_IFSOCK => 3,
+                    _ => 1,
+                }
+            } else {
+                1
+            }
         }
         #[cfg(windows)]
         {
-            win_handle_is_console(-10i32 as u32)
-                || win_handle_is_console(-11i32 as u32)
-                || win_handle_is_console(-12i32 as u32)
+            if win_handle_is_pipe(-11i32 as u32) { 2 } else { 1 }
         }
         #[cfg(not(any(unix, windows)))]
-        false
-    })
-}
-
-#[inline]
-pub(crate) fn stdout_is_pipe_or_socket() -> bool {
-    #[cfg(unix)]
-    unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        libc::fstat(libc::STDOUT_FILENO, &mut st) == 0
-            && matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
-    }
-    #[cfg(windows)]
-    {
-        win_handle_is_pipe(-11i32 as u32)
-    }
-    #[cfg(not(any(unix, windows)))]
-    false
-}
-
-#[cfg(windows)]
-fn win_handle_is_console(std_id: u32) -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
-        fn GetConsoleMode(h: *mut core::ffi::c_void, mode: *mut u32) -> i32;
-    }
-    unsafe {
-        let h = GetStdHandle(std_id);
-        if h.is_null() || h == (-1isize as *mut core::ffi::c_void) {
-            return false;
+        {
+            1
         }
-        let mut mode = 0u32;
-        GetConsoleMode(h, &mut mode) != 0
-    }
+    };
+    STDOUT_KIND.store(kind, Ordering::Relaxed);
+    kind
 }
 
 #[cfg(windows)]
@@ -192,51 +171,36 @@ fn win_handle_is_pipe(std_id: u32) -> bool {
     }
 }
 
-pub(crate) fn open_nonblocking_ro(p: &Path) -> io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    opts.custom_flags(libc::O_NONBLOCK);
-    opts.open(p)
-}
-
-pub(crate) fn is_executable_file(p: &Path) -> bool {
-    let Ok(meta) = fs::metadata(p) else { return false };
-    #[cfg(unix)]
-    {
-        meta.is_file() && (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    meta.is_file()
-}
-
-pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let file = open_nonblocking_ro(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(ErrorKind::InvalidData, "non-regular or oversize"));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-    (buf.len() <= max_bytes)
-        .then_some(buf)
-        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "oversize"))
-}
-
 pub(crate) fn open_private_rw(path: &Path, truncate: bool) -> io::Result<File> {
     ignore_file_size_signal();
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let f = opts.open(path)?;
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                create_private_dir_all(parent)?;
+            }
+            opts.open(path)?
+        }
+        Err(e) => return Err(e),
+    };
     #[cfg(unix)]
     {
         let m = f.metadata()?;
         if !m.is_file() || m.uid() != euid() {
             return Err(io::Error::new(ErrorKind::PermissionDenied, "untrusted cache file"));
         }
-        if (m.permissions().mode() & 0o777) != 0o600 {
+        let mode = m.permissions().mode();
+        if (mode & 0o022) != 0 || ((mode & 0o077) != 0 && m.nlink() > 1) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "unsafe group/world or hardlinked cache file permissions",
+            ));
+        }
+        if (mode & 0o777) != 0o600 && m.nlink() <= 1 {
             f.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -271,8 +235,13 @@ pub(crate) fn open_private_ro_meta(path: &Path) -> Option<(File, fs::Metadata)> 
         if (mode & 0o022) != 0 {
             return None;
         }
-        if (mode & 0o077) != 0 && f.set_permissions(fs::Permissions::from_mode(0o600)).is_err() {
-            return None;
+        if (mode & 0o077) != 0 {
+            if m.nlink() > 1 {
+                return None;
+            }
+            if f.set_permissions(fs::Permissions::from_mode(0o600)).is_err() {
+                return None;
+            }
         }
     }
     Some((f, m))
@@ -281,15 +250,21 @@ pub(crate) fn open_private_ro_meta(path: &Path) -> Option<(File, fs::Metadata)> 
 pub(crate) fn open_private_temp(target: &Path, tag: &str) -> io::Result<(File, PathBuf)> {
     ignore_file_size_signal();
     let pid = std::process::id();
-    for _ in 0..16 {
+    for attempt in 0..16u8 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = target.with_extension(format!("{tag}.tmp.{pid}.{seq}"));
+        let nonce = os_csprng_u64() as u32;
+        let tmp = target.with_extension(format!("{tag}.tmp.{pid}.{seq}.{nonce:08x}"));
         let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        opts.read(true).write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         match opts.open(&tmp) {
             Ok(f) => return Ok((f, tmp)),
+            Err(e) if e.kind() == ErrorKind::NotFound && attempt == 0 => {
+                if let Some(parent) = target.parent() {
+                    create_private_dir_all(parent)?;
+                }
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -323,10 +298,48 @@ pub(crate) fn atomic_replace_file(staged: &Path, target: &Path) -> io::Result<()
 
 pub(crate) fn atomic_write_private(target: &Path, tag: &str, payload: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
-        create_private_dir_all(parent)?;
+        ensure_private_dir_cached(parent)?;
     }
     let (mut f, tmp) = open_private_temp(target, tag)?;
     let res = f.write_all(payload);
+    drop(f);
+    let res = res.and_then(|()| atomic_replace_file(&tmp, target));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Writes an ordinary user file (`0644` on Unix) atomically via a sibling temp file WITHOUT
+/// tightening existing parent directory permissions (`0755` -> `0700`) and refusing symlinked parents.
+pub(crate) fn atomic_write_public_file(target: &Path, tag: &str, payload: &[u8]) -> io::Result<()> {
+    let Some(parent) = target.parent() else {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "missing parent dir"));
+    };
+    for anc in parent.ancestors() {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if let Ok(m) = fs::symlink_metadata(anc)
+            && m.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "refusing symlinked parent directory",
+            ));
+        }
+    }
+    fs::create_dir_all(parent)?;
+    let m = fs::symlink_metadata(parent)?;
+    if m.file_type().is_symlink() {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "symlinked directory"));
+    }
+    let (mut f, tmp) = open_private_temp(target, tag)?;
+    let res = f.write_all(payload);
+    #[cfg(unix)]
+    if res.is_ok() {
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o644));
+    }
     drop(f);
     let res = res.and_then(|()| atomic_replace_file(&tmp, target));
     if res.is_err() {
@@ -383,6 +396,23 @@ pub(crate) fn write_all_at_file(file: &File, buf: &[u8], offset: u64) -> io::Res
         let _ = (file, buf, offset);
         Err(io::Error::new(ErrorKind::Unsupported, "unsupported platform"))
     }
+}
+
+fn ensure_private_dir_cached(dir: &Path) -> io::Result<()> {
+    if let Ok(g) = VALIDATED_DIRS.lock()
+        && g.iter().any(|p| p == dir)
+        && dir.is_dir()
+    {
+        return Ok(());
+    }
+    create_private_dir_all(dir)?;
+    if let Ok(mut g) = VALIDATED_DIRS.lock()
+        && g.len() < 16
+        && !g.iter().any(|p| p == dir)
+    {
+        g.push(dir.to_path_buf());
+    }
+    Ok(())
 }
 
 pub(crate) fn create_private_dir_all(dir: &Path) -> io::Result<()> {
@@ -488,9 +518,80 @@ pub(crate) fn runs_dir() -> Option<PathBuf> {
     cache_base_dir().map(|b| b.join("runs"))
 }
 
+pub(crate) fn same_metadata_identity(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        a.len() == b.len() && a.modified().ok() == b.modified().ok()
+    }
+}
+
+pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+            return ca == cb;
+        }
+        a == b
+    }
+}
+
 #[inline]
-pub(crate) fn now_epoch_secs() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs()
+pub(crate) fn now_epoch_millis() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64
+}
+
+/// Returns a per-call unique 64-bit random value seeded once per process from OS CSPRNG.
+pub(crate) fn os_csprng_u64() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let base = *SEED.get_or_init(|| {
+        let mut b = [0u8; 8];
+        let ok = {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::getrandom(b.as_mut_ptr().cast(), 8, libc::GRND_NONBLOCK) == 8
+            }
+            #[cfg(all(unix, not(target_os = "linux")))]
+            {
+                use std::io::Read as _;
+                OpenOptions::new().read(true).open("/dev/urandom").is_ok_and(|mut f| f.read_exact(&mut b).is_ok())
+            }
+            #[cfg(windows)]
+            {
+                #[link(name = "bcrypt")]
+                unsafe extern "system" {
+                    fn BCryptGenRandom(
+                        h: *mut core::ffi::c_void,
+                        p: *mut u8,
+                        n: u32,
+                        f: u32,
+                    ) -> i32;
+                }
+                unsafe { BCryptGenRandom(std::ptr::null_mut(), b.as_mut_ptr(), 8, 2) == 0 }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        };
+        if ok && b != [0u8; 8] {
+            u64::from_le_bytes(b)
+        } else {
+            monotonic_nanos() ^ ((std::process::id() as u64).rotate_left(32))
+        }
+    });
+    let seq = NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    crate::auth::mix64(base.wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
 }
 
 #[inline]

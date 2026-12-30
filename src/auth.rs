@@ -1,5 +1,6 @@
-//! Fast non-cryptographic mixing (`mix64`, `fnv1a_128`, `fast_hash64`), 8-lane superscalar
-//! NH-SipHash, SipHash-2-4 MACs, and OS CSPRNG per-user `0600` key management (`ztest.key`).
+//! Fast non-cryptographic mixing (`mix64`, `fast_hash64`, `fast_hash128`,
+//! `CommutativeHash128`), 8-lane superscalar NH-SipHash, SipHash-2-4 MACs, and OS CSPRNG
+//! per-user `0600` key management (`ztest.key`).
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -8,7 +9,6 @@ use std::{
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
 };
 
 use crate::sys::{
@@ -23,19 +23,11 @@ pub(crate) const fn mix64(mut h: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-#[inline]
-pub(crate) fn fnv1a_128(bytes: &[u8]) -> u128 {
-    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
-    for &b in bytes {
-        h = (h ^ (b as u128)).wrapping_mul(0x0000000001000000000000000000013b);
-    }
-    h
-}
-
 const LANE_K: u64 = 0x9e37_79b9_7f4a_7c15;
+const LANE_K2: u64 = 0xd6e8_feb8_6659_fd93;
 
 #[inline(always)]
-fn fold_mul128(a: u64, b: u64) -> u64 {
+pub(crate) fn fold_mul128(a: u64, b: u64) -> u64 {
     let p = (a as u128).wrapping_mul(b as u128);
     (p as u64) ^ ((p >> 64) as u64)
 }
@@ -48,9 +40,9 @@ fn tail_u64(rem: &[u8]) -> u64 {
 }
 
 #[inline]
-pub(crate) fn fast_hash64(bytes: &[u8]) -> u64 {
+pub(crate) fn fast_hash64_seeded(bytes: &[u8], seed: u64) -> u64 {
     if bytes.len() < 64 {
-        let mut s = LANE_K ^ (bytes.len() as u64);
+        let mut s = seed ^ LANE_K ^ (bytes.len() as u64);
         let (chunks, rem) = bytes.as_chunks::<8>();
         for ch in chunks {
             s = fold_mul128(s ^ u64::from_le_bytes(*ch), 0xbf58_476d_1ce4_e5b9);
@@ -60,7 +52,8 @@ pub(crate) fn fast_hash64(bytes: &[u8]) -> u64 {
         }
         return mix64(s);
     }
-    let mut lanes = [1, 2, 3, 4, 5, 6, 7, 8].map(|i: u64| mix64(LANE_K.wrapping_mul(i)));
+    let mut lanes =
+        [1, 2, 3, 4, 5, 6, 7, 8].map(|i: u64| mix64(seed ^ LANE_K.wrapping_mul(i)));
     let step = |l: u64, w: u64| {
         let x = (l ^ w).wrapping_mul(LANE_K);
         x ^ (x >> 32)
@@ -79,7 +72,91 @@ pub(crate) fn fast_hash64(bytes: &[u8]) -> u64 {
         let idx = chunks.len() & 7;
         lanes[idx] = step(lanes[idx], tail_u64(rem));
     }
-    lanes.iter().fold(LANE_K ^ (bytes.len() as u64), |h, &l| mix64(h ^ l))
+    lanes.iter().fold(seed ^ LANE_K ^ (bytes.len() as u64), |h, &l| mix64(h ^ l))
+}
+
+#[inline]
+pub(crate) fn fast_hash64(bytes: &[u8]) -> u64 {
+    fast_hash64_seeded(bytes, 0)
+}
+
+#[inline]
+pub(crate) fn fast_hash128(bytes: &[u8]) -> u128 {
+    let lo = fast_hash64_seeded(bytes, 0);
+    let hi = fast_hash64_seeded(bytes, LANE_K2);
+    (lo as u128) | ((hi as u128) << 64)
+}
+
+/// Zero-allocation, order-independent 128-bit multiset accumulator for environment variables
+/// and directory-tree entries (eliminates per-entry heap `Vec` allocations and \(O(N \log N)\) sorts).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CommutativeHash128 {
+    sum_lo: u64,
+    sum_hi: u64,
+    xor_lo: u64,
+    xor_hi: u64,
+    count: u64,
+}
+
+impl CommutativeHash128 {
+    #[inline]
+    pub(crate) fn insert_u128(&mut self, item: u128) {
+        let lo = mix64(item as u64 ^ 0xa076_1d64_78bd_642f);
+        let hi = mix64(((item >> 64) as u64) ^ 0xe703_7ed1_a0b4_28db);
+        self.sum_lo = self.sum_lo.wrapping_add(lo);
+        self.sum_hi = self.sum_hi.wrapping_add(hi.wrapping_add(u64::from(self.sum_lo < lo)));
+        self.xor_lo ^= lo.rotate_left(17) ^ hi;
+        self.xor_hi ^= hi.rotate_left(41) ^ lo;
+        self.count = self.count.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn insert_kv(&mut self, k: &[u8], v: &[u8]) {
+        let kh0 = fast_hash64_seeded(k, 0x1111_2222_3333_4444);
+        let kh1 = fast_hash64_seeded(k, 0x5555_6666_7777_8888);
+        let vh0 = fast_hash64_seeded(v, kh0);
+        let vh1 = fast_hash64_seeded(v, kh1);
+        let lo = fold_mul128(kh0 ^ (k.len() as u64), vh0 ^ 0x9e37_79b9_7f4a_7c15);
+        let hi = fold_mul128(kh1 ^ (v.len() as u64), vh1 ^ 0xbf58_476d_1ce4_e5b9);
+        self.insert_u128((lo as u128) | ((hi as u128) << 64));
+    }
+
+    #[inline]
+    pub(crate) fn insert_fs_entry(
+        &mut self,
+        parent_hash: u64,
+        name: &[u8],
+        kind_tag: u64,
+        a: u64,
+        b: u64,
+        c: u64,
+    ) {
+        let nh0 = fast_hash64_seeded(name, parent_hash ^ kind_tag);
+        let nh1 = fast_hash64_seeded(name, parent_hash.rotate_left(29) ^ LANE_K2);
+        let lo = mix64(
+            fold_mul128(nh0 ^ a, b ^ 0xa076_1d64_78bd_642f)
+                .wrapping_add(fold_mul128(c, kind_tag ^ 0x94d0_49bb_1331_11eb)),
+        );
+        let hi = mix64(
+            fold_mul128(nh1 ^ b, c ^ 0xe703_7ed1_a0b4_28db)
+                .wrapping_add(fold_mul128(a, kind_tag.rotate_left(13) ^ LANE_K)),
+        );
+        self.insert_u128((lo as u128) | ((hi as u128) << 64));
+    }
+
+    #[inline]
+    pub(crate) fn finish(self, domain_salt: u64) -> u128 {
+        let a = mix64(self.sum_lo ^ self.xor_lo ^ self.count ^ domain_salt);
+        let b = mix64(
+            self.sum_hi
+                ^ self.xor_hi
+                ^ self.count.rotate_left(32)
+                ^ domain_salt.wrapping_mul(LANE_K),
+        );
+        let lo = mix64(a ^ b.rotate_left(23));
+        let hi = mix64(b ^ a.rotate_left(37));
+        (lo as u128) | ((hi as u128) << 64)
+    }
 }
 
 #[inline(always)]
@@ -182,9 +259,32 @@ pub(crate) fn body_mac_tag(secret: &[u8; 32], magic: &[u8; 8], body: &[u8]) -> u
     siphash24_keyed(secret, &msg)
 }
 
+#[inline]
+pub(crate) fn sign_domain_body(magic: &[u8; 8], body: &[u8]) -> Option<[u8; 8]> {
+    let secret = cache_secret()?;
+    Some(body_mac_tag(&secret, magic, body).to_le_bytes())
+}
+
+#[inline]
+pub(crate) fn verify_domain_body(magic: &[u8; 8], body: &[u8], tag: &[u8; 8]) -> bool {
+    let Some(secret) = cache_secret() else { return false };
+    let expected = body_mac_tag(&secret, magic, body).to_le_bytes();
+    let mut diff = 0u8;
+    for i in 0..8 {
+        diff |= expected[i] ^ tag[i];
+    }
+    diff == 0
+}
+
 static SECRET_CACHE: Mutex<Option<(PathBuf, [u8; 32])>> = Mutex::new(None);
 
 fn fill_os_csprng(fresh: &mut [u8; 32]) -> bool {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::getrandom(fresh.as_mut_ptr().cast(), 32, 0) == 32 && *fresh != [0u8; 32] {
+            return true;
+        }
+    }
     #[cfg(unix)]
     {
         OpenOptions::new()
@@ -272,12 +372,9 @@ pub(crate) fn cache_secret_in_dir(dir: &Path) -> Option<[u8; 32]> {
         State::Missing | State::Invalid => {
             create_private_dir_all(dir).ok()?;
             let lock_file = open_private_rw(&dir.join("ztest.key.lock"), false).ok()?;
-            let dl = Instant::now() + Duration::from_secs(2);
-            while lock_file.try_lock().is_err() {
-                if Instant::now() >= dl {
-                    return valid_opt(read_existing(&key_path));
-                }
-                std::thread::sleep(Duration::from_millis(2));
+            // Block in kernel `flock` instead of busy-polling across 512 cold-start agents.
+            if lock_file.lock().is_err() {
+                return valid_opt(read_existing(&key_path));
             }
             let rechecked = match read_existing(&key_path) {
                 State::Valid(v) => Some(v),

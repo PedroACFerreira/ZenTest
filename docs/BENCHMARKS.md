@@ -6,11 +6,12 @@ All measurements were collected on a Linux `x86_64` workstation (AMD Ryzen 9 995
 
 | Metric | `ztest` 0.1.0 (static `musl`) | `ztest` 0.1.0 (`gnu`) | `rtk` 1.4.0 | Ratio vs `rtk` |
 | :--- | ---: | ---: | ---: | ---: |
-| Stripped binary size | **1,013 KiB** (0 dynamic libs) | **925 KiB** | 13,800 KiB | **up to 14.9x smaller** |
-| CLI startup (`hyperfine -N`, median) | **0.14 ms** | **0.32 ms** | 0.83 ms | **up to 5.8x faster** |
-| Startup CPU instructions | **19,797** | 84,110 | 1,498,163 | **up to 75x fewer** |
-| Peak RSS on 100 MiB noisy ANSI stream | **3.39 MiB** | **3.66 MiB** | 6.29 MiB | **1.8x lower RAM** |
-| 100 MiB stream distillation time | **81.6 ms** (1.20 GiB/s) | **94.6 ms** (1.03 GiB/s) | N/A | > 1 GiB/s single-pass |
+| Stripped binary size | **1,077 KiB** (0 dynamic libs) | **980 KiB** | 13,800 KiB | **up to 14.1x smaller** |
+| CLI startup (`hyperfine -N`, min / mean) | **0.12 ms / 0.18 ms** | **0.29 ms / 0.35 ms** | 0.83 ms | **up to 6.9x faster** |
+| Supervised wrapper overhead (`ztest --stats`) | **0.11 ms** (`111 µs` CPU) | **0.21 ms** (`215 µs` CPU) | N/A | sub-millisecond |
+| Peak RSS on 100 MiB noisy ANSI stream (`/usr/bin/time -v`) | **0.53 MiB** (`544 KiB`) | **2.35 MiB** (`2,408 KiB`) | 6.29 MiB | **up to 11.5x lower RAM** |
+| 100 MiB stream distillation time (`x86_64-avx2` single-pass) | **43.0 ms** (`2.27 GiB/s`) | **39.1 ms** (`2.50 GiB/s`) | N/A | **up to 2.50 GiB/s** |
+| 100 MiB stream CPU cycles / IPC (`perf stat`) | **221.5M cycles** (`5.75 IPC`) | **243.8M cycles** (`5.02 IPC`) | N/A | single-pass AVX2 |
 
 ## 2. Token Compression and Zero-Lost-Signal Recall
 
@@ -33,6 +34,13 @@ Measured on a 200-module, 2,000-test Python repository with real `pytest`, `ruff
 | :--- | ---: | ---: | ---: |
 | 2-file leaf edit: `ztest quick` vs full `pytest -q` | 1,109.9 ms | **436.3 ms** | **2.5x faster** |
 | Fresh `git worktree`: `ztest check` vs `ruff check . && ty check .` | 29.3 ms | **1.39 ms** | **21.0x faster** |
-| Warm `ztest check` on `ZenTest` Rust crate vs `cargo clippy` | 1,130.0 ms | **0.78 ms** | **up to 1,400x faster** |
+| Warm `ztest check` on `ZenTest` Rust crate vs `cargo clippy` | 1,130.0 ms | **0.73 ms** | **up to 1,540x faster** |
+
+## 4. Massive-Swarm Coalescing and Lock-Merged Telemetry
+
+Measured with 128 concurrent agent processes carrying distinct per-agent session variables (`AGENT_ID`, `CLAUDE_SESSION_ID`, `CURSOR_TRACE_ID`, `TERM_SESSION_ID`, `TMUX_PANE`):
+
+- **128-agent singleflight storm (`ZTFLGHT3`):** All 128 concurrent `ztest run` / `ztest check` callers coalesce onto **1** underlying execution via session-env-invariant flight keys plus a 15 ms burst window, cutting 127 duplicate compiler/test invocations to zero.
+- **Zero-lost-update telemetry (`ZTSTATS3`):** Exclusive `flock` + `pread`/`pwrite` updates on `~/.cache/ztest/v1/stats.bin` (`128 B` fixed record) preserve 128/128 concurrent run counts, saved-token totals, coalesced milliseconds, cache hits, and wrapper CPU overhead (`ztest --stats`).
 
 Run `ztest --bench` on your own machine to reproduce the 100 MiB streaming throughput, failure-recall check, and startup comparison locally.

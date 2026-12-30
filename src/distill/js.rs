@@ -6,11 +6,12 @@ use crate::cli::RunnerKind;
 pub(crate) struct JsParser {
     kind: RunnerKind,
     in_failure_block: bool,
+    in_jest_summary_replay: bool,
 }
 
 impl JsParser {
     pub(crate) fn new(kind: RunnerKind) -> Self {
-        Self { kind, in_failure_block: false }
+        Self { kind, in_failure_block: false, in_jest_summary_replay: false }
     }
 }
 
@@ -22,55 +23,119 @@ impl LanguageParser for JsParser {
         }
 
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if self.in_failure_block && !self.in_jest_summary_replay {
+                acc.push_diag(line);
+            }
+            return;
+        }
 
-        // Vitest / Jest summary footers
-        if parse_vitest_or_jest_summary(trimmed, acc) {
-            self.in_failure_block = false;
+        // Jest replays all failures a second time after `Summary of all failing tests`; skip
+        // duplicating diagnostics if we already captured them inline!
+        if trimmed == "Summary of all failing tests" && acc.has_diag() {
             acc.flush_stack();
+            self.in_failure_block = false;
+            self.in_jest_summary_replay = true;
             acc.folded_lines += 1;
             return;
         }
 
-        // Vitest startup & passing file/test lines
-        if trimmed.starts_with("RUN  v")
-            || trimmed.starts_with("Duration ")
-            || trimmed.starts_with("Start at ")
-            || (trimmed.starts_with("Test Files ") && !trimmed.contains("failed"))
-            || (trimmed.starts_with("Test Suites:") && !trimmed.contains("failed"))
-            || trimmed.starts_with("Snapshots:")
-            || trimmed.starts_with("Time:")
-            || trimmed == "Ran all test suites."
-        {
-            acc.saw_structured_summary = true;
-            acc.folded_lines += 1;
-            return;
+        // First-byte dispatch for summary/progress/failure banners (`Opus A10`)
+        match trimmed.as_bytes()[0] {
+            b'T' => {
+                if parse_vitest_or_jest_summary(trimmed, acc) {
+                    self.in_failure_block = false;
+                    self.in_jest_summary_replay = false;
+                    acc.flush_stack();
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if (trimmed.starts_with("Test Files ") && !trimmed.contains("failed"))
+                    || (trimmed.starts_with("Test Suites:") && !trimmed.contains("failed"))
+                    || trimmed.starts_with("Time:")
+                {
+                    acc.saw_structured_summary = true;
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if trimmed.starts_with("Type Errors") {
+                    self.in_failure_block = true;
+                    acc.push_diag(line);
+                    return;
+                }
+            }
+            b'R' if trimmed.starts_with("RUN  v") || trimmed == "Ran all test suites." => {
+                acc.saw_structured_summary = true;
+                acc.folded_lines += 1;
+                return;
+            }
+            b'D' if trimmed.starts_with("Duration ") => {
+                acc.saw_structured_summary = true;
+                acc.folded_lines += 1;
+                return;
+            }
+            b'S' => {
+                if trimmed.starts_with("Start at ")
+                    || (trimmed.starts_with("Snapshots:") && !trimmed.contains("failed"))
+                {
+                    acc.saw_structured_summary = true;
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if trimmed.starts_with("Snapshots:") && trimmed.contains("failed") {
+                    acc.saw_structured_summary = true;
+                    acc.push_diag(line);
+                    return;
+                }
+            }
+            b'P' if trimmed.starts_with("PASS ") => {
+                self.in_failure_block = false;
+                acc.saw_structured_summary = true;
+                if let Some((p, s)) = extract_paren_test_counts(trimmed) {
+                    acc.passed += p;
+                    acc.skipped += s;
+                }
+                acc.folded_lines += 1;
+                return;
+            }
+            b'F' => {
+                if let Some(rest) = trimmed.strip_prefix("FAIL ") {
+                    acc.flush_stack();
+                    self.in_failure_block = !self.in_jest_summary_replay;
+                    acc.saw_structured_summary = true;
+                    if let Some(spec) = rest.split_whitespace().next() {
+                        acc.record_failed_target(spec);
+                    }
+                    if !self.in_jest_summary_replay {
+                        acc.push_diag(line);
+                    } else {
+                        acc.folded_lines += 1;
+                    }
+                    return;
+                }
+            }
+            _ => {}
         }
 
-        // Passing suite / test lines (`✓ src/foo.test.ts (12 tests) 8ms`, `PASS src/foo.test.ts`, `√ ...`)
-        if trimmed.starts_with("PASS ") || trimmed.starts_with("✓ ") || trimmed.starts_with("√ ")
-        {
+        // Unicode status prefixes (`✓`, `√`, `❯`, `⎯⎯⎯`, `●`, `×`, `✕`)
+        if trimmed.starts_with("✓ ") || trimmed.starts_with("√ ") {
             self.in_failure_block = false;
             acc.saw_structured_summary = true;
-            if let Some(n) = extract_paren_test_count(trimmed) {
-                acc.passed += n;
-            } else if !trimmed.starts_with("PASS ") {
+            if let Some((p, s)) = extract_paren_test_counts(trimmed) {
+                acc.passed += p;
+                acc.skipped += s;
+            } else {
                 acc.passed += 1;
             }
             acc.folded_lines += 1;
             return;
         }
 
-        // Jest `● Console` is console logging (not a test failure unless exit != 0!)
-        if trimmed == "● Console" {
-            self.in_failure_block = false;
-            acc.note_non_passing_tail(line);
-            return;
-        }
-
-        // Failing suite / test headers (`FAIL src/a.test.ts`, `× test name`, `✕ test name`, `● Suite › test`, `⎯⎯⎯ Failed`)
-        if let Some(rest) = trimmed.strip_prefix("FAIL ") {
-            acc.flush_stack();
-            self.in_failure_block = true;
+        // Vitest failing suite header (`❯ src/cart.test.ts (2 tests | 1 failed)`)
+        if let Some(rest) = trimmed.strip_prefix("❯ ")
+            && !self.in_failure_block
+            && rest.contains("failed)")
+        {
             acc.saw_structured_summary = true;
             if let Some(spec) = rest.split_whitespace().next() {
                 acc.record_failed_target(spec);
@@ -78,13 +143,25 @@ impl LanguageParser for JsParser {
             acc.push_diag(line);
             return;
         }
+
+        if trimmed == "● Console" {
+            self.in_failure_block = false;
+            acc.note_non_passing_tail(line);
+            return;
+        }
+
         if trimmed.starts_with("⎯⎯⎯") || trimmed.starts_with("● ") {
             acc.flush_stack();
+            if self.in_jest_summary_replay && trimmed.starts_with("● ") {
+                acc.folded_lines += 1;
+                return;
+            }
             self.in_failure_block = true;
             acc.saw_structured_summary = true;
             acc.push_diag(line);
             return;
         }
+
         if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") {
             self.in_failure_block = true;
             acc.failed += 1;
@@ -93,7 +170,16 @@ impl LanguageParser for JsParser {
             return;
         }
 
-        if self.in_failure_block {
+        // Vitest `typecheck` / `tsc` diagnostics (`error TS2322:`, `src/x.ts:10:5 - error TS...`)
+        if trimmed.contains("error TS") {
+            self.in_failure_block = true;
+            acc.push_diag(line);
+            return;
+        }
+
+        if self.in_jest_summary_replay {
+            acc.folded_lines += 1;
+        } else if self.in_failure_block {
             acc.push_diag_with_stack_filter(line, self.kind);
         } else {
             acc.note_non_passing_tail(line);
@@ -113,7 +199,7 @@ impl JsParser {
         let t = line.trim();
         if t.is_empty()
             || t.starts_with("Found 0 warnings and 0 errors")
-            || (t.starts_with("Finished in ") && acc.diag_lines.is_empty())
+            || (t.starts_with("Finished in ") && !acc.has_diag())
         {
             acc.saw_structured_summary = true;
             if !t.is_empty() {
@@ -122,19 +208,34 @@ impl JsParser {
             return;
         }
         if t.starts_with("! ") || t.contains(": warning") {
-            acc.warnings.add(t);
+            if acc.warnings.add(t) {
+                acc.push_diag(line);
+            } else {
+                acc.folded_lines += 1;
+            }
+            return;
         }
         acc.push_diag(line);
     }
 }
 
-fn extract_paren_test_count(trimmed: &str) -> Option<usize> {
+fn extract_paren_test_counts(trimmed: &str) -> Option<(usize, usize)> {
     let (_, after) = trimmed.split_once('(')?;
     let (inside, _) = after.split_once(')')?;
-    let mut it = inside.split_whitespace();
-    let n: usize = it.next()?.parse().ok()?;
-    let unit = it.next()?;
-    (unit == "test" || unit == "tests").then_some(n)
+    let mut passed = None;
+    let mut skipped = 0usize;
+    for seg in inside.split('|') {
+        let mut it = seg.split_whitespace();
+        let Some(n_tok) = it.next() else { continue };
+        let Ok(n) = n_tok.parse::<usize>() else { continue };
+        let Some(unit) = it.next() else { continue };
+        match unit {
+            "test" | "tests" | "passed" => passed = Some(n),
+            "skipped" | "todo" => skipped += n,
+            _ => {}
+        }
+    }
+    passed.map(|p| (p.saturating_sub(skipped), skipped))
 }
 
 fn parse_vitest_or_jest_summary(trimmed: &str, acc: &mut DistillAccumulator) -> bool {
@@ -146,13 +247,14 @@ fn parse_vitest_or_jest_summary(trimmed: &str, acc: &mut DistillAccumulator) -> 
         return false;
     };
     let mut matched = false;
+    let mut sum_skipped = 0usize;
     let cleaned = rest.split('(').next().unwrap_or(rest);
     for seg in cleaned.split(['|', ',']) {
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        if toks.len() >= 2
-            && let Ok(n) = toks[0].parse::<usize>()
+        let mut it = seg.split_whitespace();
+        if let (Some(n_tok), Some(kind_tok)) = (it.next(), it.next())
+            && let Ok(n) = n_tok.parse::<usize>()
         {
-            match toks[1] {
+            match kind_tok {
                 "passed" => {
                     acc.passed = n;
                     matched = true;
@@ -162,7 +264,7 @@ fn parse_vitest_or_jest_summary(trimmed: &str, acc: &mut DistillAccumulator) -> 
                     matched = true;
                 }
                 "skipped" | "todo" => {
-                    acc.skipped += n;
+                    sum_skipped += n;
                     matched = true;
                 }
                 _ => {}
@@ -171,6 +273,9 @@ fn parse_vitest_or_jest_summary(trimmed: &str, acc: &mut DistillAccumulator) -> 
     }
     if matched {
         acc.saw_structured_summary = true;
+        if sum_skipped > 0 {
+            acc.skipped = sum_skipped;
+        }
     }
     matched
 }

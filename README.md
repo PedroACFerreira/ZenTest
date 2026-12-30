@@ -22,11 +22,11 @@
   </picture>
 </p>
 
-`ztest` runs your existing `pytest`, `cargo test`, `cargo nextest`, `vitest`, `jest`, or `go test` and prints a short result with the exact exit code. It ships as a `~1 MiB` Rust binary (`925 KiB` `gnu`, `1,013 KiB` static `musl`). In an interactive terminal or when JSON/JUnit output is requested, `ztest` hands straight off to your stock runner unchanged.
+`ztest` runs your existing `pytest`, `cargo test`, `cargo nextest`, `vitest`, `jest`, or `go test` and prints a short result with the exact exit code. It ships as a `~1 MiB` Rust binary (`980 KiB` `gnu`, `1,077 KiB` static `musl`). In an interactive terminal or when JSON/JUnit output is requested, `ztest` hands straight off to your stock runner unchanged.
 
 - **Less to read, with the failures intact.** Output shrinks by up to `99.9%` on passing runs (`12,616` to `9` estimated tokens) and up to `95.8%` on failing runs, keeping every compiler error, assertion diff, panic, parallel Go subtest log, and crash tail in our test fixtures while saving up to `64 MiB` of raw output per run in `~/.cache/ztest/runs`.
-- **Shorter waits between edits.** `ztest quick` runs the tests your edit can reach ordered by historical co-failure (`436 ms` vs `1,110 ms` full `pytest`, up to `2.5x` faster on a 2,000-test repo). `ztest check` skips `cargo clippy`, `ruff`, `ty`, `oxlint`, `sqruff`, and `go vet` runs that already passed on the same code and lockfile state across worktrees (`1.39 ms` vs `29.3 ms` `ruff + ty`, up to `21x` faster).
-- **Works with the coding agent you already use.** `ztest --audit-agents --fix` installs a short skill file for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, and Aider without editing `AGENTS.md` or touching `rg`, `find`, `cat`, or `git`. Adding `--shims` links loop-safe stand-ins for `pytest`, `vitest`, `jest`, and `nextest` (`--cargo-shim` opts `cargo` in separately) so agents benefit automatically even when they forget.
+- **Shorter waits between edits.** `ztest quick` runs the tests your edit can reach ordered by historical co-failure (`436 ms` vs `1,110 ms` full `pytest`, up to `2.5x` faster on a 2,000-test repo). `ztest check` skips `cargo clippy`, `ruff`, `ty`, `oxlint`, `sqruff`, and `go vet` runs that already passed on the same code and lockfile state across worktrees (`1.39 ms` vs `29.3 ms` `ruff + ty`, up to `21x` faster; `0.73 ms` warm Rust check with zero child processes).
+- **Works with the coding agent and swarm you already use.** `ztest --audit-agents --fix` installs a short skill file for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor without editing `AGENTS.md` or touching `rg`, `find`, `cat`, or `git`. Adding `--shims` links loop-safe stand-ins for `pytest`, `vitest`, `jest`, and `nextest` (`--cargo-shim` opts `cargo` in separately) that coexist cleanly with compiler shims like `kache` and `sccache` and coalesce 100+ concurrent agent bursts onto a single test run.
 
 ## Install
 
@@ -65,13 +65,14 @@ ztest run pytest
 ztest run go test ./...
 ztest log latest --lines 1:80
 
-# Check workspace wiring, wire coding agents, or run local 100 MiB stream benchmarks
+# Check workspace wiring, inspect local telemetry, wire coding agents, or benchmark 100 MiB streams
 ztest --doctor
+ztest --stats
 ztest --audit-agents --fix
 ztest --bench
 ```
 
-Re-running `install.sh` with `--uninstall` (or `install.ps1 -Uninstall` on Windows) removes `ztest` shims, restores any `.bak-pre-ztest` backup, and deletes installed skill files. Set `ZTEST_RAW=1` or `ZTEST_BYPASS=1` to bypass distillation for one command.
+Re-running `install.sh` with `--uninstall` (or `install.ps1 -Uninstall` on Windows) removes `ztest` shims, restores any `.bak-pre-ztest` backup, and deletes installed skill files. Set `ZTEST_RAW=1` or `ZTEST_BYPASS=1` to bypass distillation for one command, or `ZTEST_TELEMETRY=0` to disable local `~/.cache/ztest/v1/stats.bin` counters.
 
 ## Benchmarks
 
@@ -80,8 +81,8 @@ Re-running `install.sh` with `--uninstall` (or `install.ps1 -Uninstall` on Windo
 | 1,000 passing `cargo test` lines | 50,464 B (~12,616 tok) | **38 B (~9 tok)** | **up to 99.9% fewer tokens** |
 | 500 `pytest` tests, 1 `AssertionError`, 47 warnings | 34,820 B (~8,705 tok) | **1,460 B (~365 tok)** | **up to 95.8% fewer tokens** |
 | Parallel `go test -v` (`=== PAUSE` / `=== CONT` fail) | `rtk` 1.4.0 (dropped error) | **412 B (kept `raft_test.go:89`)** | **100% fixture recall** |
-| CLI startup (`hyperfine -N`) & binary size vs `rtk` 1.4.0 | 0.83 ms / 13.8 MiB | **0.14 ms (`musl`) / 1.0 MiB** | **up to 5.8x faster / 14x smaller** |
-| 100 MiB noisy ANSI build/test stream & peak memory | 6.29 MiB (`rtk` startup RSS) | **81.6 ms (1.20 GiB/s) / 3.39 MiB** | **1.8x lower wrapper RSS** |
+| CLI startup (`hyperfine -N`) & binary size vs `rtk` 1.4.0 | 0.83 ms / 13.8 MiB | **0.12 ms min (`musl`) / 1.05 MiB** | **up to 6.9x faster / 13x smaller** |
+| 100 MiB noisy ANSI build/test stream & peak memory | 6.29 MiB (`rtk` startup RSS) | **39.1 ms (`2.50 GiB/s` `gnu`) / 0.53 MiB (`musl`)** | **up to 11.5x lower wrapper RSS** |
 | 2-file edit on 2,000-test repo (`ztest quick` vs `pytest`) | 1,109.9 ms | **436.3 ms** | **up to 2.5x faster** |
 | Warm cross-worktree Python check (`ruff` + `ty`) | 29.3 ms | **1.39 ms** | **up to 21x faster** |
 

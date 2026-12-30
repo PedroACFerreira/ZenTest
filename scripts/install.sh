@@ -108,7 +108,7 @@ restore_or_remove_shim() {
 
 if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling ZenTest from $INSTALL_DIR ..."
-  for tool in pytest vitest jest nextest cargo; do
+  for tool in pytest vitest jest nextest cargo-nextest cargo go ruff ty oxlint; do
     restore_or_remove_shim "$tool"
   done
   rm -f "$INSTALL_DIR/ztest"

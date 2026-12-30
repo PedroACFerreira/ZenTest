@@ -1,4 +1,4 @@
-//! Lossless-on-failure streaming parser for Python (`pytest`, `unittest`, `ruff`, `ty`, `pyright`).
+//! Lossless-on-failure streaming parser for Python (`pytest`, `pytest-xdist`, `unittest`, `ruff`, `ty`, `pyright`).
 
 use super::{DistillAccumulator, LanguageParser};
 use crate::cli::RunnerKind;
@@ -17,6 +17,7 @@ pub(crate) struct PythonParser {
     in_captured_call: bool,
     nested_session_depth: usize,
     in_unittest_fail: bool,
+    in_fatal: bool,
     dot_passed: usize,
     dot_skipped: usize,
     fail_dot_lines: Vec<String>,
@@ -30,6 +31,7 @@ impl PythonParser {
             in_captured_call: false,
             nested_session_depth: 0,
             in_unittest_fail: false,
+            in_fatal: false,
             dot_passed: 0,
             dot_skipped: 0,
             fail_dot_lines: Vec::new(),
@@ -51,7 +53,6 @@ impl LanguageParser for PythonParser {
         let trimmed = line.trim();
 
         // Track `--- Captured stdout/stderr/log ... ---` and nested `pytester` sessions inside `FAILURES`/`ERRORS`
-        // so inner `=== FAILURES ===`, `___ inner_test ___`, or `=== short test summary info ===` never break outer FAILURES!
         if self.section == PySection::FailuresOrErrors {
             if line.starts_with("---") && trimmed.ends_with("---") && line.contains("Captured ") {
                 self.in_captured_call = true;
@@ -145,7 +146,6 @@ impl LanguageParser for PythonParser {
             }
             PySection::Warnings => {
                 if trimmed.starts_with("-- Docs: https://docs.pytest.org") {
-                    // `-- Docs:` is always the closing line of pytest's warnings summary!
                     self.section = PySection::SessionOrProgress;
                     acc.folded_lines += 1;
                     return;
@@ -161,26 +161,52 @@ impl LanguageParser for PythonParser {
             }
             PySection::ShortSummary => {
                 if let Some(rest) = trimmed.strip_prefix("FAILED ") {
-                    let node_id = rest.split(" - ").next().unwrap_or(rest).trim();
+                    let node_id = strip_pytest_reason_outside_brackets(rest);
                     acc.record_failed_target(node_id);
                     acc.push_diag(line);
                 } else if let Some(rest) = trimmed.strip_prefix("ERROR ") {
-                    let node_id = rest.split(" - ").next().unwrap_or(rest).trim();
+                    let node_id = strip_pytest_reason_outside_brackets(rest);
                     acc.record_failed_target(node_id);
                     acc.push_diag(line);
-                } else if trimmed.starts_with("SKIPPED ") || trimmed.starts_with("XFAIL ") {
+                } else if trimmed.starts_with("SKIPPED ")
+                    || trimmed.starts_with("XFAIL ")
+                    || (trimmed.contains(" in ") && parse_pytest_final_banner(trimmed, acc))
+                {
                     acc.folded_lines += 1;
                 } else if !trimmed.is_empty() {
                     acc.push_diag(line);
                 }
             }
             PySection::SessionOrProgress => {
+                if trimmed.starts_with("Fatal Python error:")
+                    || trimmed.starts_with("Windows fatal exception:")
+                {
+                    self.in_fatal = true;
+                    acc.push_diag(line);
+                    return;
+                }
+                if self.in_fatal {
+                    if line.starts_with("===") || trimmed.starts_with("[gw") {
+                        self.in_fatal = false;
+                    } else {
+                        acc.push_diag_with_stack_filter(line, self.kind);
+                        return;
+                    }
+                }
                 if is_pytest_header_line(trimmed) {
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
                     return;
                 }
-                // Verbose per-test status: `tests/test_x.py::test_ok PASSED [ 12%]`
+                // Collection failure (`ERROR collecting tests/foo.py`)
+                if let Some(col_target) = trimmed.strip_prefix("ERROR collecting ") {
+                    acc.saw_structured_summary = true;
+                    acc.failed += 1;
+                    acc.record_failed_target(col_target.trim());
+                    acc.push_diag(line);
+                    return;
+                }
+                // Verbose per-test status (standard AND `pytest-xdist` `[gw0] [ 12%] PASSED tests/...`)
                 if let Some((node_id, status)) = split_pytest_verbose_status(trimmed) {
                     acc.saw_structured_summary = true;
                     match status {
@@ -216,7 +242,7 @@ impl LanguageParser for PythonParser {
                     }
                     return;
                 }
-                if parse_pytest_final_banner(trimmed, acc) {
+                if trimmed.contains(" in ") && parse_pytest_final_banner(trimmed, acc) {
                     acc.folded_lines += 1;
                     return;
                 }
@@ -236,7 +262,7 @@ impl LanguageParser for PythonParser {
         if acc.skipped == 0 && self.dot_skipped > 0 {
             acc.skipped = self.dot_skipped;
         }
-        if acc.diag_lines.is_empty() {
+        if !acc.has_diag() {
             for dl in self.fail_dot_lines.drain(..) {
                 acc.push_diag(&dl);
             }
@@ -259,8 +285,14 @@ impl PythonParser {
             }
             return;
         }
-        if (t.starts_with("warning:") || t.contains(": warning:")) && !acc.warnings.add(t) {
-            acc.folded_lines += 1;
+        if t.starts_with("warning:") || t.contains(": warning:") {
+            // Record in `acc.warnings` (for exit 0 summary) AND push unique warnings into `diag_buf`
+            // so `--deny-warnings` (`exit != 0`) preserves every unique warning!
+            if acc.warnings.add(t) {
+                acc.push_diag(line);
+            } else {
+                acc.folded_lines += 1;
+            }
             return;
         }
         acc.push_diag(line);
@@ -268,7 +300,7 @@ impl PythonParser {
 
     fn feed_unittest_line(&mut self, line: &str, acc: &mut DistillAccumulator) {
         let t = line.trim();
-        if t.starts_with("======") && t.len() >= 40 {
+        if line.starts_with("======") && t.len() >= 60 && t.bytes().all(|b| b == b'=') {
             self.in_unittest_fail = true;
             acc.push_diag(line);
             return;
@@ -277,12 +309,14 @@ impl PythonParser {
             if let Some(rest) = t.strip_prefix("FAIL: ").or_else(|| t.strip_prefix("ERROR: ")) {
                 acc.failed += 1;
                 if let Some((meth, cls_part)) = rest.split_once(" (") {
-                    let cls = cls_part.trim_end_matches(')');
-                    let suffix = format!(".{meth}");
+                    // Strip closing `)` AND any trailing ` [i=1]` unittest `subTest` parameters!
+                    let cls = cls_part.split(')').next().unwrap_or(cls_part).trim();
+                    let meth_clean = meth.split_whitespace().next().unwrap_or(meth);
+                    let suffix = format!(".{meth_clean}");
                     let target = if cls.ends_with(&suffix) {
                         cls.to_string()
                     } else {
-                        format!("{cls}.{meth}")
+                        format!("{cls}.{meth_clean}")
                     };
                     acc.record_failed_target(&target);
                 }
@@ -308,9 +342,17 @@ impl PythonParser {
             acc.saw_structured_summary = true;
             return;
         }
-        if !t.is_empty() && t.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E')) {
-            self.dot_passed += t.bytes().filter(|&b| b == b'.').count();
-            self.dot_skipped += t.bytes().filter(|&b| b == b's').count();
+        if !t.is_empty()
+            && matches!(t.as_bytes()[0], b'.' | b's' | b'F' | b'E')
+            && t.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E'))
+        {
+            for b in t.bytes() {
+                match b {
+                    b'.' => self.dot_passed += 1,
+                    b's' => self.dot_skipped += 1,
+                    _ => {}
+                }
+            }
             acc.saw_structured_summary = true;
             acc.folded_lines += 1;
             return;
@@ -329,6 +371,26 @@ impl PythonParser {
     }
 }
 
+/// Strips ` - <AssertionError...>` from `FAILED <nodeid> - <reason>` ONLY outside `[...]` brackets,
+/// so parametrized IDs like `tests/test_a.py::test_x[a - b] - AssertionError` stay 100% intact!
+fn strip_pytest_reason_outside_brackets(rest: &str) -> &str {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b' ' if depth == 0 && bytes.get(i..i + 3) == Some(b" - ") => {
+                return rest[..i].trim();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    rest.trim()
+}
+
 fn parse_unittest_ran_line(t: &str, acc: &mut DistillAccumulator) {
     acc.saw_structured_summary = true;
     if let Some(n) = t
@@ -343,16 +405,37 @@ fn parse_unittest_ran_line(t: &str, acc: &mut DistillAccumulator) {
 }
 
 fn is_pytest_header_line(t: &str) -> bool {
-    t.starts_with("platform ")
-        || t.starts_with("rootdir:")
-        || t.starts_with("configfile:")
-        || t.starts_with("plugins:")
-        || t.starts_with("cachedir:")
-        || (t.starts_with("collected ") && t.contains(" item"))
-        || t == "collecting ... "
+    match t.as_bytes().first().copied().unwrap_or(0) {
+        b'p' => t.starts_with("platform ") || t.starts_with("plugins:"),
+        b'r' => t.starts_with("rootdir:"),
+        b'c' => {
+            t.starts_with("configfile:")
+                || t.starts_with("cachedir:")
+                || (t.starts_with("collected ") && t.contains(" item"))
+                || t == "collecting ... "
+        }
+        b'g' => t.starts_with("gw0 ") && t.contains(" ok"),
+        _ => false,
+    }
 }
 
-fn split_pytest_verbose_status(t: &str) -> Option<(&str, &str)> {
+/// Parses both standard pytest verbose lines (`tests/a.py::t1 PASSED [ 50%]`) AND
+/// `pytest-xdist` verbose lines (`[gw0] [ 50%] PASSED tests/a.py::t1` / `[gw1] FAILED tests/a.py::t2`).
+fn split_pytest_verbose_status(mut t: &str) -> Option<(&str, &str)> {
+    // Strip leading `[gw0]`, `[gw12]`, etc.
+    if let Some(after_gw) = t.strip_prefix("[gw")
+        && let Some((_, rest)) = after_gw.split_once(']')
+    {
+        t = rest.trim_start();
+    }
+    // Strip leading `[ 12%]` (xdist progress style)
+    if let Some(after_lb) = t.strip_prefix('[')
+        && let Some((pct, rest)) = after_lb.split_once("%]")
+        && pct.trim().bytes().all(|b| b.is_ascii_digit())
+    {
+        t = rest.trim_start();
+    }
+    // Strip trailing `[ 12%]` (standard pytest style)
     let core = if t.ends_with("%]")
         && let Some(lb) = t.rfind('[')
     {
@@ -360,6 +443,18 @@ fn split_pytest_verbose_status(t: &str) -> Option<(&str, &str)> {
     } else {
         t
     };
+
+    // Form 1 (xdist): `PASSED tests/a.py::test_1` or `FAILED tests/a.py::test_1 - reason`
+    if let Some((status, rhs)) = core.split_once(' ')
+        && matches!(status, "PASSED" | "FAILED" | "SKIPPED" | "ERROR" | "XFAIL" | "XPASS")
+    {
+        let node = strip_pytest_reason_outside_brackets(rhs.trim());
+        if node.contains("::") || node.ends_with(".py") {
+            return Some((node, status));
+        }
+    }
+
+    // Form 2 (standard): `tests/a.py::test_1 PASSED`
     let (lhs, status) = core.rsplit_once(' ')?;
     if lhs.contains("::")
         && matches!(status, "PASSED" | "FAILED" | "SKIPPED" | "ERROR" | "XFAIL" | "XPASS")
@@ -370,17 +465,14 @@ fn split_pytest_verbose_status(t: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Single-pass pytest dot-progress parser (`Opus A10` + `DeepSeek D8`).
 fn parse_pytest_dot_line(t: &str) -> Option<(usize, usize, bool)> {
     let core = if t.ends_with("%]")
         && let Some(lb) = t.rfind('[')
     {
         t[..lb].trim_end()
-    } else if !t.is_empty()
-        && t.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E' | b'x' | b'X'))
-    {
-        t
     } else {
-        return None;
+        t
     };
     let dots = if let Some((path_part, d)) = core.rsplit_once(' ') {
         if !(path_part.ends_with(".py") || path_part.contains('/')) {
@@ -390,20 +482,22 @@ fn parse_pytest_dot_line(t: &str) -> Option<(usize, usize, bool)> {
     } else {
         core
     };
-    if dots.is_empty()
-        || !dots.bytes().all(|b| matches!(b, b'.' | b's' | b'F' | b'E' | b'x' | b'X'))
-    {
+    if dots.is_empty() {
         return None;
     }
-    let p = dots.bytes().filter(|&b| matches!(b, b'.' | b'x')).count();
-    let s = dots.bytes().filter(|&b| b == b's').count();
-    let f = dots.bytes().any(|b| matches!(b, b'F' | b'E'));
+    let (mut p, mut s, mut f) = (0usize, 0usize, false);
+    for b in dots.bytes() {
+        match b {
+            b'.' | b'x' | b'X' => p += 1,
+            b's' => s += 1,
+            b'F' | b'E' => f = true,
+            _ => return None,
+        }
+    }
     Some((p, s, f))
 }
 
 fn is_pytest_final_banner_shape(inner: &str) -> bool {
-    // Matches any closing pytest session banner (`=== 1 passed in 0.01s ===`,
-    // `=== no tests ran in 0.01s ===`, `=== 2 tests collected in 0.01s ===`, `=== ... in 75.2s (0:01:15) ===`).
     let Some((lhs, dur_part)) = inner.rsplit_once(" in ") else {
         return false;
     };
@@ -420,35 +514,36 @@ fn parse_pytest_final_banner(inner: &str, acc: &mut DistillAccumulator) -> bool 
     let Some((counts_part, dur_part)) = inner.rsplit_once(" in ") else {
         return false;
     };
-    // Pytest prints either `in 1.42s` or `in 75.20s (0:01:15)` for runs > 60s!
     let dur_tok = dur_part.split_whitespace().next().unwrap_or("");
-    if !dur_tok.ends_with('s')
+    if dur_tok.len() < 2
+        || !dur_tok.ends_with('s')
         || !dur_tok[..dur_tok.len() - 1].bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
         return false;
     }
     let mut matched_any = false;
+    let mut banner_passed = 0usize;
+    let mut banner_failed = 0usize;
+    let mut banner_skipped = 0usize;
     for seg in counts_part.split(',') {
-        let toks: Vec<&str> = seg.split_whitespace().collect();
-        if toks.len() >= 2
-            && let Ok(n) = toks[0].parse::<usize>()
+        let mut it = seg.split_whitespace();
+        if let (Some(n_tok), Some(kind_tok)) = (it.next(), it.next())
+            && let Ok(n) = n_tok.parse::<usize>()
         {
-            match toks[1] {
+            match kind_tok {
                 "passed" | "xfailed" | "xpassed" => {
-                    acc.passed = acc.passed.max(n);
+                    banner_passed += n;
                     matched_any = true;
                 }
                 "failed" | "error" | "errors" => {
-                    acc.failed = acc.failed.max(n);
+                    banner_failed += n;
                     matched_any = true;
                 }
-                "skipped" | "deselected" => {
-                    if toks[1] == "skipped" {
-                        acc.skipped = acc.skipped.max(n);
-                    }
+                "skipped" => {
+                    banner_skipped += n;
                     matched_any = true;
                 }
-                "warning" | "warnings" => {
+                "deselected" | "warning" | "warnings" | "subtests" => {
                     matched_any = true;
                 }
                 _ => {}
@@ -457,6 +552,15 @@ fn parse_pytest_final_banner(inner: &str, acc: &mut DistillAccumulator) -> bool 
     }
     if matched_any {
         acc.saw_structured_summary = true;
+        if banner_passed > 0 {
+            acc.passed = acc.passed.max(banner_passed);
+        }
+        if banner_failed > 0 {
+            acc.failed = acc.failed.max(banner_failed);
+        }
+        if banner_skipped > 0 {
+            acc.skipped = acc.skipped.max(banner_skipped);
+        }
     }
     matched_any
 }

@@ -1,337 +1,644 @@
-//! Loop-safe wrapper shim resolution (`ZTEST_SELF7C3E9A`), PID-tagged `ZTEST_SEEN_BINS`
-//! recursion breaker, `.bak-pre-ztest` fallback, and repo-local `.venv` / `node_modules/.bin` lookup.
+//! Safe `PATH` next-binary resolver (zero-`canonicalize` fast path), `ZTEST_SEEN_BINS` bounded
+//! loop breaker, and 4-way set-associative stock-tool content hash cache.
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    io::{self, Read},
+    io::Read,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::{
-    auth::{cache_secret, keyed_fast_hash64},
-    sys::{
-        cache_v1_dir, contains_subslice, is_executable_file, open_nonblocking_ro, open_private_ro,
-        open_private_rw, read_exact_at_file, write_all_at_file,
-    },
+    auth::fast_hash64,
+    sys::{atomic_write_private, cache_v1_dir, open_private_rw, same_file_identity},
 };
 
-/// Embedded `.rodata` marker recognizing another `ztest` binary up to `16 MiB` (`black_box` in `main`).
-#[used]
-pub(crate) static ZTEST_SELF_MARKER: [u8; 16] = *b"ZTEST_SELF7C3E9A";
+pub const SEEN_BINS_ENV: &str = "ZTEST_SEEN_BINS";
+const MAX_WRAPPER_HOPS: usize = 6;
 
-pub(crate) const SHIM_SCRIPT_MARKER: &[u8] = b"# ztest-managed-shim";
+/// Default opt-in wrapper tools (deliberately excludes `pytest` unless explicitly named, and NEVER
+/// overwrites any non-`ztest` file or script such as `~/.local/bin/pytest`!).
+pub const DEFAULT_WRAPPER_TOOLS: &[&str] =
+    &["cargo", "cargo-nextest", "vitest", "jest", "go", "ruff", "ty", "oxlint"];
+
+struct SelfExeIdentity {
+    canon: Option<PathBuf>,
+    tag: u64,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+}
+
+fn self_exe_identity() -> &'static SelfExeIdentity {
+    static SELF_ID: OnceLock<SelfExeIdentity> = OnceLock::new();
+    SELF_ID.get_or_init(|| {
+        let exe = env::current_exe().ok();
+        let canon = exe.as_deref().and_then(|p| fs::canonicalize(p).ok()).or(exe);
+        #[cfg(unix)]
+        let dev_ino = canon.as_deref().and_then(|p| {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::metadata(p).ok()?;
+            Some((m.dev(), m.ino()))
+        });
+        #[cfg(unix)]
+        let tag = dev_ino.map_or(0, |(d, i)| {
+            let mut b = [0u8; 16];
+            b[..8].copy_from_slice(&d.to_le_bytes());
+            b[8..].copy_from_slice(&i.to_le_bytes());
+            fast_hash64(&b)
+        });
+        #[cfg(not(unix))]
+        let tag = canon
+            .as_deref()
+            .map_or(0, |p| fast_hash64(p.to_string_lossy().as_bytes()));
+        SelfExeIdentity {
+            canon,
+            tag,
+            #[cfg(unix)]
+            dev_ino,
+        }
+    })
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedTool {
+    pub path: PathBuf,
+    pub next_seen: OsString,
+    pub is_stock_binary: bool,
+    pub nested_reentry: bool,
+}
+
+/// Resolves the next real executable for `tool_name` along `PATH` without ever re-entering `ztest`
+/// or looping across wrapper chains (`<= 4` hops), using direct `(dev, ino)` metadata checks to
+/// skip `canonicalize()` `readlink` chains on non-symlinks (`1-2` syscalls instead of `12+`!).
+pub(crate) fn resolve_real_tool(tool_name: &str) -> Result<ResolvedTool, String> {
+    resolve_real_tool_os(std::ffi::OsStr::new(tool_name))
+}
+
+pub(crate) fn resolve_real_tool_os(tool_name: &std::ffi::OsStr) -> Result<ResolvedTool, String> {
+    let disp = tool_name.to_string_lossy();
+    let self_id = self_exe_identity();
+    let (prior_hops, mut seen) = parse_seen_bins(&env::var_os(SEEN_BINS_ENV), self_id.tag);
+    let nested_reentry = prior_hops >= 1;
+    if prior_hops >= MAX_WRAPPER_HOPS {
+        return Err(format!(
+            "ztest wrapper recursion limit ({MAX_WRAPPER_HOPS} hops) exceeded while resolving `{disp}`"
+        ));
+    }
+    if let Some(ref sc) = self_id.canon
+        && !seen.iter().any(|p| p == sc)
+    {
+        seen.push(sc.clone());
+    }
+
+    // Explicit path with separator (`./script.sh`, `/usr/bin/cargo`, including non-UTF-8 paths!)
+    let req_path = Path::new(tool_name);
+    if req_path.components().count() > 1 {
+        let Ok(meta) = fs::metadata(req_path) else {
+            return Err(format!("ztest: `{disp}` not found"));
+        };
+        if !is_executable_meta(req_path, &meta) {
+            return Err(format!("ztest: `{disp}` is not executable"));
+        }
+        if is_self_or_seen(req_path, &meta, self_id, &seen) {
+            return Err(format!("ztest: `{disp}` resolves back to ztest itself"));
+        }
+        let canon = fs::canonicalize(req_path).unwrap_or_else(|_| req_path.to_path_buf());
+        let is_stock = is_stock_binary_meta(&canon, &meta);
+        seen.push(canon);
+        let next_seen = encode_seen_bins(self_id.tag, prior_hops + 1, &seen);
+        return Ok(ResolvedTool {
+            path: req_path.to_path_buf(),
+            next_seen,
+            is_stock_binary: is_stock,
+            nested_reentry,
+        });
+    }
+
+    let path_var = env::var_os("PATH").unwrap_or_default();
+    let exts = executable_extensions();
+    let mut backup_fallback: Option<PathBuf> = None;
+    let mut first_seen_non_self: Option<(PathBuf, fs::Metadata)> = None;
+
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for ext in &exts {
+            let candidate = if ext.is_empty() {
+                dir.join(tool_name)
+            } else {
+                let mut os = tool_name.to_os_string();
+                os.push(ext);
+                dir.join(os)
+            };
+            let Ok(meta) = fs::metadata(&candidate) else {
+                continue;
+            };
+            if !is_executable_meta(&candidate, &meta) {
+                continue;
+            }
+            if is_self_meta(&meta, &candidate, self_id) {
+                // If `--shims` backed up the user's sole `<tool>` to `<tool>.bak-pre-ztest` in
+                // this directory, remember it as a fallback if no other `PATH` entry exists!
+                if backup_fallback.is_none() {
+                    let mut bak_name = tool_name.to_os_string();
+                    bak_name.push(".bak-pre-ztest");
+                    let bak_cand = dir.join(bak_name);
+                    if let Ok(bm) = fs::metadata(&bak_cand)
+                        && is_executable_meta(&bak_cand, &bm)
+                        && !is_self_or_seen(&bak_cand, &bm, self_id, &seen)
+                    {
+                        backup_fallback = Some(bak_cand);
+                    }
+                }
+                continue;
+            }
+            if is_in_seen(&candidate, &meta, &seen) {
+                if first_seen_non_self.is_none() {
+                    first_seen_non_self = Some((candidate, meta));
+                }
+                continue;
+            }
+            let is_stock = is_stock_binary_meta(&candidate, &meta);
+            let seen_entry = if seen.len() <= 1 {
+                match fs::symlink_metadata(&candidate) {
+                    Ok(lm) if !lm.file_type().is_symlink() => candidate.clone(),
+                    _ => fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone()),
+                }
+            } else {
+                let canon = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                if seen.iter().any(|p| p == &canon || same_file_identity(p, &canon)) {
+                    if first_seen_non_self.is_none() {
+                        first_seen_non_self = Some((candidate, meta));
+                    }
+                    continue;
+                }
+                canon
+            };
+            // Always record `seen_entry` (including native ELF shims like `kache/shims/cargo` or
+            // `rustup`!) so wrapper chains never ping-pong, while `first_seen_non_self` below lets
+            // genuine nested subprocesses (`cargo test` spawning `cargo`) re-traverse cleanly!
+            seen.push(seen_entry);
+            let next_seen = encode_seen_bins(self_id.tag, prior_hops + 1, &seen);
+            return Ok(ResolvedTool {
+                path: candidate,
+                next_seen,
+                is_stock_binary: is_stock,
+                nested_reentry,
+            });
+        }
+    }
+
+    if let Some(bak) = backup_fallback
+        && let Ok(bm) = fs::metadata(&bak)
+    {
+        let is_stock = is_stock_binary_meta(&bak, &bm);
+        seen.push(fs::canonicalize(&bak).unwrap_or_else(|_| bak.clone()));
+        let next_seen = encode_seen_bins(self_id.tag, prior_hops + 1, &seen);
+        return Ok(ResolvedTool {
+            path: bak,
+            next_seen,
+            is_stock_binary: is_stock,
+            nested_reentry,
+        });
+    }
+
+    // Subprocess re-entry: every real candidate on `PATH` was already traversed in an outer hop
+    // (e.g., an integration test inside `cargo test` invoking `cargo` again), while `prior_hops`
+    // is still strictly below `MAX_WRAPPER_HOPS`. Reset `seen` to `[self, first_real]` while
+    // advancing `prior_hops + 1` so nested tool invocations succeed AND broken shim cycles still
+    // terminate in <= `MAX_WRAPPER_HOPS` hops!
+    if let Some((reentry_cand, reentry_meta)) = first_seen_non_self {
+        let is_stock = is_stock_binary_meta(&reentry_cand, &reentry_meta);
+        let mut fresh_seen = Vec::with_capacity(2);
+        if let Some(ref sc) = self_id.canon {
+            fresh_seen.push(sc.clone());
+        }
+        fresh_seen.push(
+            fs::canonicalize(&reentry_cand).unwrap_or_else(|_| reentry_cand.clone()),
+        );
+        let next_seen = encode_seen_bins(self_id.tag, prior_hops + 1, &fresh_seen);
+        return Ok(ResolvedTool {
+            path: reentry_cand,
+            next_seen,
+            is_stock_binary: is_stock,
+            nested_reentry,
+        });
+    }
+
+    Err(format!(
+        "ztest: could not locate real `{disp}` binary on PATH (checked all entries outside ztest)"
+    ))
+}
 
 #[inline]
-pub(crate) fn same_file_identity(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(unix)]
-    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
-        use std::os::unix::fs::MetadataExt;
-        return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-    }
-    #[cfg(not(unix))]
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        return ca == cb;
-    }
-    false
-}
-
-/// Parses `ZTEST_SEEN_BINS` (`<pid>=<path1>:<path2>...`), honoring ONLY entries created by our
-/// own PID (`execvp` shim chain) or our immediate parent PID (`ztest` -> wrapper shim), so
-/// legitimate nested `cargo`/`pytest` invocations inside test suites never hit false exit-127 skips!
-pub(crate) fn parse_seen_bins_env() -> Vec<PathBuf> {
-    let Some(raw) = env::var_os("ZTEST_SEEN_BINS") else { return Vec::new() };
-    let bytes = raw.as_encoded_bytes();
-    let Some(eq_pos) = bytes.iter().position(|&b| b == b'=') else {
-        return env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect();
-    };
-    let lhs = &bytes[..eq_pos];
-    if lhs.is_empty() || !lhs.iter().all(u8::is_ascii_digit) {
-        return env::split_paths(&raw).filter(|p| !p.as_os_str().is_empty()).collect();
-    }
-    let Ok(origin_pid) = std::str::from_utf8(lhs).ok().unwrap_or("").parse::<u32>() else {
-        return Vec::new();
-    };
-    let my_pid = std::process::id();
-    #[cfg(unix)]
-    let my_ppid = unsafe { libc::getppid() as u32 };
-    #[cfg(not(unix))]
-    let my_ppid = origin_pid;
-
-    if origin_pid != my_pid && origin_pid != my_ppid {
-        return Vec::new();
-    }
-    // Reconstruct the OsStr tail losslessly after `=`
-    let s = raw.to_string_lossy();
-    let tail = s.split_once('=').map_or("", |(_, r)| r);
-    env::split_paths(tail).filter(|p| !p.as_os_str().is_empty()).collect()
-}
-
-pub(crate) fn encode_seen_bins_env(seen: &[PathBuf]) -> Option<OsString> {
-    if seen.is_empty() {
-        return None;
-    }
-    let mut out = OsString::from(format!("{}=", std::process::id()));
-    out.push(env::join_paths(seen).ok()?);
-    Some(out)
-}
-
-fn clean_bin_slot(p: &Path, meta: &fs::Metadata) -> Option<(PathBuf, u64, u64)> {
-    let v1 = cache_v1_dir().filter(|d| d.is_dir())?;
-    let secret = cache_secret()?;
-    let mut raw = Vec::with_capacity(128);
-    raw.extend_from_slice(p.as_os_str().as_encoded_bytes());
-    raw.push(0);
-    raw.extend_from_slice(&meta.len().to_le_bytes());
+fn is_self_meta(meta: &fs::Metadata, candidate: &Path, self_id: &SelfExeIdentity) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        for v in [meta.dev(), meta.ino()] {
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in [meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()] {
-            raw.extend_from_slice(&(v as u64).to_le_bytes());
-        }
+        let _ = candidate;
+        self_id.dev_ino == Some((meta.dev(), meta.ino()))
     }
     #[cfg(not(unix))]
-    if let Ok(mt) = meta.modified()
-        && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
     {
-        raw.extend_from_slice(&d.as_nanos().to_le_bytes());
+        let _ = meta;
+        self_id.canon.as_deref().is_some_and(|sc| same_file_identity(candidate, sc))
     }
-    let key = keyed_fast_hash64(&secret, &raw) | 1;
-    Some((v1.join("stock-tool-bins"), key, (key % 1024) * 8))
 }
 
-/// Checks whether `p` is a `ztest` binary or a `ztest`-managed script shim (never rejecting
-/// stock `#!` scripts like `pytest`, `vitest`, `jest`, or non-ztest shims like `kache`).
-pub(crate) fn is_ztest_shim_binary(p: &Path) -> bool {
-    if let Ok(tgt) = fs::read_link(p)
-        && let Some(fname) = tgt.file_name().and_then(|n| n.to_str())
-        && matches!(
-            fname.to_ascii_lowercase().as_str(),
-            "ztest" | "ztest.exe" | "zentest" | "zentest.exe"
-        )
+#[inline]
+fn is_in_seen(candidate: &Path, meta: &fs::Metadata, seen: &[PathBuf]) -> bool {
+    #[cfg(unix)]
     {
-        return true;
-    }
-    if let Ok(canon) = fs::canonicalize(p)
-        && let Some(fname) = canon.file_name().and_then(|n| n.to_str())
-        && matches!(
-            fname.to_ascii_lowercase().as_str(),
-            "ztest" | "ztest.exe" | "zentest" | "zentest.exe"
-        )
-    {
-        return true;
-    }
-    let Ok(meta) = fs::metadata(p) else { return false };
-    if !meta.is_file() || !(16..=16 * 1024 * 1024).contains(&meta.len()) {
-        return false;
-    }
-    let slot = clean_bin_slot(p, &meta);
-    if let Some((ref table, key, at)) = slot {
-        let mut seen = [0u8; 8];
-        if open_private_ro(table).is_some_and(|f| {
-            read_exact_at_file(&f, &mut seen, at).is_ok() && u64::from_le_bytes(seen) == key
-        }) {
+        use std::os::unix::fs::MetadataExt;
+        if seen.len() <= 1 {
             return false;
         }
-    }
-    match open_nonblocking_ro(p).and_then(|mut f| stream_has_ztest_marker(&mut f)) {
-        Ok(true) => true,
-        Ok(false) => {
-            if let Some((table, key, at)) = slot
-                && let Ok(f) = open_private_rw(&table, false)
+        let cand_di = (meta.dev(), meta.ino());
+        for p in seen {
+            if p == candidate {
+                return true;
+            }
+            if let Ok(pm) = fs::metadata(p)
+                && (pm.dev(), pm.ino()) == cand_di
             {
-                let _ = write_all_at_file(&f, &key.to_le_bytes(), at);
+                return true;
             }
-            false
         }
-        Err(_) => false,
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        seen.iter().any(|p| p == candidate || same_file_identity(p, candidate))
     }
 }
 
-fn stream_has_ztest_marker(f: &mut fs::File) -> io::Result<bool> {
-    let (mut chunk, mut carry, mut total, mut first) = ([0u8; 64 * 1024], 0usize, 0usize, true);
-    while total <= 16 * 1024 * 1024 {
-        match f.read(&mut chunk[carry..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => {
-                total += n;
-                let filled = carry + n;
-                let slice = &chunk[..filled];
-                if first {
-                    first = false;
-                    if contains_subslice(slice, SHIM_SCRIPT_MARKER) {
-                        return Ok(true);
-                    }
-                    // Shebang script (`pytest`, `vitest`, `jest`, etc.): ONLY ours if marked with `SHIM_SCRIPT_MARKER`.
-                    if slice.starts_with(b"#!") {
-                        return Ok(false);
-                    }
-                }
-                if contains_subslice(slice, &ZTEST_SELF_MARKER) {
-                    return Ok(true);
-                }
-                let next_carry = filled.min(16);
-                chunk.copy_within(filled - next_carry..filled, 0);
-                carry = next_carry;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(false)
+#[inline]
+fn is_self_or_seen(
+    candidate: &Path,
+    meta: &fs::Metadata,
+    self_id: &SelfExeIdentity,
+    seen: &[PathBuf],
+) -> bool {
+    is_self_meta(meta, candidate, self_id) || is_in_seen(candidate, meta, seen)
 }
 
-/// Resolves the real executable for `tool_name`, skipping `ztest` shims and `seen_bins`.
-/// When `allow_repo_local` is true, also checks `<repo_root>/.venv/bin/<tool>` and
-/// `<repo_root>/node_modules/.bin/<tool>` if present.
-pub(crate) fn resolve_real_tool_binary(
-    tool_name: &str,
-    seen_bins: &[PathBuf],
-    repo_root: Option<&Path>,
-    allow_repo_local: bool,
-) -> Option<(PathBuf, Vec<PathBuf>)> {
-    let as_path = Path::new(tool_name);
-    let self_exe = env::current_exe().ok();
-    let is_skipped = |cand: &Path| -> bool {
-        if self_exe.as_deref().is_some_and(|me| same_file_identity(cand, me)) {
-            return true;
+fn executable_extensions() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let pathext =
+            env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        let mut v = vec![String::new()];
+        for ext in pathext.split(';').filter(|s| !s.is_empty()) {
+            v.push(ext.to_ascii_lowercase());
         }
-        if is_ztest_shim_binary(cand) {
-            return true;
-        }
-        seen_bins.iter().any(|s| same_file_identity(cand, s))
-    };
-    let finish = |chosen: PathBuf| -> (PathBuf, Vec<PathBuf>) {
-        // Anchor relative paths onto current_dir so `Command::new` never triggers a bare `execvp` PATH loop!
-        let anchored = if chosen.is_relative() {
-            env::current_dir()
-                .map_or_else(|_| PathBuf::from(".").join(&chosen), |d| d.join(&chosen))
-        } else {
-            chosen
-        };
-        let mut next_seen = seen_bins.to_vec();
-        if let Some(me) = &self_exe
-            && !next_seen.iter().any(|s| same_file_identity(s, me))
-        {
-            next_seen.push(me.clone());
-        }
-        if !next_seen.iter().any(|s| same_file_identity(s, &anchored)) {
-            next_seen.push(anchored.clone());
-        }
-        (anchored, next_seen)
-    };
+        v
+    }
+    #[cfg(not(windows))]
+    {
+        vec![String::new()]
+    }
+}
 
-    // Explicit path with directory separator (with `.bak-pre-ztest` + PATH fallback if pointing at a ztest shim!)
-    if as_path.components().count() > 1 && is_executable_file(as_path) {
-        if !is_skipped(as_path) {
-            return Some(finish(as_path.to_path_buf()));
-        }
-        let mut bak_os = as_path.as_os_str().to_os_string();
-        bak_os.push(".bak-pre-ztest");
-        let bak = PathBuf::from(bak_os);
-        if is_executable_file(&bak) && !is_skipped(&bak) {
-            return Some(finish(bak));
-        }
-    } else if as_path.components().count() > 1 {
+#[inline]
+fn is_executable_meta(path: &Path, meta: &fs::Metadata) -> bool {
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// Checks whether `canon` is a genuine binary executable (ELF / Mach-O / PE, >= 4 KiB) rather than
+/// a `#!` shell/python wrapper script, backed by a 4-way set-associative metadata cache (`stock-tool-bins`)
+/// keyed by `(dev, ino, size, mtime, ctime)` so zero-collision swarm lookups take 0 `open`/`read` syscalls!
+fn is_stock_binary_meta(canon: &Path, meta: &fs::Metadata) -> bool {
+    if !meta.is_file() || meta.len() < 4096 {
+        return false;
+    }
+    let key = stock_meta_key(canon, meta);
+    if let Some(cached) = lookup_stock_bin_cache(key) {
+        return cached;
+    }
+    let Ok(mut f) = fs::File::open(canon) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    let is_bin = magic == [0x7f, b'E', b'L', b'F']
+        || magic == [0xfe, 0xed, 0xfa, 0xce]
+        || magic == [0xce, 0xfa, 0xed, 0xfe]
+        || magic == [0xfe, 0xed, 0xfa, 0xcf]
+        || magic == [0xcf, 0xfa, 0xed, 0xfe]
+        || magic == [0xca, 0xfe, 0xba, 0xbe]
+        || &magic[..2] == b"MZ";
+    store_stock_bin_cache(key, is_bin);
+    is_bin
+}
+
+const STOCK_SETS: usize = 64;
+const STOCK_WAYS: usize = 4;
+const STOCK_SLOT_BYTES: usize = 24;
+const STOCK_TABLE_BYTES: usize = STOCK_SETS * STOCK_WAYS * STOCK_SLOT_BYTES;
+
+fn stock_meta_key(path: &Path, meta: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        use std::os::unix::fs::MetadataExt;
+        let mut buf = [0u8; 48];
+        buf[0..8].copy_from_slice(&meta.dev().to_le_bytes());
+        buf[8..16].copy_from_slice(&meta.ino().to_le_bytes());
+        buf[16..24].copy_from_slice(&meta.len().to_le_bytes());
+        buf[24..32].copy_from_slice(&(meta.mtime() as u64).to_le_bytes());
+        buf[32..40].copy_from_slice(&(meta.mtime_nsec() as u64).to_le_bytes());
+        buf[40..48].copy_from_slice(&((meta.ctime() as u64) ^ (meta.ctime_nsec() as u64)).to_le_bytes());
+        let h = crate::auth::fast_hash128(&buf);
+        (h as u64, (h >> 64) as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0u64, |d| d.as_nanos() as u64);
+        let mut v = Vec::with_capacity(64);
+        v.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        v.extend_from_slice(&meta.len().to_le_bytes());
+        v.extend_from_slice(&mtime_ns.to_le_bytes());
+        let h = crate::auth::fast_hash128(&v);
+        (h as u64, (h >> 64) as u64)
+    }
+}
+
+fn lookup_stock_bin_cache((k_lo, k_hi): (u64, u64)) -> Option<bool> {
+    let table_path = cache_v1_dir()?.join("stock-tool-bins.v2");
+    let bytes = fs::read(&table_path).ok()?;
+    if bytes.len() != STOCK_TABLE_BYTES {
         return None;
     }
-
-    let raw_name = as_path.file_name().and_then(|s| s.to_str()).unwrap_or(tool_name);
-    let stem = strip_exe_suffix(raw_name);
-
-    // Explicit env override: `ZTEST_PYTEST_BIN`, `ZTEST_CARGO_BIN`, etc.
-    let env_key = format!(
-        "ZTEST_{}_BIN",
-        stem.chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
-            .collect::<String>()
-    );
-    if let Some(ov) = env::var_os(&env_key).map(PathBuf::from)
-        && is_executable_file(&ov)
-        && !is_skipped(&ov)
-    {
-        return Some(finish(ov));
-    }
-
-    // Repo-local `.venv` or `node_modules/.bin`
-    if allow_repo_local && let Some(root) = repo_root {
-        for rel_dir in local_bin_dirs(stem) {
-            for cand_name in candidate_exe_names(stem) {
-                let cand = root.join(rel_dir).join(&cand_name);
-                if is_executable_file(&cand) && !is_skipped(&cand) {
-                    return Some(finish(cand));
-                }
+    let set_base = ((k_lo as usize) & (STOCK_SETS - 1)) * (STOCK_WAYS * STOCK_SLOT_BYTES);
+    for way in 0..STOCK_WAYS {
+        let off = set_base + way * STOCK_SLOT_BYTES;
+        let sl_lo = u64::from_le_bytes(bytes[off..off + 8].try_into().ok()?);
+        let sl_hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().ok()?);
+        if sl_lo == k_lo && sl_hi == k_hi {
+            let flag = bytes[off + 16];
+            if flag == 1 || flag == 2 {
+                return Some(flag == 2);
             }
-        }
-    }
-
-    // Standard `PATH` walk (mapping empty `""` entries to `"."`) with `.bak-pre-ztest` fallback
-    if let Some(path_var) = env::var_os("PATH") {
-        for raw_dir in env::split_paths(&path_var) {
-            let dir = if raw_dir.as_os_str().is_empty() { PathBuf::from(".") } else { raw_dir };
-            for cand_name in candidate_exe_names(stem) {
-                let cand = dir.join(&cand_name);
-                if is_executable_file(&cand) {
-                    if !is_skipped(&cand) {
-                        return Some(finish(cand));
-                    }
-                    let bak = dir.join(format!("{cand_name}.bak-pre-ztest"));
-                    if is_executable_file(&bak) && !is_skipped(&bak) {
-                        return Some(finish(bak));
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    for sys_dir in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin"] {
-        let cand = Path::new(sys_dir).join(stem);
-        if is_executable_file(&cand) && !is_skipped(&cand) {
-            return Some(finish(cand));
         }
     }
     None
 }
 
-fn strip_exe_suffix(s: &str) -> &str {
-    let low = s.to_ascii_lowercase();
-    for ext in [".exe", ".cmd", ".bat"] {
-        if low.ends_with(ext) {
-            return &s[..s.len() - ext.len()];
+fn store_stock_bin_cache((k_lo, k_hi): (u64, u64), is_bin: bool) {
+    let Some(root) = cache_v1_dir() else { return };
+    let lock_path = root.join("stock-tool-bins.lock");
+    let table_path = root.join("stock-tool-bins.v2");
+    let Ok(lock) = open_private_rw(&lock_path, false) else { return };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    let mut bytes = fs::read(&table_path)
+        .ok()
+        .filter(|b| b.len() == STOCK_TABLE_BYTES)
+        .unwrap_or_else(|| vec![0u8; STOCK_TABLE_BYTES]);
+    let set_base = ((k_lo as usize) & (STOCK_SETS - 1)) * (STOCK_WAYS * STOCK_SLOT_BYTES);
+    let mut chosen_way = 0usize;
+    let mut found = false;
+    for way in 0..STOCK_WAYS {
+        let off = set_base + way * STOCK_SLOT_BYTES;
+        let sl_lo = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap_or([0; 8]));
+        let sl_hi = u64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap_or([0; 8]));
+        if (sl_lo == 0 && sl_hi == 0) || (sl_lo == k_lo && sl_hi == k_hi) {
+            chosen_way = way;
+            found = true;
+            break;
         }
     }
-    s
+    if !found {
+        // Pseudo-random eviction within the 4 ways so hot entries don't thrash slot 0
+        chosen_way = ((fast_hash64(&k_hi.to_le_bytes())) as usize) & (STOCK_WAYS - 1);
+    }
+    let off = set_base + chosen_way * STOCK_SLOT_BYTES;
+    bytes[off..off + 8].copy_from_slice(&k_lo.to_le_bytes());
+    bytes[off + 8..off + 16].copy_from_slice(&k_hi.to_le_bytes());
+    bytes[off + 16] = if is_bin { 2 } else { 1 };
+    let _ = atomic_write_private(&table_path, "stb", &bytes);
 }
 
-fn local_bin_dirs(stem: &str) -> &'static [&'static str] {
-    match stem {
-        "pytest" | "py.test" | "python" | "python3" | "ruff" | "ty" | "pyright" => {
-            if cfg!(windows) {
-                &[".venv/Scripts", "venv/Scripts"]
-            } else {
-                &[".venv/bin", "venv/bin"]
+pub(crate) fn encode_seen_bins(self_tag: u64, hops: usize, paths: &[PathBuf]) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let hdr = format!("{self_tag:016x}:{}:", hops.min(MAX_WRAPPER_HOPS));
+        let mut out = hdr.into_bytes();
+        for (idx, p) in paths.iter().take(MAX_WRAPPER_HOPS).enumerate() {
+            if idx > 0 {
+                out.push(b':');
             }
+            out.extend_from_slice(p.as_os_str().as_bytes());
         }
-        "vitest" | "jest" | "oxlint" | "tsc" => &["node_modules/.bin"],
-        _ => &[],
+        OsString::from_vec(out)
+    }
+    #[cfg(not(unix))]
+    {
+        let joined = env::join_paths(paths.iter().take(MAX_WRAPPER_HOPS)).unwrap_or_default();
+        let mut out = OsString::from(format!("{self_tag:016x}:{}:", hops.min(MAX_WRAPPER_HOPS)));
+        out.push(joined);
+        out
     }
 }
 
-fn candidate_exe_names(stem: &str) -> Vec<String> {
-    #[cfg(windows)]
+fn parse_seen_bins(raw: &Option<OsString>, self_tag: u64) -> (usize, Vec<PathBuf>) {
+    let Some(val) = raw else {
+        return (0, Vec::new());
+    };
+    #[cfg(unix)]
     {
-        vec![format!("{stem}.exe"), format!("{stem}.cmd"), format!("{stem}.bat"), stem.to_string()]
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = val.as_os_str().as_bytes();
+        let mut parts = bytes.splitn(3, |&b| b == b':');
+        let (Some(tag_b), Some(hops_b), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return (0, Vec::new());
+        };
+        let Ok(tag_s) = std::str::from_utf8(tag_b) else { return (0, Vec::new()) };
+        let Ok(hops_s) = std::str::from_utf8(hops_b) else { return (0, Vec::new()) };
+        let Ok(parsed_tag) = u64::from_str_radix(tag_s, 16) else {
+            return (0, Vec::new());
+        };
+        if parsed_tag != self_tag {
+            return (0, Vec::new());
+        }
+        let Ok(hops) = hops_s.parse::<usize>() else {
+            return (0, Vec::new());
+        };
+        let paths: Vec<PathBuf> = rest
+            .split(|&b| b == b':')
+            .filter(|seg| !seg.is_empty())
+            .take(MAX_WRAPPER_HOPS)
+            .map(|seg| PathBuf::from(OsStr::from_bytes(seg)))
+            .collect();
+        (hops, paths)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(unix))]
     {
-        vec![stem.to_string()]
+        let Some(s) = val.to_str() else {
+            return (0, Vec::new());
+        };
+        let mut parts = s.splitn(3, ':');
+        let (Some(tag_s), Some(hops_s), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return (0, Vec::new());
+        };
+        let Ok(parsed_tag) = u64::from_str_radix(tag_s, 16) else {
+            return (0, Vec::new());
+        };
+        if parsed_tag != self_tag {
+            return (0, Vec::new());
+        }
+        let Ok(hops) = hops_s.parse::<usize>() else {
+            return (0, Vec::new());
+        };
+        let paths: Vec<PathBuf> = env::split_paths(OsStr::new(rest))
+            .filter(|p| !p.as_os_str().is_empty())
+            .take(MAX_WRAPPER_HOPS)
+            .collect();
+        (hops, paths)
     }
+}
+
+/// Scrubs internal `ztest` control vars before invoking a downstream tool, while preserving
+/// user-set `ZTEST_NO_STATS` so sub-invocations continue honoring telemetry opt-out!
+pub(crate) fn apply_child_wrapper_env(cmd: &mut std::process::Command, next_seen: &OsStr) {
+    cmd.env_remove("ZTEST_FORCE_DISTILL");
+    cmd.env_remove("ZTEST_PASSTHROUGH");
+    cmd.env_remove("ZTEST_RAW");
+    cmd.env_remove("ZTEST_BYPASS");
+    if next_seen.is_empty() {
+        cmd.env_remove(SEEN_BINS_ENV);
+    } else {
+        cmd.env(SEEN_BINS_ENV, next_seen);
+    }
+}
+
+/// Installs opt-in symlinks (`cargo -> ztest`, etc.) into `target_dir` (`~/.local/bin` by default).
+/// NEVER overwrites an existing regular file or symlink that points anywhere other than `ztest`.
+pub(crate) type WrapperInstallSummary = (PathBuf, Vec<String>, Vec<(String, String)>);
+
+pub(crate) fn install_wrappers(
+    target_dir: Option<&Path>,
+    requested_tools: &[String],
+) -> Result<WrapperInstallSummary, String> {
+    let self_exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
+    let dir = resolve_wrapper_dir(target_dir)?;
+    fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create wrapper directory `{}`: {e}", dir.display()))?;
+
+    let tools: Vec<String> = if requested_tools.is_empty() {
+        DEFAULT_WRAPPER_TOOLS.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        requested_tools.to_vec()
+    };
+
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+
+    for tool in tools {
+        if tool == "ztest" || tool.contains('/') || tool.contains('\\') {
+            skipped.push((tool, "invalid wrapper name".to_string()));
+            continue;
+        }
+        let link_path = dir.join(&tool);
+        if let Ok(lmeta) = fs::symlink_metadata(&link_path) {
+            if lmeta.file_type().is_symlink() {
+                if same_file_identity(&link_path, &self_exe) {
+                    installed.push(format!("{tool} (already linked)"));
+                    continue;
+                }
+                let dest = fs::read_link(&link_path).unwrap_or_default();
+                skipped.push((
+                    tool,
+                    format!("existing symlink -> `{}` preserved untouched", dest.display()),
+                ));
+                continue;
+            }
+            skipped.push((
+                tool,
+                format!("existing custom file ({} B) preserved untouched", lmeta.len()),
+            ));
+            continue;
+        }
+        create_symlink(&self_exe, &link_path)?;
+        installed.push(tool);
+    }
+
+    Ok((dir, installed, skipped))
+}
+
+pub(crate) fn uninstall_wrappers(target_dir: Option<&Path>) -> Result<(PathBuf, Vec<String>), String> {
+    let self_exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
+    let dir = resolve_wrapper_dir(target_dir)?;
+    let mut removed = Vec::new();
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Ok((dir, removed));
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(lmeta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !lmeta.file_type().is_symlink() {
+            continue;
+        }
+        if same_file_identity(&p, &self_exe) && fs::remove_file(&p).is_ok() {
+            removed.push(ent.file_name().to_string_lossy().into_owned());
+        }
+    }
+    removed.sort();
+    Ok((dir, removed))
+}
+
+fn resolve_wrapper_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(d) = explicit {
+        return Ok(d.to_path_buf());
+    }
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set; pass `--dir <DIR>` explicitly".to_string())?;
+    Ok(home.join(".local").join("bin"))
+}
+
+#[cfg(unix)]
+fn create_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(src, dst)
+        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
+}
+
+#[cfg(windows)]
+fn create_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    std::os::windows::fs::symlink_file(src, dst)
+        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
 }

@@ -1,652 +1,759 @@
-//! `ztest check`: Unified cross-worktree incremental pre-flight gate (`cargo clippy`/`check`,
-//! `ruff` + `ty`, `oxlint`, `sqruff`, `go vet`) backed by content-addressed `ZTESTCHK` stamps.
+//! Incremental polyglot lint/typecheck runner (`ztest check [--fix] [PATH...]`), backed by
+//! shared cross-worktree content-hash stamps (`check/<common_id>.ztchk`) and per-worktree
+//! zero-read `stat -> blob_hash` gating (`state/<worktree_id>.ztstat`).
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    env,
     ffi::OsString,
     fs,
-    io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     time::Instant,
 };
 
 use crate::{
-    auth::{fast_hash64, fnv1a_128, mix64},
-    cache::{CheckStampStore, WorkspaceIdentity},
+    auth::{CommutativeHash128, fast_hash64},
+    cache::{
+        CheckCache, GitChanges, WorkspaceIdentity, WorktreeStatCache, current_git_changes,
+        now_unix_secs,
+    },
     cli::RunnerKind,
     distill::run_distilled_command,
-    select::{CargoPkg, RepoGraph, build_or_load_repo_graph, owning_cargo_pkg, parent_dir_rel},
-    sys::read_bounded_regular_file,
-    wrapper::{parse_seen_bins_env, resolve_real_tool_binary},
+    select::{Lang, detect_file_lang, walk_source_files_with_meta},
+    wrapper::resolve_real_tool,
 };
 
-pub(crate) fn run_incremental_check(force_all: bool, explicit_paths: &[OsString]) -> i32 {
+const MAX_FILES_PER_BATCH: usize = 512;
+const MAX_ARGV_BYTES_PER_BATCH: usize = 64 * 1024;
+
+pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i32 {
     let t0 = Instant::now();
     let Some(ws) = WorkspaceIdentity::resolve(None) else {
-        let _ = writeln!(std::io::stderr(), "ztest check: cannot resolve workspace directory");
+        eprintln!("ztest check: unable to resolve current working directory");
         return 1;
     };
+    let root = &ws.worktree_root;
 
-    let graph = build_or_load_repo_graph(&ws);
-    let mut store = CheckStampStore::load(&ws);
-    let seen_bins = parse_seen_bins_env();
+    let mut stat_cache = WorktreeStatCache::load(&ws.worktree_id);
+    let mut cache = CheckCache::load(&ws.common_id);
+    let now_sec = now_unix_secs();
 
-    let path_filters: Vec<String> = explicit_paths
-        .iter()
-        .map(|p| {
-            let pb = Path::new(p);
-            if pb.is_absolute()
-                && let Ok(rel) = pb.strip_prefix(&ws.worktree_root)
-            {
-                return rel.to_string_lossy().replace('\\', "/");
-            }
-            p.to_string_lossy().trim_start_matches("./").replace('\\', "/")
-        })
-        .collect();
+    // 1. Collect repository source files + metadata in a single cycle-safe directory walk!
+    // Lazily defer `resolve_check_scope_files` (`git status` subprocess!) until a file-scoped
+    // checker (`ruff`/`ty`/`oxlint`/`sqruff`) actually misses the full-tree `CheckCache`!
+    let all_files = walk_source_files_with_meta(root);
+    let mut lazy_scope: Option<Vec<(String, fs::Metadata)>> =
+        (!explicit_paths.is_empty()).then(|| resolve_check_scope_files(root, &ws, explicit_paths, &all_files));
 
-    let matches_filter = |rel: &str| -> bool {
-        path_filters.is_empty()
-            || path_filters.iter().any(|f| rel == f || rel.starts_with(&format!("{f}/")))
-    };
+    let env_salt = checker_env_salt(root);
 
-    if !path_filters.is_empty() && !graph.all_discovered.iter().any(|p| matches_filter(p)) {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ztest check: no workspace files matched path filter {:?}",
-            path_filters
+    let mut units_run = 0usize;
+    let mut cache_hits = 0usize;
+    let mut overall_exit = 0i32;
+
+    let files_for_presence = lazy_scope.as_deref().unwrap_or(&all_files);
+
+    // --- Rust (`cargo clippy` or `cargo check`) ---
+    let has_rust = (explicit_paths.is_empty() && root.join("Cargo.toml").is_file())
+        || files_for_presence.iter().any(|(r, _)| detect_file_lang(r) == Some(Lang::Rust));
+    if has_rust && let Ok(cargo) = resolve_real_tool("cargo") {
+        let rust_stamp = hash_lang_tree(
+            root,
+            &all_files,
+            Lang::Rust,
+            &["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "clippy.toml", ".clippy.toml"],
+            env_salt,
+            Some(&cargo.path),
+            &mut stat_cache,
+            now_sec,
         );
-        return 2;
-    }
-
-    let mut overall_rc = 0i32;
-    let mut cached_hits = 0usize;
-    let mut checked_units = 0usize;
-    let mut store_dirty = false;
-    let mut any_tool_found = false;
-
-    // 1. Rust: `cargo clippy` (fallback `cargo check`) per uncached Cargo package
-    let rust_matches = path_filters.is_empty()
-        || graph
-            .all_discovered
-            .iter()
-            .any(|p| matches_filter(p) && (p.ends_with(".rs") || p.ends_with("Cargo.toml")));
-
-    if graph.stacks.has_rust
-        && rust_matches
-        && let Some((cargo_bin, next_seen)) =
-            resolve_real_tool_binary("cargo", &seen_bins, Some(&ws.worktree_root), true)
-    {
-        any_tool_found = true;
-        let has_clippy =
-            resolve_real_tool_binary("cargo-clippy", &seen_bins, Some(&ws.worktree_root), true)
-                .is_some();
-        let sub = if has_clippy { "clippy" } else { "check" };
-        let cfg_hash = hash_files_list(
-            &ws.worktree_root,
-            &[
-                "Cargo.toml",
-                "Cargo.lock",
-                "clippy.toml",
-                ".clippy.toml",
-                "rust-toolchain.toml",
-                "rust-toolchain",
-                ".cargo/config.toml",
-                ".cargo/config",
-            ],
-        ) ^ hash_bin_identity(&cargo_bin, sub.as_bytes());
-
-        let pkg_hashes = compute_cargo_pkg_hashes(&ws.worktree_root, &graph);
-        let mut dirty_pkgs = Vec::new();
-        let mut pending_stamps = Vec::new();
-
-        for pkg in &graph.stacks.cargo_packages {
-            if !path_filters.is_empty()
-                && !pkg.rel_dir.is_empty()
-                && !path_filters.iter().any(|f| {
-                    pkg.rel_dir == *f
-                        || pkg.rel_dir.starts_with(&format!("{f}/"))
-                        || f.starts_with(&format!("{}/", pkg.rel_dir))
-                })
-            {
-                continue;
-            }
-            let th = pkg_hashes.get(&pkg.rel_dir).copied().unwrap_or(0);
-            let stamp = make_stamp(cfg_hash, th);
-            if !force_all && !graph.capped_or_oversize && store.contains(stamp) {
-                cached_hits += 1;
-            } else {
-                dirty_pkgs.push(pkg.name.clone());
-                pending_stamps.push(stamp);
-            }
-        }
-
-        if !dirty_pkgs.is_empty() {
-            checked_units += dirty_pkgs.len();
-            let mut args = vec![OsString::from(sub), OsString::from("--all-targets")];
-            if dirty_pkgs.len() < graph.stacks.cargo_packages.len() {
-                for p in &dirty_pkgs {
-                    args.push(OsString::from("-p"));
-                    args.push(OsString::from(p));
-                }
+        let cache_key = format!("rust:clippy:{rust_stamp:016x}");
+        if !fix && cache.is_fresh_pass(&cache_key, rust_stamp) {
+            cache_hits += 1;
+        } else {
+            units_run += 1;
+            let mut args: Vec<OsString> =
+                vec!["clippy".into(), "--all-targets".into(), "--quiet".into()];
+            if fix {
+                args.push("--fix".into());
+                args.push("--allow-dirty".into());
+                args.push("--allow-staged".into());
             }
             let out = run_distilled_command(
-                &cargo_bin,
-                sub,
+                &cargo.path,
+                "cargo clippy",
                 &args,
-                Some(&ws.worktree_root),
-                &next_seen,
+                Some(root),
+                &cargo.next_seen,
                 RunnerKind::CargoCheck,
             );
-            if out.exit_code == 0 && !graph.capped_or_oversize {
-                for st in pending_stamps {
-                    store.insert(st);
-                    store_dirty = true;
+            if out.exit_code == 0 {
+                if !fix {
+                    cache.record_pass(cache_key, rust_stamp);
                 }
-            } else if out.exit_code != 0 && overall_rc == 0 {
-                overall_rc = out.exit_code;
+            } else {
+                overall_exit = out.exit_code;
             }
         }
     }
 
-    // 2. Python: `ruff check` (per-file AST) + `ty check` (transitive import closure)
-    let mut py_files: Vec<String> = graph
-        .files
-        .iter()
-        .filter(|(p, f)| f.lang == 2 && matches_filter(p))
-        .map(|(p, _)| p.clone())
-        .collect();
-    py_files.sort();
-
-    if !py_files.is_empty() {
-        let mut py_cfg_rels: Vec<&str> = vec![
+    // --- Python (`ruff check` + `ty check` when available) ---
+    let has_any_py = all_files.iter().any(|(r, _)| detect_file_lang(r) == Some(Lang::Python));
+    if has_any_py {
+        const PY_RUFF_CFGS: &[&str] = &[
             "pyproject.toml",
             "ruff.toml",
             ".ruff.toml",
             "ty.toml",
             "setup.cfg",
+        ];
+        const PY_TY_CFGS: &[&str] = &[
+            "pyproject.toml",
+            "ty.toml",
             "uv.lock",
             "poetry.lock",
             "requirements.txt",
-            "requirements-dev.txt",
-            ".venv/pyvenv.cfg",
+            "setup.cfg",
         ];
-        for d in &graph.all_discovered {
-            let fname = Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(
-                fname,
-                "pyproject.toml"
-                    | "ruff.toml"
-                    | ".ruff.toml"
-                    | "ty.toml"
-                    | "uv.lock"
-                    | "poetry.lock"
-                    | "requirements.txt"
-            ) {
-                py_cfg_rels.push(d.as_str());
-            }
-        }
-        py_cfg_rels.sort_unstable();
-        py_cfg_rels.dedup();
-        let py_cfg_hash = hash_files_list(&ws.worktree_root, &py_cfg_rels);
-
-        // 2a. `ruff check`
-        if let Some((ruff_bin, next_seen)) =
-            resolve_real_tool_binary("ruff", &seen_bins, Some(&ws.worktree_root), true)
-        {
-            any_tool_found = true;
-            let tool_h = py_cfg_hash ^ hash_bin_identity(&ruff_bin, b"ruff-check");
-            let mut uncached = Vec::new();
-            let mut stamps = Vec::new();
-            for mut_p in &py_files {
-                let bh = graph.files.get(mut_p).map_or(0, |f| f.blob_hash);
-                let st = make_stamp(tool_h, mix64(bh) ^ fast_hash64(mut_p.as_bytes()));
-                if !force_all && !graph.capped_or_oversize && store.contains(st) {
-                    cached_hits += 1;
-                } else {
-                    uncached.push(mut_p.clone());
-                    stamps.push(st);
+        // Zero-subprocess fast path: check full-tree Python stamps BEFORE spawning `git status`!
+        let ruff_tool = resolve_real_tool("ruff").ok();
+        let ty_tool = (!fix).then(|| resolve_real_tool("ty").ok()).flatten();
+        let mut py_fast_hit = false;
+        if !fix && explicit_paths.is_empty() && (ruff_tool.is_some() || ty_tool.is_some()) {
+            let ruff_ok = match ruff_tool.as_ref() {
+                None => true,
+                Some(rt) => {
+                    let s = hash_lang_tree(
+                        root,
+                        &all_files,
+                        Lang::Python,
+                        PY_RUFF_CFGS,
+                        env_salt,
+                        Some(&rt.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    cache.is_fresh_pass(&format!("py:ruff:{s:016x}"), s)
                 }
-            }
-            if !uncached.is_empty() {
-                checked_units += uncached.len();
-                let mut args = vec![OsString::from("check")];
-                for f in &uncached {
-                    args.push(OsString::from(f));
+            };
+            let ty_ok = match ty_tool.as_ref() {
+                None => true,
+                Some(tt) => {
+                    let s = hash_lang_tree(
+                        root,
+                        &all_files,
+                        Lang::Python,
+                        PY_TY_CFGS,
+                        env_salt,
+                        Some(&tt.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    cache.is_fresh_pass(&format!("py:ty:{s:016x}"), s)
                 }
-                let out = run_distilled_command(
-                    &ruff_bin,
-                    "ruff",
-                    &args,
-                    Some(&ws.worktree_root),
-                    &next_seen,
-                    RunnerKind::PythonCheck,
-                );
-                if out.exit_code == 0 && !graph.capped_or_oversize {
-                    for st in stamps {
-                        store.insert(st);
-                        store_dirty = true;
-                    }
-                } else if out.exit_code != 0 && overall_rc == 0 {
-                    overall_rc = out.exit_code;
-                }
+            };
+            if ruff_ok && ty_ok {
+                cache_hits += usize::from(ruff_tool.is_some()) + usize::from(ty_tool.is_some());
+                py_fast_hit = true;
             }
         }
 
-        // 2b. `ty check` (cross-file typechecker -> hashes transitive forward imports!)
-        if let Some((ty_bin, next_seen)) =
-            resolve_real_tool_binary("ty", &seen_bins, Some(&ws.worktree_root), true)
-        {
-            any_tool_found = true;
-            let tool_h = py_cfg_hash ^ hash_bin_identity(&ty_bin, b"ty-check");
-            let mut uncached = Vec::new();
-            let mut stamps = Vec::new();
-            for p in &py_files {
-                let dep_h = transitive_forward_blob_hash(&graph, p);
-                let st = make_stamp(tool_h, dep_h);
-                if !force_all && !graph.capped_or_oversize && store.contains(st) {
-                    cached_hits += 1;
-                } else {
-                    uncached.push(p.clone());
-                    stamps.push(st);
-                }
-            }
-            if !uncached.is_empty() {
-                checked_units += uncached.len();
-                let mut args = vec![OsString::from("check")];
-                for f in &uncached {
-                    args.push(OsString::from(f));
-                }
-                let out = run_distilled_command(
-                    &ty_bin,
-                    "ty",
-                    &args,
-                    Some(&ws.worktree_root),
-                    &next_seen,
-                    RunnerKind::PythonCheck,
-                );
-                if out.exit_code == 0 && !graph.capped_or_oversize {
-                    for st in stamps {
-                        store.insert(st);
-                        store_dirty = true;
+        if !py_fast_hit {
+            let scope_files = lazy_scope
+                .get_or_insert_with(|| resolve_check_scope_files(root, &ws, explicit_paths, &all_files));
+            let py_files: Vec<(String, fs::Metadata)> = scope_files
+                .iter()
+                .filter(|(r, _)| detect_file_lang(r) == Some(Lang::Python))
+                .cloned()
+                .collect();
+            if !py_files.is_empty() {
+                if let Some(ruff) = ruff_tool {
+                    let py_stamp = hash_specific_files(
+                        root,
+                        &all_files,
+                        &py_files,
+                        PY_RUFF_CFGS,
+                        env_salt,
+                        Some(&ruff.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    let key = format!("py:ruff:{py_stamp:016x}");
+                    if !fix && cache.is_fresh_pass(&key, py_stamp) {
+                        cache_hits += 1;
+                    } else {
+                        units_run += 1;
+                        let mut base = vec![OsString::from("check")];
+                        if fix {
+                            base.push("--fix".into());
+                        }
+                        let code = run_chunked_file_checker(
+                            &ruff.path,
+                            "ruff check",
+                            &base,
+                            &py_files,
+                            root,
+                            &ruff.next_seen,
+                            RunnerKind::PythonCheck,
+                        );
+                        if code == 0 {
+                            if !fix {
+                                cache.record_pass(key, py_stamp);
+                            }
+                        } else if overall_exit == 0 {
+                            overall_exit = code;
+                        }
                     }
-                } else if out.exit_code != 0 && overall_rc == 0 {
-                    overall_rc = out.exit_code;
+                }
+                if let Some(ty) = ty_tool {
+                    let all_py_count = all_files
+                        .iter()
+                        .filter(|(r, _)| detect_file_lang(r) == Some(Lang::Python))
+                        .count();
+                    let ty_files: Vec<(String, fs::Metadata)> = if py_files.len() < all_py_count {
+                        let seeds: Vec<String> = py_files.iter().map(|(r, _)| r.clone()).collect();
+                        let reach = crate::select::compute_reverse_reachable(&ws, &seeds);
+                        all_files
+                            .iter()
+                            .filter(|(r, _)| {
+                                detect_file_lang(r) == Some(Lang::Python) && reach.contains(r)
+                            })
+                            .cloned()
+                            .collect()
+                    } else {
+                        py_files.clone()
+                    };
+                    let py_ty_stamp = hash_specific_files(
+                        root,
+                        &all_files,
+                        &ty_files,
+                        PY_TY_CFGS,
+                        env_salt,
+                        Some(&ty.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    let key = format!("py:ty:{py_ty_stamp:016x}");
+                    if cache.is_fresh_pass(&key, py_ty_stamp) {
+                        cache_hits += 1;
+                    } else {
+                        units_run += 1;
+                        let base = vec![OsString::from("check")];
+                        let code = run_chunked_file_checker(
+                            &ty.path,
+                            "ty check",
+                            &base,
+                            &ty_files,
+                            root,
+                            &ty.next_seen,
+                            RunnerKind::PythonCheck,
+                        );
+                        if code == 0 {
+                            cache.record_pass(key, py_ty_stamp);
+                        } else if overall_exit == 0 {
+                            overall_exit = code;
+                        }
+                    }
                 }
             }
         }
     }
 
-    // 3. JS/TS: `oxlint`
-    let mut js_files: Vec<String> = graph
-        .files
-        .iter()
-        .filter(|(p, f)| f.lang == 3 && matches_filter(p))
-        .map(|(p, _)| p.clone())
-        .collect();
-    js_files.sort();
-
-    if !js_files.is_empty()
-        && let Some((ox_bin, next_seen)) =
-            resolve_real_tool_binary("oxlint", &seen_bins, Some(&ws.worktree_root), true)
-    {
-        any_tool_found = true;
-        let mut js_cfg_rels: Vec<&str> = vec![
+    // --- TypeScript / JS (`oxlint` + `tsc --noEmit`) ---
+    let has_any_js = all_files.iter().any(|(r, _)| detect_file_lang(r) == Some(Lang::JsTs));
+    if has_any_js {
+        const JS_OX_CFGS: &[&str] = &[
             "package.json",
-            ".oxlintrc.json",
-            "oxlint.json",
             "tsconfig.json",
+            ".oxlintrc.json",
+            "biome.json",
+        ];
+        const JS_TSC_CFGS: &[&str] = &[
+            "tsconfig.json",
+            "package.json",
             "pnpm-lock.yaml",
             "package-lock.json",
             "yarn.lock",
-            "bun.lock",
         ];
-        for d in &graph.all_discovered {
-            let fname = Path::new(d).file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(
-                fname,
-                "package.json"
-                    | ".oxlintrc.json"
-                    | "oxlint.json"
-                    | "tsconfig.json"
-                    | "pnpm-lock.yaml"
-                    | "package-lock.json"
-            ) {
-                js_cfg_rels.push(d.as_str());
-            }
-        }
-        js_cfg_rels.sort_unstable();
-        js_cfg_rels.dedup();
-        let js_cfg = hash_files_list(&ws.worktree_root, &js_cfg_rels)
-            ^ hash_bin_identity(&ox_bin, b"oxlint");
-        let mut uncached = Vec::new();
-        let mut stamps = Vec::new();
-        for p in &js_files {
-            let bh = graph.files.get(p).map_or(0, |f| f.blob_hash);
-            let st = make_stamp(js_cfg, mix64(bh) ^ fast_hash64(p.as_bytes()));
-            if !force_all && !graph.capped_or_oversize && store.contains(st) {
-                cached_hits += 1;
-            } else {
-                uncached.push(p.clone());
-                stamps.push(st);
-            }
-        }
-        if !uncached.is_empty() {
-            checked_units += uncached.len();
-            let args: Vec<OsString> = uncached.iter().map(OsString::from).collect();
-            let out = run_distilled_command(
-                &ox_bin,
-                "oxlint",
-                &args,
-                Some(&ws.worktree_root),
-                &next_seen,
-                RunnerKind::JsCheck,
-            );
-            if out.exit_code == 0 && !graph.capped_or_oversize {
-                for st in stamps {
-                    store.insert(st);
-                    store_dirty = true;
+        let oxlint_tool = resolve_real_tool("oxlint").ok();
+        let tsc_tool = (!fix && root.join("tsconfig.json").is_file())
+            .then(|| resolve_real_tool("tsc").ok())
+            .flatten();
+        let mut js_fast_hit = false;
+        if !fix && explicit_paths.is_empty() && (oxlint_tool.is_some() || tsc_tool.is_some()) {
+            let ox_ok = match oxlint_tool.as_ref() {
+                None => true,
+                Some(ot) => {
+                    let s = hash_lang_tree(
+                        root,
+                        &all_files,
+                        Lang::JsTs,
+                        JS_OX_CFGS,
+                        env_salt,
+                        Some(&ot.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    cache.is_fresh_pass(&format!("js:oxlint:{s:016x}"), s)
                 }
-            } else if out.exit_code != 0 && overall_rc == 0 {
-                overall_rc = out.exit_code;
-            }
-        }
-    }
-
-    // 4. SQL: `sqruff lint`
-    let mut sql_files: Vec<String> =
-        graph.sql_files.iter().filter(|p| matches_filter(p)).cloned().collect();
-    sql_files.sort();
-    if !sql_files.is_empty()
-        && let Some((sq_bin, next_seen)) =
-            resolve_real_tool_binary("sqruff", &seen_bins, Some(&ws.worktree_root), true)
-    {
-        any_tool_found = true;
-        let sq_cfg = hash_files_list(&ws.worktree_root, &[".sqruff", "pyproject.toml"])
-            ^ hash_bin_identity(&sq_bin, b"sqruff");
-        let mut uncached = Vec::new();
-        let mut stamps = Vec::new();
-        for p in &sql_files {
-            let full = ws.worktree_root.join(p);
-            let fh = hash_single_file_or_meta(&full, p, 2 * 1024 * 1024);
-            let st = make_stamp(sq_cfg, fh);
-            if !force_all
-                && !graph.capped_or_oversize
-                && read_bounded_regular_file(&full, 2 * 1024 * 1024).is_ok()
-                && store.contains(st)
-            {
-                cached_hits += 1;
-            } else {
-                uncached.push(p.clone());
-                stamps.push(st);
-            }
-        }
-        if !uncached.is_empty() {
-            checked_units += uncached.len();
-            let mut args = vec![OsString::from("lint")];
-            for f in &uncached {
-                args.push(OsString::from(f));
-            }
-            let out = run_distilled_command(
-                &sq_bin,
-                "sqruff",
-                &args,
-                Some(&ws.worktree_root),
-                &next_seen,
-                RunnerKind::Generic,
-            );
-            if out.exit_code == 0 && !graph.capped_or_oversize {
-                for st in stamps {
-                    store.insert(st);
-                    store_dirty = true;
-                }
-            } else if out.exit_code != 0 && overall_rc == 0 {
-                overall_rc = out.exit_code;
-            }
-        }
-    }
-
-    // 5. Go: `go vet`
-    if graph.stacks.has_go
-        && let Some((go_bin, next_seen)) =
-            resolve_real_tool_binary("go", &seen_bins, Some(&ws.worktree_root), true)
-    {
-        any_tool_found = true;
-        let go_cfg =
-            hash_files_list(&ws.worktree_root, &["go.mod", "go.sum", "go.work", "go.work.sum"])
-                ^ hash_bin_identity(&go_bin, b"go-vet");
-        let mut all_pkg_files: HashMap<String, Vec<&str>> = HashMap::new();
-        let mut matched_pkg_dirs: HashSet<String> = HashSet::new();
-        for (p, f) in &graph.files {
-            if f.lang == 4 {
-                let dir = parent_dir_rel(p);
-                if matches_filter(p) {
-                    matched_pkg_dirs.insert(dir.clone());
-                }
-                all_pkg_files.entry(dir).or_default().push(p.as_str());
-            }
-        }
-        let mut uncached_pkgs = Vec::new();
-        let mut stamps = Vec::new();
-        let mut sorted_pkgs: Vec<_> =
-            all_pkg_files.into_iter().filter(|(dir, _)| matched_pkg_dirs.contains(dir)).collect();
-        sorted_pkgs.sort_by(|a, b| a.0.cmp(&b.0));
-        for (dir, mut flist) in sorted_pkgs {
-            flist.sort_unstable();
-            let mut ph = fast_hash64(dir.as_bytes());
-            for rel_p in flist {
-                let dep_h = transitive_forward_blob_hash(&graph, rel_p);
-                ph = mix64(ph.wrapping_add(dep_h));
-            }
-            let st = make_stamp(go_cfg, ph);
-            if !force_all && !graph.capped_or_oversize && store.contains(st) {
-                cached_hits += 1;
-            } else {
-                uncached_pkgs.push(if dir.is_empty() { ".".into() } else { format!("./{dir}") });
-                stamps.push(st);
-            }
-        }
-        if !uncached_pkgs.is_empty() {
-            checked_units += uncached_pkgs.len();
-            let mut args = vec![OsString::from("vet")];
-            for pkg in &uncached_pkgs {
-                args.push(OsString::from(pkg));
-            }
-            let out = run_distilled_command(
-                &go_bin,
-                "go",
-                &args,
-                Some(&ws.worktree_root),
-                &next_seen,
-                RunnerKind::GoCheck,
-            );
-            if out.exit_code == 0 && !graph.capped_or_oversize {
-                for st in stamps {
-                    store.insert(st);
-                    store_dirty = true;
-                }
-            } else if out.exit_code != 0 && overall_rc == 0 {
-                overall_rc = out.exit_code;
-            }
-        }
-    }
-
-    if store_dirty {
-        store.save(&ws);
-    }
-    if cached_hits > 0 {
-        crate::stats::record_check_cache_hits(cached_hits as u64);
-    }
-
-    if !any_tool_found {
-        let _ = writeln!(
-            std::io::stderr(),
-            "ztest check: no supported checkers found on PATH for {}",
-            ws.worktree_root.display()
-        );
-        return 2;
-    }
-
-    if checked_units == 0 && overall_rc == 0 {
-        let ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let _ = writeln!(
-            std::io::stdout(),
-            "PASS ztest check: {cached_hits} clean stamp(s) verified from cross-worktree cache in {ms:.2}ms"
-        );
-    }
-    overall_rc
-}
-
-#[inline]
-fn make_stamp(hi: u64, lo: u64) -> u128 {
-    ((mix64(hi) as u128) << 64) | (mix64(lo) as u128)
-}
-
-fn hash_bin_identity(bin: &Path, salt: &[u8]) -> u64 {
-    let mut acc = Vec::with_capacity(128);
-    acc.extend_from_slice(salt);
-    acc.extend_from_slice(bin.as_os_str().as_encoded_bytes());
-    if let Ok(m) = fs::metadata(bin) {
-        acc.extend_from_slice(&m.len().to_le_bytes());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            acc.extend_from_slice(&(m.mtime() as u64).to_le_bytes());
-            acc.extend_from_slice(&(m.mtime_nsec() as u64).to_le_bytes());
-            acc.extend_from_slice(&m.ino().to_le_bytes());
-        }
-        #[cfg(not(unix))]
-        if let Ok(mt) = m.modified()
-            && let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH)
-        {
-            acc.extend_from_slice(&d.as_nanos().to_le_bytes());
-        }
-    }
-    fnv1a_128(&acc) as u64
-}
-
-fn hash_single_file_or_meta(full: &Path, rel_label: &str, max_bytes: usize) -> u64 {
-    let key_h = fast_hash64(rel_label.as_bytes());
-    if let Ok(bytes) = read_bounded_regular_file(full, max_bytes) {
-        mix64(fast_hash64(&bytes) ^ key_h ^ 0x1111_2222_3333_4444)
-    } else if let Ok(m) = fs::symlink_metadata(full) {
-        let mtime_ns = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0u64, |d| d.as_nanos() as u64);
-        mix64(key_h ^ m.len() ^ mtime_ns ^ 0xaaaa_bbbb_cccc_dddd)
-    } else {
-        // Explicit ABSENT sentinel so deleting a config file invalidates the old stamp!
-        mix64(key_h ^ 0xdead_beef_cafe_f00d)
-    }
-}
-
-fn hash_files_list(root: &Path, rels: &[&str]) -> u64 {
-    let mut h = 0x517c_c1b7_2722_0a95u64;
-    for r in rels {
-        let fh = hash_single_file_or_meta(&root.join(r), r, 1024 * 1024);
-        h = mix64(h.wrapping_add(fh));
-    }
-    h
-}
-
-fn transitive_forward_blob_hash(graph: &RepoGraph, start: &str) -> u64 {
-    let mut visited = HashSet::new();
-    let mut q = VecDeque::from([start.to_string()]);
-    visited.insert(start.to_string());
-    let mut nodes = Vec::new();
-    while let Some(cur) = q.pop_front() {
-        let bh = graph.files.get(&cur).map_or(0x9999_8888_7777_6666, |f| f.blob_hash);
-        nodes.push((cur.clone(), bh));
-        if let Some(deps) = graph.forward_deps.get(&cur) {
-            for d in deps {
-                if visited.insert(d.clone()) {
-                    q.push_back(d.clone());
-                }
-            }
-        }
-    }
-    nodes.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut combined = fast_hash64(start.as_bytes());
-    for (p, bh) in nodes {
-        combined = mix64(combined.wrapping_add(mix64(bh ^ fast_hash64(p.as_bytes()))));
-    }
-    combined
-}
-
-fn compute_cargo_pkg_hashes(root: &Path, graph: &RepoGraph) -> HashMap<String, u64> {
-    let mut direct_by_dir: HashMap<String, u64> = HashMap::new();
-    for pkg in &graph.stacks.cargo_packages {
-        let mut h = fast_hash64(pkg.name.as_bytes()) ^ fast_hash64(pkg.rel_dir.as_bytes());
-        let pkg_toml = if pkg.rel_dir.is_empty() {
-            "Cargo.toml".to_string()
-        } else {
-            format!("{}/Cargo.toml", pkg.rel_dir)
-        };
-        h = mix64(h.wrapping_add(hash_single_file_or_meta(
-            &root.join(&pkg_toml),
-            &pkg_toml,
-            256 * 1024,
-        )));
-
-        let build_rs = if pkg.rel_dir.is_empty() {
-            "build.rs".to_string()
-        } else {
-            format!("{}/build.rs", pkg.rel_dir)
-        };
-        h = mix64(h.wrapping_add(hash_single_file_or_meta(
-            &root.join(&build_rs),
-            &build_rs,
-            256 * 1024,
-        )));
-
-        // Deterministic sorted fold over all files owned by this Cargo package (not a parent workspace root!)
-        let mut owned_files: Vec<&str> = graph
-            .all_discovered
-            .iter()
-            .filter(|rel| {
-                owning_cargo_pkg(&graph.stacks.cargo_packages, rel)
-                    .is_some_and(|owner| owner.rel_dir == pkg.rel_dir)
-            })
-            .map(String::as_str)
-            .collect();
-        owned_files.sort_unstable();
-
-        for rel in owned_files {
-            let fh = if let Some(facts) = graph.files.get(rel) {
-                mix64(facts.blob_hash ^ fast_hash64(rel.as_bytes()))
-            } else {
-                hash_single_file_or_meta(&root.join(rel), rel, 512 * 1024)
             };
-            h = mix64(h.wrapping_add(fh));
+            let tsc_ok = match tsc_tool.as_ref() {
+                None => true,
+                Some(tt) => {
+                    let s = hash_lang_tree(
+                        root,
+                        &all_files,
+                        Lang::JsTs,
+                        JS_TSC_CFGS,
+                        env_salt,
+                        Some(&tt.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    cache.is_fresh_pass(&format!("js:tsc:{s:016x}"), s)
+                }
+            };
+            if ox_ok && tsc_ok {
+                cache_hits += usize::from(oxlint_tool.is_some()) + usize::from(tsc_tool.is_some());
+                js_fast_hit = true;
+            }
         }
-        direct_by_dir.insert(pkg.rel_dir.clone(), h);
-    }
 
-    // Fold local path dependency hashes transitively
-    let by_name: HashMap<&str, &CargoPkg> =
-        graph.stacks.cargo_packages.iter().map(|p| (p.name.as_str(), p)).collect();
-    let mut out = HashMap::new();
-    for pkg in &graph.stacks.cargo_packages {
-        let mut acc = direct_by_dir.get(&pkg.rel_dir).copied().unwrap_or(0);
-        let mut seen = HashSet::from([pkg.name.as_str()]);
-        let mut q = VecDeque::from([pkg.name.as_str()]);
-        while let Some(c) = q.pop_front() {
-            if let Some(cp) = by_name.get(c) {
-                for dep in &cp.local_deps {
-                    if seen.insert(dep.as_str()) {
-                        let dep_h = by_name
-                            .get(dep.as_str())
-                            .and_then(|dp| direct_by_dir.get(&dp.rel_dir))
-                            .copied()
-                            .unwrap_or(0);
-                        acc = mix64(acc.wrapping_add(dep_h));
-                        q.push_back(dep.as_str());
+        if !js_fast_hit {
+            let scope_files = lazy_scope
+                .get_or_insert_with(|| resolve_check_scope_files(root, &ws, explicit_paths, &all_files));
+            let js_files: Vec<(String, fs::Metadata)> = scope_files
+                .iter()
+                .filter(|(r, _)| detect_file_lang(r) == Some(Lang::JsTs))
+                .cloned()
+                .collect();
+            if !js_files.is_empty() {
+                if let Some(oxlint) = oxlint_tool {
+                    let js_stamp = hash_specific_files(
+                        root,
+                        &all_files,
+                        &js_files,
+                        JS_OX_CFGS,
+                        env_salt,
+                        Some(&oxlint.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    let key = format!("js:oxlint:{js_stamp:016x}");
+                    if !fix && cache.is_fresh_pass(&key, js_stamp) {
+                        cache_hits += 1;
+                    } else {
+                        units_run += 1;
+                        let mut base = Vec::new();
+                        if fix {
+                            base.push(OsString::from("--fix"));
+                        }
+                        let code = run_chunked_file_checker(
+                            &oxlint.path,
+                            "oxlint",
+                            &base,
+                            &js_files,
+                            root,
+                            &oxlint.next_seen,
+                            RunnerKind::JsCheck,
+                        );
+                        if code == 0 {
+                            if !fix {
+                                cache.record_pass(key, js_stamp);
+                            }
+                        } else if overall_exit == 0 {
+                            overall_exit = code;
+                        }
+                    }
+                }
+                if let Some(tsc) = tsc_tool {
+                    let ts_all_stamp = hash_lang_tree(
+                        root,
+                        &all_files,
+                        Lang::JsTs,
+                        JS_TSC_CFGS,
+                        env_salt,
+                        Some(&tsc.path),
+                        &mut stat_cache,
+                        now_sec,
+                    );
+                    let key = format!("js:tsc:{ts_all_stamp:016x}");
+                    if cache.is_fresh_pass(&key, ts_all_stamp) {
+                        cache_hits += 1;
+                    } else {
+                        units_run += 1;
+                        let args: Vec<OsString> =
+                            vec!["--noEmit".into(), "--pretty".into(), "false".into()];
+                        let out = run_distilled_command(
+                            &tsc.path,
+                            "tsc",
+                            &args,
+                            Some(root),
+                            &tsc.next_seen,
+                            RunnerKind::JsCheck,
+                        );
+                        if out.exit_code == 0 {
+                            cache.record_pass(key, ts_all_stamp);
+                        } else if overall_exit == 0 {
+                            overall_exit = out.exit_code;
+                        }
                     }
                 }
             }
         }
-        out.insert(pkg.rel_dir.clone(), acc);
     }
-    out
+
+    // --- Go (`go vet ./...`) ---
+    let has_go = (explicit_paths.is_empty() && root.join("go.mod").is_file())
+        || lazy_scope
+            .as_deref()
+            .unwrap_or(&all_files)
+            .iter()
+            .any(|(r, _)| detect_file_lang(r) == Some(Lang::Go));
+    if has_go && !fix && let Ok(go) = resolve_real_tool("go") {
+        let go_stamp = hash_lang_tree(
+            root,
+            &all_files,
+            Lang::Go,
+            &["go.mod", "go.sum", "go.work"],
+            env_salt,
+            Some(&go.path),
+            &mut stat_cache,
+            now_sec,
+        );
+        let key = format!("go:vet:{go_stamp:016x}");
+        if cache.is_fresh_pass(&key, go_stamp) {
+            cache_hits += 1;
+        } else {
+            units_run += 1;
+            let args: Vec<OsString> = vec!["vet".into(), "./...".into()];
+            let out = run_distilled_command(
+                &go.path,
+                "go vet",
+                &args,
+                Some(root),
+                &go.next_seen,
+                RunnerKind::GoCheck,
+            );
+            if out.exit_code == 0 {
+                cache.record_pass(key, go_stamp);
+            } else if overall_exit == 0 {
+                overall_exit = out.exit_code;
+            }
+        }
+    }
+
+    // --- SQL (`sqruff` when `.sql` files are in scope) ---
+    let has_any_sql = all_files.iter().any(|(r, _)| r.ends_with(".sql"));
+    if has_any_sql && let Ok(sqruff) = resolve_real_tool("sqruff") {
+        let all_sql: Vec<(String, fs::Metadata)> =
+            all_files.iter().filter(|(r, _)| r.ends_with(".sql")).cloned().collect();
+        let full_sql_stamp = hash_specific_files(
+            root,
+            &all_files,
+            &all_sql,
+            &[".sqruff"],
+            env_salt,
+            Some(&sqruff.path),
+            &mut stat_cache,
+            now_sec,
+        );
+        if !fix
+            && explicit_paths.is_empty()
+            && cache.is_fresh_pass(&format!("sql:sqruff:{full_sql_stamp:016x}"), full_sql_stamp)
+        {
+            cache_hits += 1;
+        } else {
+            let scope_files = lazy_scope
+                .get_or_insert_with(|| resolve_check_scope_files(root, &ws, explicit_paths, &all_files));
+            let sql_files: Vec<(String, fs::Metadata)> = scope_files
+                .iter()
+                .filter(|(r, _)| r.ends_with(".sql"))
+                .cloned()
+                .collect();
+            if !sql_files.is_empty() {
+                let sql_stamp = hash_specific_files(
+                    root,
+                    &all_files,
+                    &sql_files,
+                    &[".sqruff"],
+                    env_salt,
+                    Some(&sqruff.path),
+                    &mut stat_cache,
+                    now_sec,
+                );
+                let key = format!("sql:sqruff:{sql_stamp:016x}");
+                if !fix && cache.is_fresh_pass(&key, sql_stamp) {
+                    cache_hits += 1;
+                } else {
+                    units_run += 1;
+                    let sub = if fix { "fix" } else { "lint" };
+                    let base = vec![OsString::from(sub)];
+                    let code = run_chunked_file_checker(
+                        &sqruff.path,
+                        "sqruff",
+                        &base,
+                        &sql_files,
+                        root,
+                        &sqruff.next_seen,
+                        RunnerKind::Generic,
+                    );
+                    if code == 0 {
+                        if !fix {
+                            cache.record_pass(key, sql_stamp);
+                        }
+                    } else if overall_exit == 0 {
+                        overall_exit = code;
+                    }
+                }
+            }
+        }
+    }
+
+    stat_cache.save_if_dirty(&ws.worktree_id);
+    cache.save(&ws.common_id);
+    crate::stats::record_check_activity(cache_hits as u64, units_run as u64);
+
+    let secs = t0.elapsed().as_secs_f64();
+    if units_run == 0 && cache_hits > 0 {
+        println!(
+            "PASS ztest check: {cache_hits} check{} verified from cross-worktree cache in {secs:.3}s",
+            if cache_hits == 1 { "" } else { "s" }
+        );
+    } else if units_run == 0 && cache_hits == 0 {
+        println!("PASS ztest check: no checkable source files in scope ({secs:.3}s)");
+    }
+    overall_exit
+}
+
+/// Runs a file-scoped checker in `<= 512`-file / `<= 64 KiB` batches so 20,000-file monorepos
+/// NEVER fail with `E2BIG`, and prefixes `./` ONLY when a relative path begins with `-`!
+fn run_chunked_file_checker(
+    bin: &Path,
+    label: &str,
+    base_args: &[OsString],
+    files: &[(String, fs::Metadata)],
+    cwd: &Path,
+    seen_bins: &std::ffi::OsStr,
+    kind: RunnerKind,
+) -> i32 {
+    let mut exit_code = 0i32;
+    let mut idx = 0usize;
+    while idx < files.len() {
+        let mut args = base_args.to_vec();
+        let mut batch_bytes = 0usize;
+        let mut batch_count = 0usize;
+        while idx < files.len() && batch_count < MAX_FILES_PER_BATCH {
+            let rel = &files[idx].0;
+            let safe_arg = if rel.starts_with('-') { format!("./{rel}") } else { rel.clone() };
+            if batch_count > 0 && batch_bytes + safe_arg.len() > MAX_ARGV_BYTES_PER_BATCH {
+                break;
+            }
+            batch_bytes += safe_arg.len() + 1;
+            args.push(OsString::from(safe_arg));
+            batch_count += 1;
+            idx += 1;
+        }
+        let out = run_distilled_command(bin, label, &args, Some(cwd), seen_bins, kind);
+        if out.exit_code != 0 && exit_code == 0 {
+            exit_code = out.exit_code;
+        }
+    }
+    exit_code
+}
+
+fn resolve_check_scope_files(
+    root: &Path,
+    ws: &WorkspaceIdentity,
+    explicit_paths: &[PathBuf],
+    all_files: &[(String, fs::Metadata)],
+) -> Vec<(String, fs::Metadata)> {
+    if !explicit_paths.is_empty() {
+        let mut out = Vec::new();
+        for p in explicit_paths {
+            let full = if p.is_absolute() { p.clone() } else { root.join(p) };
+            let canon = fs::canonicalize(&full).unwrap_or(full);
+            if canon.is_file() {
+                if let Ok(rel) = canon.strip_prefix(root)
+                    && let Ok(m) = fs::metadata(&canon)
+                {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), m));
+                }
+            } else if canon.is_dir()
+                && let Ok(rel_prefix) = canon.strip_prefix(root)
+            {
+                let pref = rel_prefix.to_string_lossy().replace('\\', "/");
+                for (f, m) in all_files {
+                    if pref.is_empty() || f.starts_with(&format!("{pref}/")) || f == &pref {
+                        out.push((f.clone(), m.clone()));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        return out;
+    }
+    if ws.is_git
+        && let GitChanges::Changed(ch) = current_git_changes(root)
+    {
+        let mut by_rel: std::collections::HashMap<&str, &fs::Metadata> =
+            all_files.iter().map(|(r, m)| (r.as_str(), m)).collect();
+        let mut existing = Vec::new();
+        for p in ch {
+            if let Some(m) = by_rel.remove(p.as_str()) {
+                existing.push((p, m.clone()));
+            } else if let Ok(m) = fs::metadata(root.join(&p))
+                && m.is_file()
+            {
+                existing.push((p, m));
+            }
+        }
+        if !existing.is_empty() {
+            return existing;
+        }
+    }
+    all_files.to_vec()
+}
+
+/// Computes a salt over compiler/linter environment flags + `.venv` state + `ztest` version so
+/// toggling `RUSTFLAGS="-D warnings"` or switching `.venv` invalidates stale `PASS` stamps!
+fn checker_env_salt(root: &Path) -> u64 {
+    let mut acc = CommutativeHash128::default();
+    acc.insert_kv(b"ztest_ver", env!("CARGO_PKG_VERSION").as_bytes());
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CLIPPY_CONF_DIR",
+        "PYTHONPATH",
+        "VIRTUAL_ENV",
+        "RUFF_ISOLATED",
+        "NODE_OPTIONS",
+        "GOFLAGS",
+        "GOOS",
+        "GOARCH",
+        "CGO_ENABLED",
+    ] {
+        if let Some(val) = env::var_os(var) {
+            acc.insert_kv(var.as_bytes(), val.as_encoded_bytes());
+        }
+    }
+    if let Ok(m) = fs::metadata(root.join(".venv").join("pyvenv.cfg")) {
+        acc.insert_kv(b"pyvenv_len", &m.len().to_le_bytes());
+    }
+    let h128 = acc.finish(0x4348_4543_4b53_414c);
+    (h128 as u64) ^ ((h128 >> 64) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_stamp_preamble(
+    buf: &mut Vec<u8>,
+    root: &Path,
+    all_files: &[(String, fs::Metadata)],
+    config_files: &[&str],
+    env_salt: u64,
+    tool_bin: Option<&Path>,
+    stat_cache: &mut WorktreeStatCache,
+    now_sec: i64,
+) {
+    buf.extend_from_slice(&env_salt.to_le_bytes());
+    if let Some(tb) = tool_bin
+        && let Ok(m) = fs::metadata(tb)
+    {
+        buf.extend_from_slice(&m.len().to_le_bytes());
+        if let Ok(mt) = m.modified()
+            && let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH)
+        {
+            buf.extend_from_slice(&dur.as_nanos().to_le_bytes());
+        }
+    }
+    // Root config files (including dotfiles like `.ruff.toml`, `.clippy.toml`, `.oxlintrc.json`, `.sqruff`)
+    for cfg in config_files {
+        let p = root.join(cfg);
+        if let Ok(m) = fs::metadata(&p)
+            && let Some((bh, _)) = stat_cache.resolve_blob(cfg, &p, &m, now_sec)
+        {
+            buf.extend_from_slice(cfg.as_bytes());
+            buf.extend_from_slice(&bh.to_le_bytes());
+        }
+    }
+    // Nested workspace manifests & lockfiles (`crates/*/Cargo.toml`, `packages/*/tsconfig.json`, etc.)
+    for (rel, m) in all_files {
+        if !rel.contains('/') {
+            continue;
+        }
+        let base = rel.rsplit('/').next().unwrap_or(rel);
+        if config_files.contains(&base) {
+            let p = root.join(rel);
+            if let Some((bh, _)) = stat_cache.resolve_blob(rel, &p, m, now_sec) {
+                buf.extend_from_slice(rel.as_bytes());
+                buf.extend_from_slice(&bh.to_le_bytes());
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_lang_tree(
+    root: &Path,
+    all_files: &[(String, fs::Metadata)],
+    lang: Lang,
+    config_files: &[&str],
+    env_salt: u64,
+    tool_bin: Option<&Path>,
+    stat_cache: &mut WorktreeStatCache,
+    now_sec: i64,
+) -> u64 {
+    let mut buf = Vec::with_capacity(4096);
+    append_stamp_preamble(
+        &mut buf,
+        root,
+        all_files,
+        config_files,
+        env_salt,
+        tool_bin,
+        stat_cache,
+        now_sec,
+    );
+    for (rel, m) in all_files {
+        if detect_file_lang(rel) == Some(lang) {
+            let p = root.join(rel);
+            if let Some((bh, _)) = stat_cache.resolve_blob(rel, &p, m, now_sec) {
+                buf.extend_from_slice(rel.as_bytes());
+                buf.extend_from_slice(&bh.to_le_bytes());
+            }
+        }
+    }
+    fast_hash64(&buf)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hash_specific_files(
+    root: &Path,
+    all_files: &[(String, fs::Metadata)],
+    rel_files: &[(String, fs::Metadata)],
+    config_files: &[&str],
+    env_salt: u64,
+    tool_bin: Option<&Path>,
+    stat_cache: &mut WorktreeStatCache,
+    now_sec: i64,
+) -> u64 {
+    let mut buf = Vec::with_capacity(rel_files.len() * 32 + 256);
+    append_stamp_preamble(
+        &mut buf,
+        root,
+        all_files,
+        config_files,
+        env_salt,
+        tool_bin,
+        stat_cache,
+        now_sec,
+    );
+    for (rel, m) in rel_files {
+        let p = root.join(rel);
+        if let Some((bh, _)) = stat_cache.resolve_blob(rel, &p, m, now_sec) {
+            buf.extend_from_slice(rel.as_bytes());
+            buf.extend_from_slice(&bh.to_le_bytes());
+        }
+    }
+    fast_hash64(&buf)
 }

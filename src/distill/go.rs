@@ -1,4 +1,5 @@
-//! Lossless-on-failure streaming parser for Go (`go test` with parallel subtest buffers, `-race`, & `go vet`).
+//! Lossless-on-failure streaming parser for Go (`go test` with slot-indexed parallel subtest
+//! buffers, byte budgets, `-race`, & `go vet`).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -7,28 +8,89 @@ use crate::cli::RunnerKind;
 
 const HEAD_PER_TEST_LINES: usize = 512;
 const TAIL_PER_TEST_LINES: usize = 512;
+const MAX_BYTES_PER_TEST: usize = 256 * 1024;
+const MAX_TOTAL_GO_ARENA_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct TestBuffer {
+    name: String,
+    active: bool,
+    paused: bool,
     head: Vec<String>,
+    head_bytes: usize,
     tail: VecDeque<String>,
+    tail_bytes: usize,
     omitted: usize,
 }
 
 impl TestBuffer {
-    fn with_first(line: String) -> Self {
-        Self { head: vec![line], tail: VecDeque::new(), omitted: 0 }
+    #[inline]
+    fn buffered_bytes(&self) -> usize {
+        self.head_bytes + self.tail_bytes
     }
 
-    fn push(&mut self, line: String) {
-        if self.head.len() < HEAD_PER_TEST_LINES {
-            self.head.push(line);
-        } else {
-            if self.tail.len() >= TAIL_PER_TEST_LINES {
-                self.tail.pop_front();
-                self.omitted += 1;
+    fn reset(&mut self, name: &str, first_line: Option<&str>, total_arena: &mut usize) {
+        *total_arena = total_arena.saturating_sub(self.buffered_bytes());
+        self.name.clear();
+        self.name.push_str(name);
+        self.active = true;
+        self.paused = false;
+        self.head.clear();
+        self.head_bytes = 0;
+        self.tail.clear();
+        self.tail_bytes = 0;
+        self.omitted = 0;
+        if let Some(fl) = first_line {
+            self.push(fl, total_arena);
+        }
+    }
+
+    fn push(&mut self, line: &str, total_arena: &mut usize) {
+        if *total_arena >= MAX_TOTAL_GO_ARENA_BYTES && !self.head.is_empty() {
+            self.omitted += 1;
+            return;
+        }
+        let capped = if line.len() > 16_384 {
+            let mut end = 16_384;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
             }
-            self.tail.push_back(line);
+            &line[..end]
+        } else {
+            line
+        };
+        if self.omitted == 0
+            && self.tail.is_empty()
+            && self.head.len() < HEAD_PER_TEST_LINES
+            && self.head_bytes + capped.len() <= MAX_BYTES_PER_TEST / 2
+        {
+            self.head_bytes += capped.len();
+            *total_arena += capped.len();
+            self.head.push(capped.to_string());
+        } else {
+            let tail_cap = MAX_BYTES_PER_TEST / 2;
+            while self.tail.len() >= TAIL_PER_TEST_LINES
+                || (self.tail_bytes + capped.len() > tail_cap && !self.tail.is_empty())
+            {
+                if let Some(mut recycled) = self.tail.pop_front() {
+                    self.tail_bytes = self.tail_bytes.saturating_sub(recycled.len());
+                    *total_arena = total_arena.saturating_sub(recycled.len());
+                    self.omitted += 1;
+                    if self.tail.len() < TAIL_PER_TEST_LINES
+                        && self.tail_bytes + capped.len() <= tail_cap
+                    {
+                        recycled.clear();
+                        recycled.push_str(capped);
+                        self.tail_bytes += recycled.len();
+                        *total_arena += recycled.len();
+                        self.tail.push_back(recycled);
+                        return;
+                    }
+                }
+            }
+            self.tail_bytes += capped.len();
+            *total_arena += capped.len();
+            self.tail.push_back(capped.to_string());
         }
     }
 
@@ -36,26 +98,47 @@ impl TestBuffer {
         self.head.len() + self.omitted + self.tail.len()
     }
 
-    fn flush_into(self, acc: &mut DistillAccumulator) {
-        for l in self.head {
+    fn flush_and_deactivate(&mut self, acc: &mut DistillAccumulator, total_arena: &mut usize) {
+        *total_arena = total_arena.saturating_sub(self.buffered_bytes());
+        self.active = false;
+        self.paused = false;
+        for l in self.head.drain(..) {
             acc.push_diag(&l);
         }
         if self.omitted > 0 {
             acc.push_diag(&format!("    ... [{} test log lines omitted]", self.omitted));
             acc.folded_lines += self.omitted;
+            self.omitted = 0;
         }
-        for l in self.tail {
+        for l in self.tail.drain(..) {
             acc.push_diag(&l);
         }
+        self.head_bytes = 0;
+        self.tail_bytes = 0;
+    }
+
+    fn discard_and_deactivate(&mut self, total_arena: &mut usize) -> usize {
+        *total_arena = total_arena.saturating_sub(self.buffered_bytes());
+        self.active = false;
+        self.paused = false;
+        let tot = self.total_lines();
+        self.head.clear();
+        self.tail.clear();
+        self.head_bytes = 0;
+        self.tail_bytes = 0;
+        self.omitted = 0;
+        tot
     }
 }
 
+/// Slot-indexed Go parser: amortized O(1) lazy stack pruning + global 8 MiB subtest arena cap!
 pub(crate) struct GoParser {
     kind: RunnerKind,
-    current_test: Option<String>,
-    active_buffers: HashMap<String, TestBuffer>,
-    active_order: Vec<String>,
-    pkg_passed: usize,
+    slots: Vec<TestBuffer>,
+    free_slots: Vec<usize>,
+    by_name: HashMap<String, usize>,
+    active_stack: Vec<usize>,
+    total_arena_bytes: usize,
     in_panic_or_build_err: bool,
     in_post_fail_detail: bool,
     in_race_report: bool,
@@ -65,15 +148,92 @@ impl GoParser {
     pub(crate) fn new(kind: RunnerKind) -> Self {
         Self {
             kind,
-            current_test: None,
-            active_buffers: HashMap::new(),
-            active_order: Vec::new(),
-            pkg_passed: 0,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            by_name: HashMap::new(),
+            active_stack: Vec::new(),
+            total_arena_bytes: 0,
             in_panic_or_build_err: false,
             in_post_fail_detail: false,
             in_race_report: false,
         }
     }
+
+    #[inline]
+    fn current_slot(&mut self) -> Option<usize> {
+        while let Some(&top) = self.active_stack.last() {
+            let s = &self.slots[top];
+            if s.active && !s.paused {
+                return Some(top);
+            }
+            self.active_stack.pop();
+        }
+        None
+    }
+
+    fn activate_test(&mut self, name: &str, first_line: Option<&str>) {
+        let idx = if let Some(&existing) = self.by_name.get(name) {
+            self.slots[existing].paused = false;
+            existing
+        } else {
+            let slot_idx = if let Some(free) = self.free_slots.pop() {
+                self.slots[free].reset(name, first_line, &mut self.total_arena_bytes);
+                free
+            } else {
+                let n = self.slots.len();
+                let mut tb = TestBuffer::default();
+                tb.reset(name, first_line, &mut self.total_arena_bytes);
+                self.slots.push(tb);
+                n
+            };
+            self.by_name.insert(name.to_string(), slot_idx);
+            slot_idx
+        };
+        if self.active_stack.last().copied() != Some(idx) {
+            if self.active_stack.len() > 4096 {
+                self.active_stack
+                    .retain(|&s| s != idx && self.slots[s].active && !self.slots[s].paused);
+            }
+            self.active_stack.push(idx);
+        }
+    }
+
+    fn flush_all_active_as_failed(&mut self, acc: &mut DistillAccumulator) {
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].active {
+                let name = self.slots[idx].name.clone();
+                self.by_name.remove(&name);
+                acc.record_failed_target(&name);
+                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.free_slots.push(idx);
+            }
+        }
+        self.active_stack.clear();
+    }
+
+    fn discard_all_active(&mut self, acc: &mut DistillAccumulator) {
+        for idx in 0..self.slots.len() {
+            if self.slots[idx].active {
+                let name = self.slots[idx].name.clone();
+                self.by_name.remove(&name);
+                acc.folded_lines +=
+                    self.slots[idx].discard_and_deactivate(&mut self.total_arena_bytes);
+                self.free_slots.push(idx);
+            }
+        }
+        self.active_stack.clear();
+    }
+}
+
+/// Strips Go's trailing ` (0.01s)` duration from `--- PASS: TestFoo/sub with space (0.01s)`
+/// so subtest names containing spaces stay 100% intact (`DeepSeek F3`).
+fn extract_go_result_test_name(rest: &str) -> &str {
+    if let Some((name, dur)) = rest.rsplit_once(" (")
+        && dur.ends_with(')')
+    {
+        return name.trim();
+    }
+    rest.split_whitespace().next().unwrap_or(rest)
 }
 
 impl LanguageParser for GoParser {
@@ -88,7 +248,7 @@ impl LanguageParser for GoParser {
         let trimmed = line.trim();
 
         // Go `-race` detector block (`==================` ... `WARNING: DATA RACE` ... `==================`)
-        if trimmed == "==================" {
+        if line == "==================" {
             self.in_race_report = !self.in_race_report;
             acc.push_diag(line);
             return;
@@ -100,52 +260,50 @@ impl LanguageParser for GoParser {
         }
 
         // `=== RUN   TestFoo`, `=== PAUSE TestFoo`, `=== CONT  TestFoo`, `=== NAME  TestParent`
-        if let Some(name) = trimmed.strip_prefix("=== RUN").map(str::trim)
-            && !name.is_empty()
-        {
-            self.in_post_fail_detail = false;
-            acc.saw_structured_summary = true;
-            self.current_test = Some(name.to_string());
-            if !self.active_buffers.contains_key(name) {
-                self.active_order.push(name.to_string());
-                self.active_buffers
-                    .insert(name.to_string(), TestBuffer::with_first(line.to_string()));
+        if let Some(after_eq) = line.strip_prefix("=== ") {
+            if let Some(name) = after_eq.strip_prefix("RUN").map(str::trim)
+                && !name.is_empty()
+            {
+                self.in_post_fail_detail = false;
+                self.in_panic_or_build_err = false;
+                acc.saw_structured_summary = true;
+                self.activate_test(name, Some(line));
+                return;
             }
-            return;
-        }
-        if let Some(name) = trimmed.strip_prefix("=== PAUSE").map(str::trim)
-            && !name.is_empty()
-        {
-            if self.current_test.as_deref() == Some(name) {
-                self.current_test = None;
+            if let Some(name) = after_eq.strip_prefix("PAUSE").map(str::trim)
+                && !name.is_empty()
+            {
+                if let Some(&idx) = self.by_name.get(name) {
+                    self.slots[idx].paused = true;
+                }
+                acc.folded_lines += 1;
+                return;
             }
-            acc.folded_lines += 1;
-            return;
-        }
-        if let Some(name) = trimmed
-            .strip_prefix("=== CONT")
-            .or_else(|| trimmed.strip_prefix("=== NAME"))
-            .map(str::trim)
-            && !name.is_empty()
-        {
-            self.in_post_fail_detail = false;
-            self.current_test = Some(name.to_string());
-            self.active_buffers.entry(name.to_string()).or_insert_with(|| {
-                self.active_order.push(name.to_string());
-                TestBuffer::default()
-            });
-            acc.folded_lines += 1;
-            return;
+            if let Some(name) = after_eq
+                .strip_prefix("CONT")
+                .or_else(|| after_eq.strip_prefix("NAME"))
+                .map(str::trim)
+                && !name.is_empty()
+            {
+                self.in_post_fail_detail = false;
+                self.activate_test(name, None);
+                acc.folded_lines += 1;
+                return;
+            }
         }
 
         // `--- PASS: TestFoo (0.00s)` / `--- SKIP: TestFoo (0.00s)` / `--- FAIL: TestFoo (0.00s)`
         if let Some(rest) = trimmed.strip_prefix("--- PASS: ") {
             self.in_post_fail_detail = false;
-            let name = rest.split_whitespace().next().unwrap_or(rest);
-            let dropped = self.active_buffers.remove(name).map_or(0, |b| b.total_lines());
-            if self.current_test.as_deref() == Some(name) {
-                self.current_test = None;
-            }
+            let name = extract_go_result_test_name(rest);
+            acc.remove_failed_target(name);
+            let dropped = if let Some(idx) = self.by_name.remove(name) {
+                let d = self.slots[idx].discard_and_deactivate(&mut self.total_arena_bytes);
+                self.free_slots.push(idx);
+                d
+            } else {
+                0
+            };
             acc.passed += 1;
             acc.folded_lines += dropped + 1;
             acc.saw_structured_summary = true;
@@ -153,23 +311,24 @@ impl LanguageParser for GoParser {
         }
         if let Some(rest) = trimmed.strip_prefix("--- SKIP: ") {
             self.in_post_fail_detail = false;
-            let name = rest.split_whitespace().next().unwrap_or(rest);
-            let dropped = self.active_buffers.remove(name).map_or(0, |b| b.total_lines());
-            if self.current_test.as_deref() == Some(name) {
-                self.current_test = None;
-            }
+            let name = extract_go_result_test_name(rest);
+            let dropped = if let Some(idx) = self.by_name.remove(name) {
+                let d = self.slots[idx].discard_and_deactivate(&mut self.total_arena_bytes);
+                self.free_slots.push(idx);
+                d
+            } else {
+                0
+            };
             acc.skipped += 1;
             acc.folded_lines += dropped + 1;
             acc.saw_structured_summary = true;
             return;
         }
         if let Some(rest) = trimmed.strip_prefix("--- FAIL: ") {
-            let name = rest.split_whitespace().next().unwrap_or(rest);
-            if let Some(buffered) = self.active_buffers.remove(name) {
-                buffered.flush_into(acc);
-            }
-            if self.current_test.as_deref() == Some(name) {
-                self.current_test = None;
+            let name = extract_go_result_test_name(rest);
+            if let Some(idx) = self.by_name.remove(name) {
+                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.free_slots.push(idx);
             }
             self.in_post_fail_detail = true;
             acc.failed += 1;
@@ -179,40 +338,51 @@ impl LanguageParser for GoParser {
             return;
         }
 
-        // Package summary lines: `ok  	example.com/pkg	0.012s`, `?   	example.com/cmd	[no test files]`, `FAIL	example.com/pkg	0.014s`
+        // Package summary lines (strictly unindented so `t.Log("PASS")` never collides!):
+        // `ok  	example.com/pkg	0.012s`, `?   	example.com/cmd	[no test files]`, `FAIL	example.com/pkg	0.014s`
         if line.starts_with("ok  \t") || line.starts_with("ok \t") {
             self.in_post_fail_detail = false;
-            self.pkg_passed += 1;
+            self.in_panic_or_build_err = false;
+            self.in_race_report = false;
+            self.discard_all_active(acc);
+            acc.go_pkgs_passed += 1;
             acc.folded_lines += 1;
             acc.saw_structured_summary = true;
             return;
         }
-        if line.starts_with("?   \t") || trimmed == "PASS" {
+        if line.starts_with("?   \t") || line == "PASS" {
             self.in_post_fail_detail = false;
+            self.in_panic_or_build_err = false;
+            self.discard_all_active(acc);
             acc.folded_lines += 1;
             acc.saw_structured_summary = true;
             return;
         }
-        if line.starts_with("FAIL\t") || trimmed == "FAIL" {
+        if line.starts_with("FAIL\t") || line == "FAIL" {
             self.in_post_fail_detail = false;
-            self.current_test = None;
+            self.in_panic_or_build_err = false;
+            self.in_race_report = false;
+            self.flush_all_active_as_failed(acc);
             acc.saw_structured_summary = true;
             acc.push_diag(line);
             return;
         }
 
-        // Go panic or compiler error (`# pkg/path`, `panic: `, `fatal error: `)
-        if line.starts_with("# ")
+        // Go panic or compiler error (`# pkg/path` or `# pkg/path [pkg/path.test]` at column 0, `panic:`, `fatal error:`)
+        let is_pkg_build_hdr = is_go_build_header(line) && self.current_slot().is_none();
+        if is_pkg_build_hdr
             || trimmed.starts_with("panic:")
             || trimmed.starts_with("fatal error:")
-            || trimmed.starts_with("goroutine ")
+            || is_goroutine_dump_header(trimmed)
         {
             self.in_panic_or_build_err = true;
-            if let Some(cur) = self.current_test.take()
-                && let Some(buffered) = self.active_buffers.remove(&cur)
-            {
-                acc.record_failed_target(&cur);
-                buffered.flush_into(acc);
+            if let Some(idx) = self.current_slot() {
+                self.active_stack.pop();
+                let name = self.slots[idx].name.clone();
+                self.by_name.remove(&name);
+                acc.record_failed_target(&name);
+                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.free_slots.push(idx);
             }
             acc.push_diag_with_stack_filter(line, self.kind);
             return;
@@ -229,11 +399,10 @@ impl LanguageParser for GoParser {
             return;
         }
 
-        // Buffer `t.Log` / `fmt.Println` output under the currently active `-v` test
-        if let Some(ref cur) = self.current_test
-            && let Some(buf) = self.active_buffers.get_mut(cur)
-        {
-            buf.push(line.to_string());
+        // Buffer `t.Log` / `fmt.Println` output under the currently active `-v` test in O(1) via slot index!
+        if let Some(idx) = self.current_slot() {
+            let arena = &mut self.total_arena_bytes;
+            self.slots[idx].push(line, arena);
             return;
         }
 
@@ -247,17 +416,32 @@ impl LanguageParser for GoParser {
         if self.kind == RunnerKind::GoCheck {
             acc.saw_structured_summary = true;
         }
-        if acc.passed == 0 && self.pkg_passed > 0 {
-            acc.passed = self.pkg_passed;
-        }
         if exit_code != 0 {
-            for name in &self.active_order {
-                if let Some(buffered) = self.active_buffers.remove(name) {
-                    acc.record_failed_target(name);
-                    buffered.flush_into(acc);
-                }
-            }
+            self.flush_all_active_as_failed(acc);
         }
         acc.flush_stack();
     }
+}
+
+#[inline]
+fn is_go_build_header(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("# ").map(str::trim) else { return false };
+    if rest.is_empty() {
+        return false;
+    }
+    match rest.split_once(' ') {
+        None => true,
+        Some((_, suffix)) => suffix.starts_with('[') && suffix.ends_with(']'),
+    }
+}
+
+#[inline]
+fn is_goroutine_dump_header(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("goroutine ") else { return false };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && rest[i..].starts_with(" [")
 }

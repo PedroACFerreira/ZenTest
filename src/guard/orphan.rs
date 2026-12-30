@@ -1,341 +1,346 @@
-//! Parent-death watcher (`pidfd` on Linux, `kqueue` on macOS) and abandoned-pipe detector.
+#![cfg_attr(not(unix), allow(dead_code))]
+//! Headless process-group supervision, signal forwarding, broken-pipe detection, and
+//! CPU/IO-silent hang reaping across Linux, macOS, and Windows.
+//!
+//! Eliminates PID/PGID reuse hazards: callers hold the child in un-reaped zombie state
+//! (`waitid(..., WNOWAIT)`) until process-group termination + `ACTIVE_CHILD_PGID` reset finish!
 
-#[cfg(target_os = "linux")]
-use std::collections::VecDeque;
-#[cfg(target_os = "linux")]
-use std::fs;
-#[cfg(unix)]
 use std::{
-    env,
-    sync::OnceLock,
-    time::{Duration, Instant},
+    process::Command,
+    sync::atomic::{AtomicI32, Ordering},
+    time::Duration,
 };
 
-#[cfg(unix)]
-use super::STDOUT_BYTES_WRITTEN;
-#[cfg(unix)]
-use std::sync::atomic::Ordering as AtomicOrdering;
+use crate::sys::stdout_pipe_or_socket_kind;
+
+static ACTIVE_CHILD_PGID: AtomicI32 = AtomicI32::new(0);
+static FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-const DEFAULT_ORPHAN_STALL_SECS: u64 = 30;
+static HANDLERS_INSTALLED: std::sync::Once = std::sync::Once::new();
 
 #[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParentWatch {
-    Watched(libc::c_int),
-    PollPpid(libc::pid_t),
-    AlreadyDead,
-    Unsupported,
-}
-
-#[cfg(unix)]
-pub(crate) fn parent_watch() -> ParentWatch {
-    static WATCH: OnceLock<ParentWatch> = OnceLock::new();
-    *WATCH.get_or_init(open_parent_watch)
-}
-
-/// Returns `true` immediately when `STDOUT_FILENO` is a pipe/socket whose read end has closed
-/// (`POLLERR | POLLHUP | POLLNVAL`). While at least one reader keeps the pipe open, returns `false`.
-#[cfg(unix)]
-#[inline]
-pub(crate) fn stdout_pipe_reader_closed() -> bool {
-    let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
+#[inline(always)]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
-        libc::poll(&mut pfd, 1, 0);
+        libc::__errno_location()
     }
-    (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe {
+        libc::__error()
+    }
+    #[cfg(target_os = "netbsd")]
+    unsafe {
+        libc::__errno()
+    }
 }
 
 #[cfg(unix)]
-pub(crate) struct OrphanOutput {
-    writer_pid: u32,
-    stall_limit: Duration,
-    last: Option<(bool, libc::c_int, u64)>,
-    moved_at: Instant,
-}
-
-#[cfg(unix)]
-impl OrphanOutput {
-    pub(crate) fn new(writer_pid: u32) -> Self {
-        let secs = env::var("ZTEST_ORPHAN_STALL_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .filter(|&s| s > 0);
-        Self {
-            writer_pid,
-            stall_limit: Duration::from_secs(secs.unwrap_or(DEFAULT_ORPHAN_STALL_SECS)),
-            last: None,
-            moved_at: Instant::now(),
-        }
-    }
-
-    pub(crate) fn is_abandoned(&mut self, child_bytes_seen: u64) -> bool {
-        let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
-        let mut queued: libc::c_int = 0;
+extern "C" fn forward_signal_handler(sig: libc::c_int) {
+    // Preserve thread-local `errno` across async signal delivery!
+    let saved_errno = unsafe { *errno_ptr() };
+    FORWARDED_SIGNAL.store(sig, Ordering::Relaxed);
+    let pgid = ACTIVE_CHILD_PGID.load(Ordering::Acquire);
+    if pgid > 1 {
         unsafe {
-            libc::poll(&mut pfd, 1, 0);
-            libc::ioctl(libc::STDOUT_FILENO, libc::FIONREAD, &mut queued);
+            let _ = libc::kill(-pgid, sig);
         }
-        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
-            return true;
-        }
-        let writable = (pfd.revents & libc::POLLOUT) != 0;
-        // CRITICAL: If the downstream pipe reader is STILL OPEN and the pipe buffer is NOT full
-        // (`writable && queued == 0`), a legitimate reparented pipeline (`(ztest quick &) | cat`)
-        // is actively waiting for our distilled summary — NEVER kill it!
-        if writable && queued == 0 {
-            self.moved_at = Instant::now();
-            return false;
-        }
-        if writable && proc_in_disk_sleep(self.writer_pid) {
-            self.moved_at = Instant::now();
-            return false;
-        }
-        let activity = proc_cpu_and_io(self.writer_pid)
-            .wrapping_add(STDOUT_BYTES_WRITTEN.load(AtomicOrdering::Relaxed))
-            .wrapping_add(child_bytes_seen);
-        let cur = Some((writable, queued, activity));
-        if self.last != cur {
-            self.last = cur;
-            self.moved_at = Instant::now();
-        }
-        self.moved_at.elapsed() >= self.stall_limit
+    }
+    unsafe {
+        *errno_ptr() = saved_errno;
     }
 }
 
-/// Walks the entire descendant tree (`cargo` -> `cargo-nextest` -> test binaries) up to 256 PIDs.
+/// Installs `SIGPIPE = SIG_IGN` at startup so closed downstream agent pipes never trigger
+/// uncontrolled abrupt process death mid-cache-write, and installs async-signal-safe
+/// `SIGINT` / `SIGTERM` / `SIGHUP` / `SIGQUIT` forwarders (preserving `SIG_IGN` under `nohup`!).
+#[cfg(unix)]
+pub(crate) fn install_signal_forwarders() {
+    HANDLERS_INSTALLED.call_once(|| unsafe {
+        let _ = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = forward_signal_handler as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = libc::SA_RESTART;
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let mut old_sa: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut old_sa) == 0
+                && old_sa.sa_sigaction == libc::SIG_IGN
+            {
+                // Preserve `SIG_IGN` (e.g. `SIGHUP` under `nohup`)!
+                continue;
+            }
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    });
+}
+
+#[cfg(unix)]
+pub(crate) fn configure_isolated_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let expected_ppid = libc::getpid();
+        cmd.pre_exec(move || {
+            let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let _ = libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() != expected_ppid {
+                libc::_exit(143);
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let _ = libc::signal(libc::SIGXFSZ, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn install_signal_forwarders() {}
+
+#[cfg(not(unix))]
+pub(crate) fn configure_isolated_process_group(_cmd: &mut Command) {}
+
+pub(crate) fn register_active_child(child_pid: u32) {
+    if let Ok(pid_i32) = i32::try_from(child_pid)
+        && pid_i32 > 1
+    {
+        ACTIVE_CHILD_PGID.store(pid_i32, Ordering::Release);
+        // If a signal arrived just BEFORE `ACTIVE_CHILD_PGID` was stored, forward it immediately!
+        #[cfg(unix)]
+        {
+            let sig = FORWARDED_SIGNAL.load(Ordering::Acquire);
+            if sig != 0 {
+                unsafe {
+                    let _ = libc::kill(-pid_i32, sig);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn clear_active_child() {
+    ACTIVE_CHILD_PGID.store(0, Ordering::Release);
+}
+
+pub(crate) fn received_signal() -> Option<i32> {
+    let s = FORWARDED_SIGNAL.load(Ordering::Acquire);
+    (s != 0).then_some(s)
+}
+
+/// Checks whether OUR stdout (`fd 1`) is a pipe/socket whose read end has already closed (`POLLHUP`).
+#[cfg(unix)]
+pub(crate) fn stdout_pipe_reader_closed() -> bool {
+    let kind = stdout_pipe_or_socket_kind();
+    if kind < 2 {
+        return false;
+    }
+    unsafe {
+        let mut pfd = libc::pollfd {
+            fd: libc::STDOUT_FILENO,
+            events: 0,
+            revents: 0,
+        };
+        if libc::poll(&mut pfd, 1, 0) <= 0 {
+            return false;
+        }
+        (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+            || ((pfd.revents & libc::POLLHUP) != 0 && (pfd.revents & libc::POLLOUT) == 0)
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stdout_pipe_reader_closed() -> bool {
+    let _ = stdout_pipe_or_socket_kind();
+    false
+}
+
+/// Returns queued unread bytes in stdout (`FIONREAD` on FIFOs, `TIOCOUTQ` on Unix sockets) so
+/// backpressure stalls distinguish a genuinely slow reader (`delta != 0`) from a wedged caller!
 #[cfg(target_os = "linux")]
-fn linux_descendant_pids(root_pid: u32) -> Vec<u32> {
-    let mut all = Vec::new();
-    let mut q = VecDeque::from([root_pid]);
-    while let Some(pid) = q.pop_front() {
-        if all.len() >= 256 {
+pub(crate) fn stdout_pipe_queued_bytes() -> Option<i32> {
+    let kind = stdout_pipe_or_socket_kind();
+    if kind < 2 {
+        return None;
+    }
+    let req = if kind == 3 { libc::TIOCOUTQ } else { libc::FIONREAD };
+    let mut n: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, req, &mut n) };
+    (rc == 0).then_some(n)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn stdout_pipe_queued_bytes() -> Option<i32> {
+    None
+}
+
+/// Non-reaping exit peek (`waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` on Unix):
+/// Returns `true` as soon as the child exits while KEEPING the zombie pinned in the kernel
+/// process table so its PID/PGID (`child_pid`) can NEVER be recycled before we signal `-child_pid`!
+#[cfg(unix)]
+pub(crate) fn peek_child_exited_nowait(child_pid: u32) -> bool {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let rc = libc::waitid(
+            libc::P_PID,
+            child_pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        rc == 0 && info.si_pid() == (child_pid as libc::pid_t)
+    }
+}
+
+/// Gracefully (`SIGTERM` -> `grace` -> `SIGKILL`) reaps the entire child process group `-pgid`
+/// AND direct `pgid` BEFORE the caller reaps the pinned zombie via `child.wait()`.
+#[cfg(unix)]
+pub(crate) fn terminate_process_group(child_pid: u32, grace: Duration) {
+    let Ok(pgid) = i32::try_from(child_pid) else {
+        return;
+    };
+    if pgid <= 1 {
+        return;
+    }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGTERM);
+        let _ = libc::kill(pgid, libc::SIGTERM);
+    }
+    let deadline = std::time::Instant::now() + grace;
+    while std::time::Instant::now() < deadline {
+        // Check if any non-zombie member of `-pgid` is still alive (`peek_child_exited_nowait`
+        // tells us if leader is already a zombie; if leader is already a zombie and no other member
+        // exists, we can send SIGKILL immediately or finish).
+        let group_alive = unsafe { libc::kill(-pgid, 0) == 0 };
+        if !group_alive {
+            return;
+        }
+        // If leader itself already exited (zombie), give background grandchildren at most 50ms
+        // before SIGKILLing lingering leaked daemons!
+        if peek_child_exited_nowait(child_pid) {
+            std::thread::sleep(Duration::from_millis(15));
             break;
         }
-        let Ok(rd) = fs::read_dir(format!("/proc/{pid}/task")) else { continue };
-        for ent in rd.flatten() {
-            if let Ok(txt) = fs::read_to_string(ent.path().join("children")) {
-                for cpid in
-                    txt.split_whitespace().filter_map(|t| t.parse::<u32>().ok()).filter(|&c| c > 0)
-                {
-                    if cpid != root_pid && !all.contains(&cpid) {
-                        all.push(cpid);
-                        q.push_back(cpid);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    unsafe {
+        let _ = libc::kill(-pgid, libc::SIGKILL);
+        let _ = libc::kill(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn terminate_process_group(child_pid: u32, _grace: Duration) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &child_pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Sends `SIGKILL` to any lingering background grandchild left in `-child_pid` right after a normal
+/// child exit (called BEFORE `child.wait()` reaps the zombie so `child_pid` is guaranteed unrecycled!).
+#[cfg(unix)]
+pub(crate) fn kill_lingering_pgrp_while_pinned(child_pid: u32) {
+    if let Ok(pgid) = i32::try_from(child_pid)
+        && pgid > 1
+    {
+        unsafe {
+            let _ = libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn kill_lingering_pgrp_while_pinned(_child_pid: u32) {}
+
+/// Samples total CPU ticks + read/write I/O bytes across all processes in process group `pgid`
+/// or descending from `pgid` in a single allocation-light `/proc` pass (rate-limited by caller to <= 1 Hz).
+#[cfg(target_os = "linux")]
+pub(crate) fn sample_process_group_activity(pgid: u32) -> Option<u64> {
+    use std::{collections::HashSet, fs};
+    let rd = fs::read_dir("/proc").ok()?;
+    let mut raw_procs: Vec<(u32, u32, u32, u64)> = Vec::with_capacity(64);
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{s}/stat")) else { continue };
+        let Some(rparen) = stat.rfind(')') else { continue };
+        let fields: Vec<&str> = stat[rparen + 1..].split_whitespace().collect();
+        if fields.len() < 13 {
+            continue;
+        }
+        let ppid = fields[1].parse::<u32>().unwrap_or(0);
+        let pgrp = fields[2].parse::<u32>().unwrap_or(0);
+        let utime = fields[11].parse::<u64>().unwrap_or(0);
+        let stime = fields[12].parse::<u64>().unwrap_or(0);
+        let cputicks = utime.saturating_add(stime);
+        raw_procs.push((pid, ppid, pgrp, cputicks));
+    }
+
+    let mut matched: HashSet<u32> = HashSet::with_capacity(8);
+    for &(pid, _, pgrp, _) in &raw_procs {
+        if pid == pgid || pgrp == pgid {
+            matched.insert(pid);
+        }
+    }
+    loop {
+        let mut grew = false;
+        for &(pid, ppid, _, _) in &raw_procs {
+            if !matched.contains(&pid) && matched.contains(&ppid) {
+                matched.insert(pid);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    if matched.is_empty() {
+        return None;
+    }
+
+    let mut total = 0u64;
+    for &(pid, _, _, ticks) in &raw_procs {
+        if matched.contains(&pid) {
+            total = total.saturating_add(ticks);
+            if let Ok(io_txt) = fs::read_to_string(format!("/proc/{pid}/io")) {
+                for line in io_txt.lines() {
+                    if let Some(v) = line
+                        .strip_prefix("rchar: ")
+                        .or_else(|| line.strip_prefix("wchar: "))
+                        .or_else(|| line.strip_prefix("read_bytes: "))
+                        .or_else(|| line.strip_prefix("write_bytes: "))
+                        && let Ok(n) = v.trim().parse::<u64>()
+                    {
+                        total = total.saturating_add(n >> 10);
                     }
                 }
             }
         }
     }
-    all
+    Some(total)
 }
 
-#[cfg(target_os = "linux")]
-fn proc_counter(pid: u32, file: &str, key: &str) -> u64 {
-    fs::read_to_string(format!("/proc/{pid}/{file}"))
-        .ok()
-        .and_then(|t| t.lines().find_map(|l| l.strip_prefix(key)?.trim().parse().ok()))
-        .unwrap_or(0)
-}
-
-#[cfg(target_os = "linux")]
-fn proc_single_cpu_ticks(pid: u32) -> u64 {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            let mut it = s.get(s.rfind(')')? + 2..)?.split_whitespace();
-            let u: u64 = it.nth(11)?.parse().ok()?;
-            Some(u.wrapping_add(it.next()?.parse().ok()?))
-        })
-        .unwrap_or(0)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn proc_in_disk_sleep(pid: u32) -> bool {
-    let check_one = |p: u32| {
-        fs::read_to_string(format!("/proc/{p}/stat"))
-            .ok()
-            .and_then(|s| s.get(s.rfind(')')? + 2..)?.chars().next())
-            .is_some_and(|st| st == 'D')
-    };
-    check_one(pid) || linux_descendant_pids(pid).into_iter().any(check_one)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn proc_in_disk_sleep(_pid: u32) -> bool {
-    false
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn proc_cpu_and_io(pid: u32) -> u64 {
-    let mut total = proc_single_cpu_ticks(pid)
-        .wrapping_add(proc_counter(pid, "io", "rchar:"))
-        .wrapping_add(proc_counter(pid, "io", "wchar:"));
-    for cpid in linux_descendant_pids(pid) {
-        total = total
-            .wrapping_add(proc_single_cpu_ticks(cpid))
-            .wrapping_add(proc_counter(cpid, "io", "wchar:"));
-    }
-    total
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn proc_cpu_and_io(pid: u32) -> u64 {
-    #[repr(C)]
-    #[derive(Default)]
-    struct MacProcTaskInfo {
-        pti_virtual_size: u64,
-        pti_resident_size: u64,
-        pti_total_user: u64,
-        pti_total_system: u64,
-        pti_threads_user: u64,
-        pti_threads_system: u64,
-        pti_policy: i32,
-        pti_faults: i32,
-        pti_pageins: i32,
-        pti_cow_faults: i32,
-        pti_messages_sent: i32,
-        pti_messages_received: i32,
-        pti_syscalls_mach: i32,
-        pti_syscalls_unix: i32,
-        pti_csw: i32,
-        pti_threadnum: i32,
-        pti_numrunning: i32,
-        pti_priority: i32,
-    }
-    unsafe extern "C" {
-        fn proc_pidinfo(
-            pid: libc::c_int,
-            flv: libc::c_int,
-            arg: u64,
-            buf: *mut libc::c_void,
-            sz: libc::c_int,
-        ) -> libc::c_int;
-    }
-    let mut ti = MacProcTaskInfo::default();
-    let need = std::mem::size_of::<MacProcTaskInfo>() as libc::c_int;
-    let buf_ptr: *mut libc::c_void = (&raw mut ti).cast();
-    if unsafe { proc_pidinfo(pid as libc::c_int, 4, 0, buf_ptr, need) } >= need {
-        ti.pti_total_user
-            .wrapping_add(ti.pti_total_system)
-            .wrapping_add(ti.pti_syscalls_unix as u32 as u64)
-    } else {
-        0
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn proc_cpu_and_io(_pid: u32) -> u64 {
-    0
-}
-
-#[cfg(target_os = "linux")]
-fn is_adopted_by_reaper(ppid: libc::pid_t) -> bool {
-    let me = std::process::id().to_string();
-    if ppid <= 0 || !fs::read_link("/proc/self").is_ok_and(|p| p.to_str() == Some(me.as_str())) {
-        return false;
-    }
-    if ppid == 1 {
-        return fs::read_to_string("/proc/1/comm").is_ok_and(|c| {
-            matches!(
-                c.trim(),
-                "systemd"
-                    | "init"
-                    | "tini"
-                    | "dumb-init"
-                    | "docker-init"
-                    | "catatonit"
-                    | "s6-svscan"
-                    | "runit"
-            )
-        });
-    }
-    let Ok(cmd) = fs::read(format!("/proc/{ppid}/cmdline")) else { return false };
-    let mut args = cmd.split(|&b| b == 0);
-    args.next().is_some_and(|a0| a0 == b"systemd" || a0.ends_with(b"/systemd"))
-        && args.any(|a| a == b"--user")
-}
-
-#[cfg(target_os = "linux")]
-fn open_parent_watch() -> ParentWatch {
-    unsafe {
-        let ppid = libc::getppid();
-        if ppid <= 0 {
-            return ParentWatch::Unsupported;
-        }
-        if is_adopted_by_reaper(ppid) {
-            return ParentWatch::AlreadyDead;
-        }
-        if ppid == 1 {
-            return ParentWatch::Unsupported;
-        }
-        let fd = libc::syscall(libc::SYS_pidfd_open, ppid, libc::PIDFD_NONBLOCK as libc::c_uint);
-        let fd =
-            if fd < 0 { libc::syscall(libc::SYS_pidfd_open, ppid, 0 as libc::c_uint) } else { fd };
-        if fd < 0 {
-            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                || libc::getppid() != ppid
-            {
-                ParentWatch::AlreadyDead
-            } else {
-                ParentWatch::PollPpid(ppid)
-            };
-        }
-        let rfd = fd as libc::c_int;
-        let fl = libc::fcntl(rfd, libc::F_GETFD);
-        if fl >= 0 {
-            let _ = libc::fcntl(rfd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-        }
-        if libc::getppid() != ppid {
-            libc::close(rfd);
-            ParentWatch::AlreadyDead
-        } else {
-            ParentWatch::Watched(rfd)
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_parent_watch() -> ParentWatch {
-    unsafe {
-        let ppid = libc::getppid();
-        if ppid <= 1 {
-            return ParentWatch::AlreadyDead;
-        }
-        let kq = libc::kqueue();
-        if kq < 0 {
-            return ParentWatch::PollPpid(ppid);
-        }
-        let fl = libc::fcntl(kq, libc::F_GETFD);
-        if fl >= 0 {
-            let _ = libc::fcntl(kq, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-        }
-        let kev = libc::kevent {
-            ident: ppid as libc::uintptr_t,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        if libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) < 0 {
-            let esrch = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            libc::close(kq);
-            if esrch || libc::getppid() != ppid {
-                ParentWatch::AlreadyDead
-            } else {
-                ParentWatch::PollPpid(ppid)
-            }
-        } else if libc::getppid() != ppid {
-            libc::close(kq);
-            ParentWatch::AlreadyDead
-        } else {
-            ParentWatch::Watched(kq)
-        }
-    }
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn open_parent_watch() -> ParentWatch {
-    let ppid = unsafe { libc::getppid() };
-    if ppid <= 1 { ParentWatch::AlreadyDead } else { ParentWatch::PollPpid(ppid) }
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn sample_process_group_activity(_pgid: u32) -> Option<u64> {
+    None
 }

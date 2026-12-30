@@ -26,8 +26,9 @@ description: Use ZenTest (ztest) for lossless-on-failure test/build output disti
   ztest run pytest
   ztest run cargo test
   ```
-- Inspect the byte-exact raw spillover log from any failure:
+- Inspect the byte-exact raw spillover log from any failure, or check local token-savings telemetry:
   ```bash
   ztest log latest --lines 1:80
   ztest log <run_id> --grep AssertionError
+  ztest --stats
   ```

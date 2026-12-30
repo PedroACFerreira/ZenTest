@@ -7,27 +7,31 @@ pub(crate) mod python;
 pub(crate) mod rust;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashSet, VecDeque},
     ffi::OsString,
     fmt::Write as _,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU16, Ordering},
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
+    auth::fast_hash64,
+    cache::WorkspaceIdentity,
     cli::RunnerKind,
     guard::{
         direct_exec_tool, run_supervised_streaming,
         singleflight::{SingleflightAcquire, acquire_singleflight},
         write_stdout_patient,
     },
-    simd::{find_newline, sanitize_line},
+    simd::{
+        fast_validate_utf8, find_newline, has_visible_bytes_after_escapes, sanitize_line,
+    },
     sys::{
-        atomic_replace_file, create_private_dir_all, monotonic_nanos, now_epoch_secs,
-        open_private_rw, open_private_temp, runs_dir,
+        atomic_replace_file, atomic_write_private, create_private_dir_all, now_epoch_millis,
+        open_private_rw, open_private_temp, os_csprng_u64, runs_dir,
     },
 };
 
@@ -37,39 +41,67 @@ const RUNS_TTL_SECS: u64 = 24 * 3600;
 const MAX_PARTIAL_LINE_BYTES: usize = 256 * 1024;
 const MAX_DIAG_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 const CRASH_TAIL_RING_LINES: usize = 64;
+const CRASH_TAIL_MAX_BYTES: usize = 128 * 1024;
+const PASSTHROUGH_HEAD_MAX_LINES: usize = 2_048;
+const PASSTHROUGH_HEAD_MAX_BYTES: usize = 512 * 1024;
+const PASSTHROUGH_TAIL_MAX_LINES: usize = 1_024;
+const PASSTHROUGH_TAIL_MAX_BYTES: usize = 256 * 1024;
 
-static RUN_SEQ: AtomicU32 = AtomicU32::new(1);
+static RUN_SEQ: AtomicU16 = AtomicU16::new(1);
 
 #[derive(Default)]
 pub(crate) struct DistillAccumulator {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub go_pkgs_passed: usize,
     pub folded_lines: usize,
-    pub diag_lines: Vec<String>,
-    pub diag_bytes: usize,
+    pub diag_buf: String,
+    pub diag_line_count: usize,
+    pub diag_line_hashes: HashSet<u64>,
     pub diag_capped: bool,
     pub failed_targets: Vec<String>,
+    pub failed_target_set: HashSet<String>,
     pub warnings: WarningDeduper,
     pub stack: StackCondenser,
     pub crash_tail: VecDeque<String>,
+    pub crash_tail_bytes: usize,
     pub passthrough_head: Vec<String>,
+    pub passthrough_head_bytes: usize,
     pub passthrough_tail: VecDeque<String>,
+    pub passthrough_tail_bytes: usize,
     pub passthrough_omitted: usize,
     pub saw_structured_summary: bool,
 }
 
 impl DistillAccumulator {
     pub(crate) fn push_diag(&mut self, line: &str) {
-        if self.diag_bytes < MAX_DIAG_BUFFER_BYTES {
-            self.diag_bytes += line.len() + 1;
-            self.diag_lines.push(line.to_string());
-        } else if !self.diag_capped {
-            self.diag_capped = true;
-            self.diag_lines.push(
-                "... [diagnostic buffer cap reached; inspect full raw log via `ztest log`]".into(),
-            );
+        if self.diag_buf.len() < MAX_DIAG_BUFFER_BYTES {
+            if self.diag_buf.capacity() == 0 {
+                self.diag_buf.reserve(4096);
+            }
+            self.diag_buf.push_str(line);
+            self.diag_buf.push('\n');
+            self.diag_line_count += 1;
+            if self.diag_line_hashes.len() < 16_384 {
+                self.diag_line_hashes.insert(fast_hash64(line.as_bytes()));
+            }
+        } else {
+            if !self.diag_capped {
+                self.diag_capped = true;
+                self.diag_buf.push_str(
+                    "... [diagnostic buffer cap reached; inspect full raw log via `ztest log`]\n",
+                );
+                self.diag_line_count += 1;
+            }
+            // Preserve the final panic / assertion / summary lines at the tail of >4 MiB streams!
+            self.note_non_passing_tail(line);
         }
+    }
+
+    #[inline]
+    pub(crate) fn has_diag(&self) -> bool {
+        self.diag_line_count > 0
     }
 
     pub(crate) fn push_diag_with_stack_filter(&mut self, line: &str, kind: RunnerKind) {
@@ -82,134 +114,287 @@ impl DistillAccumulator {
     }
 
     pub(crate) fn flush_stack(&mut self) {
-        let mut folded = 0usize;
-        for out in self.stack.drain(&mut folded) {
-            self.push_diag(&out);
+        if self.stack.is_empty() {
+            return;
         }
+        let mut stack = std::mem::take(&mut self.stack);
+        let mut folded = 0usize;
+        stack.drain_into(&mut folded, |frame| {
+            if self.diag_buf.len() < MAX_DIAG_BUFFER_BYTES {
+                self.diag_buf.push_str(frame);
+                self.diag_buf.push('\n');
+                self.diag_line_count += 1;
+                if self.diag_line_hashes.len() < 16_384 {
+                    self.diag_line_hashes.insert(fast_hash64(frame.as_bytes()));
+                }
+            } else {
+                self.note_non_passing_tail(frame);
+            }
+        });
+        self.stack = stack;
         self.folded_lines += folded;
     }
 
     pub(crate) fn record_failed_target(&mut self, target: &str) {
         let trimmed = target.trim();
-        if !trimmed.is_empty() && !self.failed_targets.iter().any(|t| t == trimmed) {
+        if !trimmed.is_empty()
+            && self.failed_targets.len() < 4_096
+            && self.failed_target_set.insert(trimmed.to_string())
+        {
             self.failed_targets.push(trimmed.to_string());
         }
     }
 
+    pub(crate) fn remove_failed_target(&mut self, target: &str) {
+        let trimmed = target.trim();
+        if self.failed_target_set.remove(trimmed) {
+            self.failed_targets.retain(|t| t != trimmed);
+        }
+    }
+
+    /// Zero-allocation steady-state ring buffer: recycles evicted `String` allocations so
+    /// millions of unmatched lines allocate 0 heap blocks once the 64-slot ring warms up.
     pub(crate) fn note_non_passing_tail(&mut self, line: &str) {
         if line.trim().is_empty() {
             return;
         }
-        if self.crash_tail.len() >= CRASH_TAIL_RING_LINES {
-            self.crash_tail.pop_front();
+        let capped_line = if line.len() > 8_192 {
+            let mut end = 8_192;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            &line[..end]
+        } else {
+            line
+        };
+
+        while self.crash_tail.len() >= CRASH_TAIL_RING_LINES
+            || (self.crash_tail_bytes + capped_line.len() > CRASH_TAIL_MAX_BYTES
+                && !self.crash_tail.is_empty())
+        {
+            if let Some(mut recycled) = self.crash_tail.pop_front() {
+                self.crash_tail_bytes = self.crash_tail_bytes.saturating_sub(recycled.len());
+                if self.crash_tail.len() < CRASH_TAIL_RING_LINES
+                    && self.crash_tail_bytes + capped_line.len() <= CRASH_TAIL_MAX_BYTES
+                {
+                    recycled.clear();
+                    if recycled.capacity() > 8_192 {
+                        recycled.shrink_to(4_096);
+                    }
+                    recycled.push_str(capped_line);
+                    self.crash_tail_bytes += recycled.len();
+                    self.crash_tail.push_back(recycled);
+                    return;
+                }
+            }
         }
-        self.crash_tail.push_back(line.to_string());
+        self.crash_tail_bytes += capped_line.len();
+        self.crash_tail.push_back(capped_line.to_string());
     }
 
     pub(crate) fn push_generic_line(&mut self, line: &str) {
-        if self.passthrough_head.len() < 2_048 {
+        if self.passthrough_omitted == 0
+            && self.passthrough_tail.is_empty()
+            && self.passthrough_head.len() < PASSTHROUGH_HEAD_MAX_LINES
+            && self.passthrough_head_bytes + line.len() <= PASSTHROUGH_HEAD_MAX_BYTES
+        {
+            self.passthrough_head_bytes += line.len();
             self.passthrough_head.push(line.to_string());
-        } else {
-            if self.passthrough_tail.len() >= 1_024 {
-                self.passthrough_tail.pop_front();
+            return;
+        }
+        if line.len() > PASSTHROUGH_TAIL_MAX_BYTES {
+            let mut end = PASSTHROUGH_TAIL_MAX_BYTES;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &line[..end];
+            while let Some(old) = self.passthrough_tail.pop_front() {
+                self.passthrough_tail_bytes = self.passthrough_tail_bytes.saturating_sub(old.len());
                 self.passthrough_omitted += 1;
             }
-            self.passthrough_tail.push_back(line.to_string());
+            self.passthrough_tail_bytes += slice.len();
+            self.passthrough_tail.push_back(slice.to_string());
+            return;
         }
+        while self.passthrough_tail.len() >= PASSTHROUGH_TAIL_MAX_LINES
+            || (self.passthrough_tail_bytes + line.len() > PASSTHROUGH_TAIL_MAX_BYTES
+                && !self.passthrough_tail.is_empty())
+        {
+            if let Some(mut recycled) = self.passthrough_tail.pop_front() {
+                self.passthrough_tail_bytes =
+                    self.passthrough_tail_bytes.saturating_sub(recycled.len());
+                self.passthrough_omitted += 1;
+                if self.passthrough_tail.len() < PASSTHROUGH_TAIL_MAX_LINES
+                    && self.passthrough_tail_bytes + line.len() <= PASSTHROUGH_TAIL_MAX_BYTES
+                {
+                    recycled.clear();
+                    if recycled.capacity() > 8_192 {
+                        recycled.shrink_to(4_096);
+                    }
+                    recycled.push_str(line);
+                    self.passthrough_tail_bytes += recycled.len();
+                    self.passthrough_tail.push_back(recycled);
+                    return;
+                }
+            }
+        }
+        self.passthrough_tail_bytes += line.len();
+        self.passthrough_tail.push_back(line.to_string());
     }
 }
 
-/// Deduplicates identical warning messages (`[x47] DeprecationWarning: ...`).
+/// Deduplicates identical warning messages (`[x47] DeprecationWarning: ...`) with zero heap
+/// allocations on duplicate hits and exact unique/duplicate accounting past 64 distinct keys.
 #[derive(Default)]
 pub(crate) struct WarningDeduper {
-    order: Vec<String>,
-    counts: HashMap<String, usize>,
+    items: Vec<(u64, String, usize)>,
+    last_idx: usize,
+    overflow_hashes: HashSet<u64>,
     pub total_warnings: usize,
 }
 
 impl WarningDeduper {
     pub(crate) fn add(&mut self, raw_warning: &str) -> bool {
         let key = normalize_warning_key(raw_warning);
+        let h = fast_hash64(key.as_bytes());
         self.total_warnings += 1;
-        if let Some(c) = self.counts.get_mut(&key) {
-            *c += 1;
-            false
-        } else {
-            if self.order.len() < 64 {
-                self.order.push(key.clone());
-                self.counts.insert(key, 1);
+        // O(1) hot-slot check for back-to-back duplicate warnings!
+        if let Some((eh, ek, count)) = self.items.get_mut(self.last_idx)
+            && *eh == h
+            && ek == key
+        {
+            *count += 1;
+            return false;
+        }
+        for (idx, (eh, ek, count)) in self.items.iter_mut().enumerate() {
+            if *eh == h && ek == key {
+                *count += 1;
+                self.last_idx = idx;
+                return false;
             }
+        }
+        if self.items.len() < 64 {
+            self.last_idx = self.items.len();
+            self.items.push((h, key.to_string(), 1));
             true
+        } else if self.overflow_hashes.len() < 65_536 {
+            self.overflow_hashes.insert(h)
+        } else {
+            false
         }
     }
 
     pub(crate) fn unique_count(&self) -> usize {
-        self.order.len()
+        self.items.len() + self.overflow_hashes.len()
     }
 
     pub(crate) fn folded_duplicates(&self) -> usize {
-        self.total_warnings.saturating_sub(self.order.len())
+        self.total_warnings.saturating_sub(self.unique_count())
     }
 
     pub(crate) fn summary_lines(&self, max_items: usize) -> Vec<String> {
-        self.order
+        self.items
             .iter()
             .take(max_items)
-            .map(|k| {
-                let c = self.counts.get(k).copied().unwrap_or(1);
-                if c > 1 { format!("  [x{c}] {k}") } else { format!("  {k}") }
+            .map(|(_, k, c)| {
+                if *c > 1 { format!("  [x{c}] {k}") } else { format!("  {k}") }
             })
             .collect()
     }
 }
 
-fn normalize_warning_key(s: &str) -> String {
+#[inline]
+fn normalize_warning_key(s: &str) -> &str {
     let trimmed = s.trim();
-    if let Some(idx) = trimmed.find("Warning:") {
+    if crate::simd::find_byte(trimmed.as_bytes(), b'W').is_some()
+        && let Some(idx) = trimmed.find("Warning:")
+    {
         let prefix_start =
             trimmed[..idx].rfind(|c: char| c.is_whitespace() || c == ':').map_or(0, |p| p + 1);
-        return trimmed[prefix_start..].trim().to_string();
+        return trimmed[prefix_start..].trim();
     }
-    trimmed.to_string()
+    trimmed
 }
 
 /// Folds contiguous runs (`>= 4` lines) of pure internal test-runner / stdlib backtrace frames
-/// while ALWAYS preserving the top boundary frame, bottom boundary frame, and 100% of user/repo frames.
+/// in \(O(1)\) memory (4 `String` slots total!) while ALWAYS preserving the exact top boundary
+/// frame, exact bottom boundary frame (even across 100,000-deep recursion!), and 100% of user frames.
 #[derive(Default)]
 pub(crate) struct StackCondenser {
-    buf: Vec<String>,
+    f0: String,
+    f1: String,
+    f2: String,
+    last: String,
+    count: usize,
 }
 
 impl StackCondenser {
-    pub(crate) fn push_internal(&mut self, line: &str) {
-        if self.buf.len() < 512 {
-            self.buf.push(line.to_string());
-        }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count == 0
     }
 
-    pub(crate) fn drain(&mut self, folded_count: &mut usize) -> Vec<String> {
-        if self.buf.is_empty() {
-            return Vec::new();
+    pub(crate) fn push_internal(&mut self, line: &str) {
+        match self.count {
+            0 => {
+                self.f0.clear();
+                self.f0.push_str(line);
+            }
+            1 => {
+                self.f1.clear();
+                self.f1.push_str(line);
+            }
+            2 => {
+                self.f2.clear();
+                self.f2.push_str(line);
+            }
+            _ => {
+                self.last.clear();
+                self.last.push_str(line);
+            }
         }
-        let n = self.buf.len();
-        if n <= 3 {
-            return std::mem::take(&mut self.buf);
+        self.count += 1;
+    }
+
+    pub(crate) fn drain_into<F: FnMut(&str)>(&mut self, folded_count: &mut usize, mut emit: F) {
+        let n = self.count;
+        self.count = 0;
+        match n {
+            0 => {}
+            1 => emit(&self.f0),
+            2 => {
+                emit(&self.f0);
+                emit(&self.f1);
+            }
+            3 => {
+                emit(&self.f0);
+                emit(&self.f1);
+                emit(&self.f2);
+            }
+            _ => {
+                let hidden = n - 2;
+                *folded_count += n - 3;
+                emit(&self.f0);
+                let marker = format!("      ... [{hidden} internal runner frames folded]");
+                emit(&marker);
+                emit(&self.last);
+            }
         }
-        let first = self.buf[0].clone();
-        let last = self.buf[n - 1].clone();
-        self.buf.clear();
-        let hidden = n - 2;
-        *folded_count += hidden;
-        vec![first, format!("      ... [{hidden} internal runner frames folded]"), last]
     }
 }
 
+#[inline]
 pub(crate) fn is_internal_runner_frame(line: &str, kind: RunnerKind) -> bool {
     let t = line.trim_start();
     match kind {
         RunnerKind::CargoTest | RunnerKind::CargoNextest | RunnerKind::CargoCheck => {
-            t.starts_with("at /rustc/")
-                || t.contains("std::panicking::")
+            if t.starts_with("at /rustc/") {
+                return true;
+            }
+            if !t.contains("::") {
+                return false;
+            }
+            t.contains("std::panicking::")
                 || t.contains("core::panicking::")
                 || t.contains("std::sys::backtrace::")
                 || t.contains("test::__rust_begin_short_backtrace")
@@ -245,6 +430,37 @@ pub(crate) trait LanguageParser {
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator);
 }
 
+enum ParserImpl {
+    Rust(rust::RustParser),
+    Python(python::PythonParser),
+    Js(js::JsParser),
+    Go(go::GoParser),
+    Generic(GenericParser),
+}
+
+impl ParserImpl {
+    #[inline]
+    fn feed_line(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
+        match self {
+            Self::Rust(p) => p.feed_line(is_stderr, line, acc),
+            Self::Python(p) => p.feed_line(is_stderr, line, acc),
+            Self::Js(p) => p.feed_line(is_stderr, line, acc),
+            Self::Go(p) => p.feed_line(is_stderr, line, acc),
+            Self::Generic(p) => p.feed_line(is_stderr, line, acc),
+        }
+    }
+
+    fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
+        match self {
+            Self::Rust(p) => p.finish(exit_code, acc),
+            Self::Python(p) => p.finish(exit_code, acc),
+            Self::Js(p) => p.finish(exit_code, acc),
+            Self::Go(p) => p.finish(exit_code, acc),
+            Self::Generic(p) => p.finish(exit_code, acc),
+        }
+    }
+}
+
 struct GenericParser;
 
 impl LanguageParser for GenericParser {
@@ -261,7 +477,7 @@ impl LanguageParser for GenericParser {
     }
 
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
-        if exit_code != 0 && acc.diag_lines.is_empty() {
+        if exit_code != 0 && !acc.has_diag() {
             for l in std::mem::take(&mut acc.passthrough_head) {
                 acc.push_diag(&l);
             }
@@ -285,22 +501,33 @@ struct SpilloverLog {
     tmp_path: PathBuf,
     writer: Option<BufWriter<File>>,
     written: usize,
+    capped_marker_written: bool,
 }
 
 impl SpilloverLog {
     fn open() -> Option<Self> {
         let dir = runs_dir()?;
         create_private_dir_all(&dir).ok()?;
-        let run_id = next_run_id();
-        let final_path = dir.join(format!("{run_id}.log"));
-        let (file, tmp_path) = open_private_temp(&final_path, "raw").ok()?;
-        Some(Self {
-            run_id,
-            final_path,
-            tmp_path,
-            writer: Some(BufWriter::with_capacity(64 * 1024, file)),
-            written: 0,
-        })
+        for _ in 0..8 {
+            let run_id = next_run_id();
+            let final_path = dir.join(format!("{run_id}.log"));
+            if final_path.exists() {
+                continue;
+            }
+            let (file, tmp_path) = open_private_temp(&final_path, "raw").ok()?;
+            // Hold `LOCK_EX` on `.raw.tmp.*` while live so concurrent GC (`try_lock`) can NEVER
+            // unlink an active long-running test suite's spillover file!
+            let _ = file.try_lock();
+            return Some(Self {
+                run_id,
+                final_path,
+                tmp_path,
+                writer: Some(BufWriter::with_capacity(64 * 1024, file)),
+                written: 0,
+                capped_marker_written: false,
+            });
+        }
+        None
     }
 
     fn write_raw(&mut self, bytes: &[u8]) {
@@ -308,23 +535,41 @@ impl SpilloverLog {
             return;
         }
         let allow = (MAX_SINGLE_RAW_LOG_BYTES - self.written).min(bytes.len());
-        if let Some(ref mut w) = self.writer
-            && w.write_all(&bytes[..allow]).is_ok()
-        {
-            self.written += allow;
+        if let Some(ref mut w) = self.writer {
+            let ok = if allow >= 32 * 1024 && w.buffer().is_empty() {
+                w.get_mut().write_all(&bytes[..allow]).is_ok()
+            } else {
+                w.write_all(&bytes[..allow]).is_ok()
+            };
+            if ok {
+                self.written += allow;
+            }
+            if allow < bytes.len() && !self.capped_marker_written {
+                self.capped_marker_written = true;
+                let _ = w.write_all(b"\n... [ztest raw spillover log capped at 64 MiB] ...\n");
+            }
         }
     }
 
-    fn finalize(mut self) -> Option<(String, PathBuf)> {
-        if let Some(mut w) = self.writer.take() {
+    fn finalize(mut self, cwd: Option<&Path>) -> Option<(String, PathBuf)> {
+        // Hold `locked_file` (`LOCK_EX`) alive UNTIL `hard_link`/`atomic_replace_file` completes
+        // so concurrent GC can NEVER unlink `.tmp.` in the window between `flush` and publish!
+        let locked_file = self.writer.take().and_then(|mut w| {
             let _ = w.flush();
-        }
-        if atomic_replace_file(&self.tmp_path, &self.final_path).is_ok() {
+            w.into_inner().ok()
+        });
+        let published = match fs::hard_link(&self.tmp_path, &self.final_path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&self.tmp_path);
+                true
+            }
+            Err(_) => atomic_replace_file(&self.tmp_path, &self.final_path).is_ok(),
+        };
+        drop(locked_file);
+        if published {
             if let Some(dir) = self.final_path.parent() {
-                let _ = atomic_replace_latest_ptr(dir, &self.run_id);
-                if (self.written >= 262_144) || (monotonic_nanos() & 0x0700) == 0 {
-                    enforce_runs_ring_budget(dir);
-                }
+                update_latest_ptrs(dir, &self.run_id, cwd);
+                maybe_enforce_runs_ring_budget(dir, self.written >= 4 * 1024 * 1024);
             }
             Some((self.run_id, self.final_path))
         } else {
@@ -339,22 +584,49 @@ impl SpilloverLog {
     }
 }
 
-fn atomic_replace_latest_ptr(dir: &Path, run_id: &str) -> std::io::Result<()> {
-    crate::sys::atomic_write_private(&dir.join("latest"), "ptr", run_id.as_bytes())
+fn update_latest_ptrs(dir: &Path, run_id: &str, cwd: Option<&Path>) {
+    if let Some(ws) = WorkspaceIdentity::resolve(cwd) {
+        let wt_ptr = dir.join(format!("latest.{}", ws.worktree_id));
+        let _ = atomic_write_private(&wt_ptr, "ptr", run_id.as_bytes());
+    }
+    let _ = atomic_write_private(&dir.join("latest"), "ptr", run_id.as_bytes());
 }
 
+/// Generates a 96-bit (`24-hex-char`) collision-free run ID (`48-bit epoch_ms + 16-bit seq + 32-bit CSPRNG`).
 fn next_run_id() -> String {
-    let epoch = now_epoch_secs();
-    let pid = std::process::id() & 0xffff;
-    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed) & 0xff;
-    let mixed = ((epoch & 0xffff_ffff) << 24) | ((pid as u64) << 8) | (seq as u64);
-    format!("{mixed:012x}")
+    let epoch_ms = now_epoch_millis() & 0xffff_ffff_ffff;
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    let rand32 = (os_csprng_u64() & 0xffff_ffff) as u32;
+    let hi = (epoch_ms << 16) | seq;
+    format!("{hi:016x}{rand32:08x}")
+}
+
+fn maybe_enforce_runs_ring_budget(dir: &Path, large_write: bool) {
+    let lock_path = dir.join(".runs.lock");
+    if !large_write
+        && let Ok(m) = fs::metadata(&lock_path)
+        && let Ok(mt) = m.modified()
+        && SystemTime::now().duration_since(mt).unwrap_or(Duration::ZERO) < Duration::from_secs(60)
+    {
+        return;
+    }
+    let _ = enforce_runs_ring_budget_inner(dir, false);
 }
 
 pub(crate) fn enforce_runs_ring_budget(dir: &Path) -> (usize, u64) {
-    let Ok(lock) = open_private_rw(&dir.join(".runs.lock"), false) else { return (0, 0) };
+    enforce_runs_ring_budget_inner(dir, true)
+}
+
+fn enforce_runs_ring_budget_inner(dir: &Path, manual_gc: bool) -> (usize, u64) {
+    let lock_path = dir.join(".runs.lock");
+    let Ok(mut lock) = open_private_rw(&lock_path, false) else { return (0, 0) };
     if lock.try_lock().is_err() {
         return (0, 0);
+    }
+    if !manual_gc {
+        // Touch `.runs.lock` so concurrent swarm agents skip directory scans for the next 60s!
+        let _ = lock.write_all(b"g");
+        let _ = lock.set_len(1);
     }
     let now = SystemTime::now();
     let ttl_cutoff =
@@ -370,11 +642,25 @@ pub(crate) fn enforce_runs_ring_budget(dir: &Path) -> (usize, u64) {
         if !is_log && !is_tmp {
             continue;
         }
-        let Ok(meta) = ent.metadata() else { continue };
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        if mtime < ttl_cutoff
-            || (is_tmp && now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300))
-        {
+        if is_tmp {
+            if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300) {
+                // Only unlink `.tmp.` if no active `ztest` process holds `LOCK_EX` on it!
+                if let Ok(tf) = open_private_rw(&p, false)
+                    && tf.try_lock().is_ok()
+                    && fs::remove_file(&p).is_ok()
+                {
+                    removed += 1;
+                    reclaimed += meta.len();
+                }
+            }
+            continue;
+        }
+        if mtime < ttl_cutoff {
             if fs::remove_file(&p).is_ok() {
                 removed += 1;
                 reclaimed += meta.len();
@@ -406,6 +692,7 @@ pub(crate) struct DistillOutcome {
     pub raw_bytes: u64,
     pub distilled_bytes: u64,
     pub run_id: Option<String>,
+    pub coalesced: bool,
 }
 
 /// Executes `(bin, args)` with singleflight coalescing, headless orphan reaping, byte-exact raw
@@ -415,7 +702,7 @@ pub(crate) fn run_distilled_command(
     tool_label: &str,
     args: &[OsString],
     cwd: Option<&Path>,
-    seen_bins: &[PathBuf],
+    seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
 ) -> DistillOutcome {
     run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, true)
@@ -426,7 +713,7 @@ pub(crate) fn run_distilled_command_no_sf(
     tool_label: &str,
     args: &[OsString],
     cwd: Option<&Path>,
-    seen_bins: &[PathBuf],
+    seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
 ) -> DistillOutcome {
     run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, false)
@@ -456,11 +743,18 @@ fn run_distilled_command_inner(
     tool_label: &str,
     args: &[OsString],
     cwd: Option<&Path>,
-    seen_bins: &[PathBuf],
+    seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
     enable_sf: bool,
 ) -> DistillOutcome {
-    let sf = if enable_sf && kind.is_singleflight_safe() && !stdin_has_live_stream() {
+    crate::guard::install_signal_forwarders();
+
+    let sf_enabled = enable_sf
+        && kind.is_singleflight_safe()
+        && !stdin_has_live_stream()
+        && !std::env::var_os("ZTEST_NO_SINGLEFLIGHT")
+            .is_some_and(|v| v == "1" || v == "true");
+    let sf = if sf_enabled {
         acquire_singleflight(bin, args, cwd)
     } else {
         SingleflightAcquire::Leader(crate::guard::singleflight::SingleflightLeader::passthrough())
@@ -474,6 +768,7 @@ fn run_distilled_command_inner(
                 raw_bytes: 0,
                 distilled_bytes: 0,
                 run_id: None,
+                coalesced: false,
             };
         }
         SingleflightAcquire::Coalesced(hit) => {
@@ -485,22 +780,38 @@ fn run_distilled_command_inner(
                 raw_bytes: len,
                 distilled_bytes: len,
                 run_id: hit.run_id,
+                coalesced: true,
             };
         }
         SingleflightAcquire::Leader(l) => l,
     };
 
     let t0 = Instant::now();
-    let mut spill = SpilloverLog::open();
+    // Lazy spillover log: only touch the filesystem (`open_private_temp` + `flock`) once the child
+    // actually emits `>= 1` byte (or exits non-zero), eliminating 12 file/rename syscalls on silent passes!
+    let mut spill: Option<SpilloverLog> = None;
+    let mut spill_disabled = false;
     let mut engine = StreamDistillEngine::new(kind);
     let mut raw_bytes = 0u64;
+    let mut distill_ns = 0u64;
 
     let sup = match run_supervised_streaming(bin, args, cwd, seen_bins, |is_stderr, chunk| {
+        if chunk.is_empty() {
+            return;
+        }
+        let c0 = Instant::now();
         raw_bytes += chunk.len() as u64;
+        if spill.is_none() && !spill_disabled {
+            spill = SpilloverLog::open();
+            if spill.is_none() {
+                spill_disabled = true;
+            }
+        }
         if let Some(ref mut sp) = spill {
             sp.write_raw(chunk);
         }
         engine.feed_chunk(is_stderr, chunk);
+        distill_ns = distill_ns.saturating_add(c0.elapsed().as_nanos() as u64);
     }) {
         Ok(r) => r,
         Err(_) => {
@@ -523,14 +834,17 @@ fn run_distilled_command_inner(
             raw_bytes,
             distilled_bytes: 0,
             run_id: None,
+            coalesced: false,
         };
     }
 
     let elapsed = t0.elapsed();
-    let finalized_log = spill.and_then(SpilloverLog::finalize);
+    let f0 = Instant::now();
+    let finalized_log = spill.and_then(|s| s.finalize(cwd));
     let run_id = finalized_log.as_ref().map(|(id, _)| id.clone());
     let rendered =
         engine.finish_and_format(sup.exit_code, kind.label(tool_label), elapsed, run_id.as_deref());
+    distill_ns = distill_ns.saturating_add(f0.elapsed().as_nanos() as u64);
 
     let failed_targets = if sup.exit_code == 0 {
         Vec::new()
@@ -543,15 +857,27 @@ fn run_distilled_command_inner(
     let _ = write_stdout_patient(out_bytes);
 
     let distilled_bytes = out_bytes.len() as u64;
-    crate::stats::record_distilled_run(raw_bytes, distilled_bytes, sup.exit_code == 0);
+    crate::stats::record_distilled_run(
+        raw_bytes,
+        distilled_bytes,
+        sup.exit_code == 0,
+        distill_ns / 1_000,
+    );
 
-    DistillOutcome { exit_code: sup.exit_code, failed_targets, raw_bytes, distilled_bytes, run_id }
+    DistillOutcome {
+        exit_code: sup.exit_code,
+        failed_targets,
+        raw_bytes,
+        distilled_bytes,
+        run_id,
+        coalesced: false,
+    }
 }
 
-/// In-memory streaming engine (also directly benchmarkable & unit-testable on synthetic 100 MiB streams!).
+/// In-memory streaming engine (zero-allocation steady state on passing streams).
 pub(crate) struct StreamDistillEngine {
     kind: RunnerKind,
-    parser: Box<dyn LanguageParser>,
+    parser: ParserImpl,
     pub(crate) acc: DistillAccumulator,
     partial_out: Vec<u8>,
     partial_err: Vec<u8>,
@@ -560,18 +886,18 @@ pub(crate) struct StreamDistillEngine {
 
 impl StreamDistillEngine {
     pub(crate) fn new(kind: RunnerKind) -> Self {
-        let parser: Box<dyn LanguageParser> = match kind {
+        let parser = match kind {
             RunnerKind::CargoTest | RunnerKind::CargoNextest | RunnerKind::CargoCheck => {
-                Box::new(rust::RustParser::new(kind))
+                ParserImpl::Rust(rust::RustParser::new(kind))
             }
             RunnerKind::Pytest | RunnerKind::Unittest | RunnerKind::PythonCheck => {
-                Box::new(python::PythonParser::new(kind))
+                ParserImpl::Python(python::PythonParser::new(kind))
             }
             RunnerKind::Vitest | RunnerKind::Jest | RunnerKind::JsCheck => {
-                Box::new(js::JsParser::new(kind))
+                ParserImpl::Js(js::JsParser::new(kind))
             }
-            RunnerKind::GoTest | RunnerKind::GoCheck => Box::new(go::GoParser::new(kind)),
-            RunnerKind::Generic => Box::new(GenericParser),
+            RunnerKind::GoTest | RunnerKind::GoCheck => ParserImpl::Go(go::GoParser::new(kind)),
+            RunnerKind::Generic => ParserImpl::Generic(GenericParser),
         };
         Self {
             kind,
@@ -584,37 +910,29 @@ impl StreamDistillEngine {
     }
 
     pub(crate) fn feed_chunk(&mut self, is_stderr: bool, mut chunk: &[u8]) {
-        let partial = if is_stderr { &mut self.partial_err } else { &mut self.partial_out };
+        let Self { parser, acc, partial_out, partial_err, line_scratch, .. } = self;
+        let partial = if is_stderr { partial_err } else { partial_out };
+
         if !partial.is_empty() {
             if let Some(nl) = find_newline(chunk) {
                 append_bounded_partial(partial, &chunk[..nl]);
                 chunk = &chunk[nl + 1..];
-                let completed = std::mem::take(partial);
-                self.dispatch_raw_line(is_stderr, &completed);
+                dispatch_raw_line_inner(parser, acc, line_scratch, is_stderr, partial.as_slice());
+                partial.clear();
             } else {
                 append_bounded_partial(partial, chunk);
                 return;
             }
         }
 
-        while let Some(nl) = find_newline(chunk) {
-            let raw_line = &chunk[..nl];
-            chunk = &chunk[nl + 1..];
-            let clean = sanitize_line(raw_line, true, &mut self.line_scratch);
-            let s = String::from_utf8_lossy(clean);
-            self.parser.feed_line(is_stderr, &s, &mut self.acc);
-        }
+        let tail_start = crate::simd::for_each_line_classified(chunk, |raw_line, has_ctl, has_hi| {
+            dispatch_classified_line(parser, acc, line_scratch, is_stderr, raw_line, has_ctl, has_hi);
+        });
+        chunk = &chunk[tail_start..];
 
         if !chunk.is_empty() {
-            let partial = if is_stderr { &mut self.partial_err } else { &mut self.partial_out };
             append_bounded_partial(partial, chunk);
         }
-    }
-
-    fn dispatch_raw_line(&mut self, is_stderr: bool, raw_line: &[u8]) {
-        let clean = sanitize_line(raw_line, true, &mut self.line_scratch);
-        let s = String::from_utf8_lossy(clean);
-        self.parser.feed_line(is_stderr, &s, &mut self.acc);
     }
 
     pub(crate) fn finish_and_format(
@@ -625,23 +943,35 @@ impl StreamDistillEngine {
         run_id: Option<&str>,
     ) -> String {
         if !self.partial_out.is_empty() {
-            let rem = std::mem::take(&mut self.partial_out);
-            self.dispatch_raw_line(false, &rem);
+            dispatch_raw_line_inner(
+                &mut self.parser,
+                &mut self.acc,
+                &mut self.line_scratch,
+                false,
+                self.partial_out.as_slice(),
+            );
+            self.partial_out.clear();
         }
         if !self.partial_err.is_empty() {
-            let rem = std::mem::take(&mut self.partial_err);
-            self.dispatch_raw_line(true, &rem);
+            dispatch_raw_line_inner(
+                &mut self.parser,
+                &mut self.acc,
+                &mut self.line_scratch,
+                true,
+                self.partial_err.as_slice(),
+            );
+            self.partial_err.clear();
         }
         self.acc.flush_stack();
         self.parser.finish(exit_code, &mut self.acc);
         self.acc.flush_stack();
 
         let secs = elapsed.as_secs_f64();
-        let mut out = String::with_capacity(self.acc.diag_bytes + 256);
 
         // VERDICT INVARIANT: `exit_code == 0` ALWAYS reports `PASS` (never false-FAIL on XPASS, LEAK,
         // `go build -v`, or warning-only linter runs!).
         if exit_code == 0 {
+            let mut out = String::with_capacity(256);
             if matches!(self.kind, RunnerKind::Generic) && !self.acc.saw_structured_summary {
                 for l in &self.acc.passthrough_head {
                     out.push_str(l);
@@ -702,6 +1032,13 @@ impl StreamDistillEngine {
                         self.acc.passed
                     );
                 }
+            } else if self.acc.go_pkgs_passed > 0 {
+                let p = self.acc.go_pkgs_passed;
+                let _ = writeln!(
+                    out,
+                    "PASS {label}: {p} package{} passed in {secs:.2}s{warn_note}",
+                    if p == 1 { "" } else { "s" }
+                );
             } else {
                 let _ = writeln!(out, "PASS {label}: all checks passed in {secs:.2}s{warn_note}");
             }
@@ -709,22 +1046,28 @@ impl StreamDistillEngine {
         }
 
         // FAILURE PATH (`exit_code != 0`) — Zero Lost Signal Invariant!
-        for l in &self.acc.diag_lines {
-            out.push_str(l);
-            out.push('\n');
-        }
+        // Take `diag_buf` directly instead of copying up to 4 MiB a second time!
+        let mut out = std::mem::take(&mut self.acc.diag_buf);
+        out.reserve(512);
 
         // Always append unseen lines from `crash_tail` (stack overflows, `Caused by: SIGABRT`,
-        // `--message-format=short` errors, `TestMain` logs, inline `print()` before crash) so
-        // partial earlier diagnostics can NEVER hide the final fatal cause!
+        // `--message-format=short` errors, `TestMain` logs, inline `print()` before crash) using
+        // O(1) hash lookup so partial earlier diagnostics can NEVER hide the final fatal cause!
         for l in &self.acc.crash_tail {
-            if !self.acc.diag_lines.iter().any(|d| d == l) {
+            let lh = fast_hash64(l.as_bytes());
+            if !self.acc.diag_line_hashes.contains(&lh) {
                 out.push_str(l);
                 out.push('\n');
             }
         }
 
-        if self.acc.warnings.total_warnings > 0 && self.acc.diag_lines.len() < 80 {
+        if self.acc.warnings.total_warnings > 0
+            && self.acc.diag_line_count < 80
+            && !matches!(
+                self.kind,
+                RunnerKind::PythonCheck | RunnerKind::JsCheck | RunnerKind::GoCheck
+            )
+        {
             for wl in self.acc.warnings.summary_lines(3) {
                 let _ = writeln!(out, "{wl}");
             }
@@ -760,73 +1103,200 @@ impl StreamDistillEngine {
     }
 }
 
+#[inline(always)]
+fn dispatch_classified_line(
+    parser: &mut ParserImpl,
+    acc: &mut DistillAccumulator,
+    line_scratch: &mut Vec<u8>,
+    is_stderr: bool,
+    raw_line: &[u8],
+    has_ctl: bool,
+    has_hi: bool,
+) {
+    if !has_ctl {
+        if !has_hi {
+            // ULTRA-FAST ZERO-COPY PATH: pure 7-bit ASCII with zero control bytes!
+            // SAFETY: `!has_hi` guarantees every byte in `raw_line` has bit 7 == 0 (`< 0x80`).
+            let s = unsafe { core::str::from_utf8_unchecked(raw_line) };
+            parser.feed_line(is_stderr, s, acc);
+            return;
+        }
+        match core::str::from_utf8(raw_line) {
+            Ok(s) => parser.feed_line(is_stderr, s, acc),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(raw_line);
+                parser.feed_line(is_stderr, &lossy, acc);
+            }
+        }
+        return;
+    }
+
+    let clean = sanitize_line(raw_line, true, line_scratch);
+    if !has_hi {
+        // `sanitize_line` only copies sub-slices of `raw_line` (never invents bytes `>= 0x80`),
+        // so `!has_hi` on `raw_line` guarantees `clean` is 100% 7-bit ASCII valid UTF-8!
+        // SAFETY: Every byte in `clean` is `< 0x80`.
+        let s = unsafe { core::str::from_utf8_unchecked(clean) };
+        parser.feed_line(is_stderr, s, acc);
+    } else {
+        match core::str::from_utf8(clean) {
+            Ok(s) => parser.feed_line(is_stderr, s, acc),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(clean);
+                parser.feed_line(is_stderr, &lossy, acc);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn dispatch_raw_line_inner(
+    parser: &mut ParserImpl,
+    acc: &mut DistillAccumulator,
+    line_scratch: &mut Vec<u8>,
+    is_stderr: bool,
+    raw_line: &[u8],
+) {
+    let clean = sanitize_line(raw_line, true, line_scratch);
+    match fast_validate_utf8(clean) {
+        Some(s) => parser.feed_line(is_stderr, s, acc),
+        None => {
+            let lossy = String::from_utf8_lossy(clean);
+            parser.feed_line(is_stderr, &lossy, acc);
+        }
+    }
+}
+
 /// Appends to a partial line up to `256 KiB`; if a long `\r` spinner bar exceeds the cap, discards
-/// stale frames before the last `\r` that has visible bytes after it; otherwise keeps head + tail!
+/// stale frames before the last `\r` that has visible bytes after it; otherwise keeps UTF-8-aligned
+/// head + tail! Also handles `\r` split right at the end of the previous chunk (`partial.ends_with(b"\r")`).
 fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
+    if incoming.is_empty() {
+        return;
+    }
+    // If `partial` ended with a bare `\r` at the previous chunk boundary and `incoming` starts
+    // with visible overwrite text, collapse the stale pre-`\r` spinner frames immediately!
+    if partial.len() >= 16 * 1024
+        && partial.ends_with(b"\r")
+        && has_visible_bytes_after_escapes(incoming)
+    {
+        partial.clear();
+    }
+
     if partial.len() + incoming.len() <= MAX_PARTIAL_LINE_BYTES {
         partial.extend_from_slice(incoming);
         return;
     }
-    // Search backwards for a `\r` in `incoming` that has genuine visible text after it.
-    let mut search_end = incoming.len();
-    while let Some(cr_pos) = incoming[..search_end].iter().rposition(|&b| b == b'\r') {
-        let after = &incoming[cr_pos + 1..];
-        if crate::simd::has_visible_bytes_after_escapes(after) {
-            partial.clear();
-            let keep = after.len().min(MAX_PARTIAL_LINE_BYTES);
-            partial.extend_from_slice(&after[after.len() - keep..]);
-            return;
-        }
-        search_end = cr_pos;
-    }
-    // No rewriting `\r`: preserve 128 KiB head + truncation marker + rolling UTF-8-aligned tail!
-    const HEAD_KEEP: usize = 128 * 1024;
-    const MARKER: &[u8] = b" ... [long line truncated; see raw log] ... ";
-    const TAIL_BUDGET: usize = MAX_PARTIAL_LINE_BYTES - HEAD_KEEP - MARKER.len();
 
-    let already_truncated = partial.len() >= HEAD_KEEP + MARKER.len()
-        && &partial[HEAD_KEEP..HEAD_KEEP + MARKER.len()] == MARKER;
-
-    let prior_tail: Vec<u8> = if already_truncated {
-        partial[HEAD_KEEP + MARKER.len()..].to_vec()
-    } else if partial.len() > HEAD_KEEP {
-        partial[HEAD_KEEP..].to_vec()
-    } else {
-        Vec::new()
-    };
-
-    let incoming_for_tail = if partial.len() < HEAD_KEEP {
-        let used_for_head = (HEAD_KEEP - partial.len()).min(incoming.len());
-        partial.extend_from_slice(&incoming[..used_for_head]);
-        &incoming[used_for_head..]
-    } else {
-        partial.truncate(HEAD_KEEP);
-        incoming
-    };
-
-    let mut combined_tail = Vec::with_capacity(
-        prior_tail.len().min(TAIL_BUDGET) + incoming_for_tail.len().min(TAIL_BUDGET),
-    );
-    if incoming_for_tail.len() >= TAIL_BUDGET {
-        let mut start = incoming_for_tail.len() - TAIL_BUDGET;
-        while start < incoming_for_tail.len()
-            && (incoming_for_tail[start] & 0b1100_0000) == 0b1000_0000
-        {
+    // Single forward O(N) pass (`find_effective_cr_start`) instead of quadratic backward rescans!
+    if let Some(eff_start) = crate::simd::find_effective_cr_start(incoming, 0) {
+        let after = &incoming[eff_start..];
+        partial.clear();
+        let keep = after.len().min(MAX_PARTIAL_LINE_BYTES);
+        let mut start = after.len() - keep;
+        while start < after.len() && (after[start] & 0b1100_0000) == 0b1000_0000 {
             start += 1;
         }
-        combined_tail.extend_from_slice(&incoming_for_tail[start..]);
-    } else {
-        let keep_old = (TAIL_BUDGET - incoming_for_tail.len()).min(prior_tail.len());
-        let mut old_start = prior_tail.len() - keep_old;
-        while old_start < prior_tail.len() && (prior_tail[old_start] & 0b1100_0000) == 0b1000_0000 {
-            old_start += 1;
-        }
-        combined_tail.extend_from_slice(&prior_tail[old_start..]);
-        combined_tail.extend_from_slice(incoming_for_tail);
+        partial.extend_from_slice(&after[start..]);
+        return;
+    }
+    if incoming == b"\r" {
+        // Single-byte `\r` chunk: keep trailing `\r` so if the next chunk starts with visible
+        // overwrite text, `partial.ends_with(b"\r")` at entry collapses the stale spinner frames!
+        partial.truncate(partial.len().min(MAX_PARTIAL_LINE_BYTES - 1));
+        partial.push(b'\r');
+        return;
     }
 
-    partial.extend_from_slice(MARKER);
-    partial.extend_from_slice(&combined_tail);
+    // No rewriting `\r`: preserve UTF-8-aligned ~128 KiB head + truncation marker + rolling UTF-8 tail!
+    const HEAD_MAX: usize = 128 * 1024;
+    const MARKER: &[u8] = b" ... [long line truncated; see raw log] ... ";
+
+    // Find existing marker if `partial` was already truncated on an earlier chunk.
+    let existing_marker_pos = if partial.len() >= HEAD_MAX - 4 + MARKER.len() {
+        let probe_start = HEAD_MAX.saturating_sub(4);
+        let probe_end = (HEAD_MAX + MARKER.len()).min(partial.len());
+        (probe_start..=probe_end.saturating_sub(MARKER.len()))
+            .find(|&i| &partial[i..i + MARKER.len()] == MARKER)
+    } else {
+        None
+    };
+
+    let (head_end, old_tail_start) = if let Some(mpos) = existing_marker_pos {
+        (mpos, mpos + MARKER.len())
+    } else if partial.len() < HEAD_MAX {
+        let fill = (HEAD_MAX - partial.len()).min(incoming.len());
+        partial.extend_from_slice(&incoming[..fill]);
+        let he = utf8_safe_prefix_len(partial, partial.len());
+        let rem_incoming = &incoming[fill..];
+        partial.truncate(he);
+        let tail_budget = MAX_PARTIAL_LINE_BYTES - he - MARKER.len();
+        partial.extend_from_slice(MARKER);
+        let keep = rem_incoming.len().min(tail_budget);
+        let mut st = rem_incoming.len() - keep;
+        while st < rem_incoming.len() && (rem_incoming[st] & 0b1100_0000) == 0b1000_0000 {
+            st += 1;
+        }
+        partial.extend_from_slice(&rem_incoming[st..]);
+        return;
+    } else {
+        let he = utf8_safe_prefix_len(partial, HEAD_MAX);
+        (he, he)
+    };
+
+    let tail_budget = MAX_PARTIAL_LINE_BYTES - head_end - MARKER.len();
+    if incoming.len() >= tail_budget {
+        partial.truncate(head_end);
+        partial.extend_from_slice(MARKER);
+        let mut st = incoming.len() - tail_budget;
+        while st < incoming.len() && (incoming[st] & 0b1100_0000) == 0b1000_0000 {
+            st += 1;
+        }
+        partial.extend_from_slice(&incoming[st..]);
+    } else {
+        let old_len = partial.len();
+        let old_tail_len = old_len.saturating_sub(old_tail_start);
+        let keep_old = (tail_budget - incoming.len()).min(old_tail_len);
+        let mut keep_src = old_len - keep_old;
+        while keep_src < old_len && (partial[keep_src] & 0b1100_0000) == 0b1000_0000 {
+            keep_src += 1;
+        }
+        let actual_old = old_len - keep_src;
+        if existing_marker_pos.is_some() {
+            partial.copy_within(keep_src..old_len, old_tail_start);
+            partial.truncate(old_tail_start + actual_old);
+            partial.extend_from_slice(incoming);
+        } else {
+            let saved_tail = partial[keep_src..].to_vec();
+            partial.truncate(head_end);
+            partial.extend_from_slice(MARKER);
+            partial.extend_from_slice(&saved_tail);
+            partial.extend_from_slice(incoming);
+        }
+    }
+}
+
+/// Ensures `buf[..limit]` does not end mid-codepoint (preventing spurious `U+FFFD`).
+fn utf8_safe_prefix_len(buf: &[u8], limit: usize) -> usize {
+    let n = limit.min(buf.len());
+    if n == 0 || buf[n - 1] < 0x80 {
+        return n;
+    }
+    let mut i = n - 1;
+    while i > n.saturating_sub(4) && (buf[i] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
+    }
+    let lead = buf[i];
+    let width = if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return n;
+    };
+    if i + width <= n { n } else { i }
 }
 
 pub(crate) fn format_thousands(mut n: usize) -> String {

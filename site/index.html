@@ -831,16 +831,16 @@
                 <td class="num gain-cell">100% fixture recall</td>
               </tr>
               <tr>
-                <td>CLI startup median &amp; binary size vs <code>rtk 1.4.0</code></td>
+                <td>CLI startup min &amp; binary size vs <code>rtk 1.4.0</code></td>
                 <td class="num">0.83 ms / 13.8 MiB</td>
-                <td class="num"><strong>0.14 ms (musl) / 1.0 MiB</strong></td>
-                <td class="num gain-cell">up to 5.8x faster / 14x smaller</td>
+                <td class="num"><strong>0.12 ms (musl) / 1.05 MiB</strong></td>
+                <td class="num gain-cell">up to 6.9x faster / 13x smaller</td>
               </tr>
               <tr>
                 <td>100 MiB noisy ANSI stream &amp; wrapper peak memory</td>
                 <td class="num">6.29 MiB (rtk startup RSS)</td>
-                <td class="num"><strong>81.6 ms (1.20 GiB/s) / 3.39 MiB</strong></td>
-                <td class="num gain-cell">1.8x lower wrapper RSS</td>
+                <td class="num"><strong>39.1 ms (2.50 GiB/s) / 0.53 MiB</strong></td>
+                <td class="num gain-cell">up to 11.5x lower wrapper RSS</td>
               </tr>
               <tr>
                 <td>2-file leaf edit on 2,000-test repo (<code>ztest quick</code>)</td>
@@ -872,7 +872,7 @@
           </div>
           <div class="gloss-item">
             <strong>Peak wrapper memory</strong>
-            <span>The most RAM ztest itself used on a 100 MiB log: under 4 MiB. Your compiler or test runner's RAM is separate.</span>
+            <span>The most RAM ztest itself used on a 100 MiB log: 0.53 MiB static musl (2.35 MiB gnu). Your test runner's RAM is separate.</span>
           </div>
           <div class="gloss-item">
             <strong>Interactive handoff</strong>
@@ -913,6 +913,7 @@
               <span class="agent-tag">Antigravity</span>
               <span class="agent-tag">OpenCode</span>
               <span class="agent-tag">Aider</span>
+              <span class="agent-tag">Raptor</span>
             </div>
             <p style="font-size: 0.89rem; color: var(--muted);">
               Passing <code>--shims</code> links loop-safe stand-ins for <code>pytest</code>, <code>vitest</code>, <code>jest</code>, and <code>nextest</code> (<code>--cargo-shim</code> opts <code>cargo</code> in separately) so headless agents benefit automatically even when they forget to type <code>ztest</code>.

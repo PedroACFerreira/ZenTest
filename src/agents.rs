@@ -1,382 +1,306 @@
-//! Safe Coding-Agent Wiring (`ztest --audit-agents [--fix] [--shims] [--cargo-shim]`):
-//! - Installs clean `zentest` skill/convention files for Claude Code, Codex, Cursor, Grok Build,
-//!   Antigravity, OpenCode, Aider, and Raptor.
-//! - Optionally wires loop-safe runner shims (`pytest`, `vitest`, `jest`, `nextest`, plus optional
-//!   `cargo`) in `~/.local/bin` with `.bak-pre-ztest` backups.
-//! - NEVER mutates `AGENTS.md`, `CLAUDE.md`, or shell startup files, and NEVER intercepts
-//!   `rg`, `grep`, `find`, `fd`, `cat`, or `git`!
+//! Version-stamped multi-agent instruction & skill installer (`ztest --agents` &
+//! `ztest --audit-agents [--fix] [--shims] [--cargo-shim]`) across all 8 coding agent surfaces:
+//! Claude Code, Codex, Cursor, Grok Build, Gemini Antigravity, OpenCode, Aider, and Raptor.
+//!
+//! Safety invariants:
+//! - Uses `atomic_write_public_file` (`0644`) so existing home/config directory permissions stay untouched.
+//! - NEVER edits `AGENTS.md`, `CLAUDE.md`, or shell rc files.
+//! - NEVER touches `rg`, `grep`, `find`, `fd`, `cat`, or `git`.
+//! - When `--shims` is passed, backs up any existing non-`ztest` runner shim to `<tool>.bak-pre-ztest`.
 
 use std::{
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::{
-    cli::env_truthy,
-    sys::{atomic_replace_file, atomic_write_private, user_home_dir},
-    wrapper::is_ztest_shim_binary,
-};
+use crate::sys::{atomic_write_public_file, same_file_identity};
 
-pub(crate) const SKILL_CONTENT: &str = "\
----
-name: zentest
-description: Use ZenTest (ztest) for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), instant failure reruns (ztest failed), cross-worktree incremental lint/typecheck gates (ztest check), and raw log inspection (ztest log).
----
+const BEGIN_MARKER_PREFIX: &str = "<!-- ztest:agent:v";
+const END_MARKER: &str = "<!-- /ztest:agent -->";
 
-# ZenTest (`ztest`) Agent Guide
-
-`ztest` keeps verification fast and context-window clean across Rust, Python, TypeScript/JS, SQL, and Go without ever dropping compiler errors, assertion diffs, panics, or failing test logs.
-
-## Core Commands
-
-- Run affected tests ordered by historical co-failure priority:
-  ```bash
-  ztest quick
-  ```
-- Re-run only the exact tests that failed on the previous run:
-  ```bash
-  ztest failed
-  ```
-- Run incremental lint & typecheck (`cargo clippy`/`check`, `ruff` + `ty`, `oxlint`, `sqruff`, `go vet`) using cross-worktree content-addressed stamps:
-  ```bash
-  ztest check
-  ```
-- Wrap any explicit test or build command (`pytest`, `cargo test`, `cargo nextest`, `vitest`, `jest`, `go test`):
-  ```bash
-  ztest run pytest
-  ztest run cargo test
-  ```
-- Inspect the byte-exact raw spillover log from any failure:
-  ```bash
-  ztest log latest --lines 1:80
-  ztest log <run_id> --grep AssertionError
-  ```
-";
-
-struct AgentSkillSlot {
-    label: &'static str,
-    detect_dir: &'static str,
-    skill_rel: &'static str,
+fn resolve_agent_home() -> Option<PathBuf> {
+    env::var_os("ZTEST_AGENT_HOME")
+        .or_else(|| env::var_os("HOME"))
+        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
 }
 
-const AGENT_SLOTS: &[AgentSkillSlot] = &[
-    AgentSkillSlot {
-        label: "Claude Code",
-        detect_dir: ".claude",
-        skill_rel: ".claude/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "Codex",
-        detect_dir: ".codex",
-        skill_rel: ".codex/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "Cursor",
-        detect_dir: ".cursor",
-        skill_rel: ".cursor/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "Grok Build",
-        detect_dir: ".grok",
-        skill_rel: ".grok/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "Antigravity",
-        detect_dir: ".gemini",
-        skill_rel: ".gemini/antigravity/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "OpenCode",
-        detect_dir: ".config/opencode",
-        skill_rel: ".config/opencode/skills/zentest/SKILL.md",
-    },
-    AgentSkillSlot {
-        label: "Aider",
-        detect_dir: ".config",
-        skill_rel: ".config/ztest/aider/CONVENTIONS.zentest.md",
-    },
-    AgentSkillSlot {
-        label: "Raptor",
-        detect_dir: ".raptor",
-        skill_rel: ".raptor/skills/zentest/SKILL.md",
-    },
-];
+fn resolve_install_dir(agent_home: &Path) -> PathBuf {
+    env::var_os("ZTEST_INSTALL_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| agent_home.join(".local").join("bin"))
+}
 
 pub(crate) fn run_audit_agents(fix: bool, shims: bool, cargo_shim: bool) -> i32 {
-    let Ok(self_exe) = env::current_exe().and_then(fs::canonicalize) else {
-        let _ = writeln!(std::io::stderr(), "ztest: cannot resolve current executable path");
+    let Some(home) = resolve_agent_home() else {
+        eprintln!("ztest --audit-agents: HOME is not set");
         return 1;
     };
-    let agent_home = if let Some(custom_home) =
-        env::var_os("ZTEST_AGENT_HOME").filter(|v| !v.is_empty())
-    {
-        let p = PathBuf::from(custom_home);
-        if !p.is_absolute() {
-            let _ = writeln!(std::io::stderr(), "ztest: ZTEST_AGENT_HOME must be an absolute path");
+    let code = run_agents_command(false, !fix, false, &[]);
+    if code != 0 {
+        return code;
+    }
+    if shims {
+        let install_dir = resolve_install_dir(&home);
+        if let Err(e) = wire_backed_up_shims(&install_dir, cargo_shim) {
+            eprintln!("ztest --audit-agents --shims: {e}");
             return 1;
         }
-        p
-    } else if let Some(h) = user_home_dir() {
-        h
-    } else {
-        let _ = writeln!(std::io::stderr(), "ztest: HOME is not set");
-        return 1;
-    };
-
-    let bin_dir = if let Some(custom) = env::var_os("ZTEST_INSTALL_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(custom);
-        if !p.is_absolute() {
-            let _ =
-                writeln!(std::io::stderr(), "ztest: ZTEST_INSTALL_DIR must be an absolute path");
-            return 1;
-        }
-        p
-    } else {
-        agent_home.join(".local/bin")
-    };
-
-    let wire_shims = shims || env_truthy("ZTEST_WIRE_SHIMS");
-    let install_all_agents = env_truthy("ZTEST_ALL_AGENTS");
-
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(
-        out,
-        "ztest agent & shim audit:\n  ztest binary         : {}\n  shim directory       : {}\n  safety contract      : AGENTS.md untouched; rg/grep/find/cat/git never intercepted",
-        self_exe.display(),
-        bin_dir.display()
-    );
-    drop(out);
-
-    // 1. Agent skill files check / install
-    for slot in AGENT_SLOTS {
-        let base_exists = install_all_agents || agent_home.join(slot.detect_dir).is_dir();
-        let target = agent_home.join(slot.skill_rel);
-        let up_to_date = fs::read_to_string(&target).is_ok_and(|s| s == SKILL_CONTENT);
-
-        if fix && base_exists && !up_to_date {
-            if let Err(e) = atomic_write_private(&target, "skill", SKILL_CONTENT.as_bytes()) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "ztest: failed writing {} skill at {}: {e}",
-                    slot.label,
-                    target.display()
-                );
-                return 1;
-            }
-            let _ = fs::set_permissions(&target, file_mode_0644_or_default(&target));
-            let _ = writeln!(
-                std::io::stdout(),
-                "  skill {:<14} : INSTALLED ({})",
-                slot.label,
-                target.display()
-            );
-        } else {
-            let st = if up_to_date {
-                "ACTIVE"
-            } else if base_exists {
-                "missing (run `ztest --audit-agents --fix`)"
-            } else {
-                "tool not installed (skipped)"
-            };
-            let _ = writeln!(std::io::stdout(), "  skill {:<14} : {st}", slot.label);
-        }
     }
-
-    // 2. Runner shims check / install (`pytest`, `vitest`, `jest`, `nextest`, optional `cargo`)
-    let mut shim_names = vec!["pytest", "vitest", "jest", "nextest"];
-    let cargo_exe_probe = if cfg!(windows) { "cargo.exe" } else { "cargo" };
-    if cargo_shim
-        || env_truthy("ZTEST_WIRE_CARGO")
-        || is_ztest_shim_binary(&bin_dir.join(cargo_exe_probe))
-    {
-        shim_names.push("cargo");
-    }
-
-    for name in shim_names {
-        let exe_name = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        let shim_path = bin_dir.join(&exe_name);
-        let active = is_active_ztest_shim(&shim_path, &self_exe);
-        let already_ztest_shim = is_ztest_shim_binary(&shim_path);
-
-        if fix && !active && (wire_shims || already_ztest_shim) {
-            if let Err(e) = install_single_shim(&bin_dir, &exe_name, &self_exe) {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "ztest: failed wiring shim {}: {e}",
-                    shim_path.display()
-                );
-                return 1;
-            }
-            let _ = writeln!(
-                std::io::stdout(),
-                "  shim  {:<14} : WIRED -> {}",
-                exe_name,
-                self_exe.display()
-            );
-        } else {
-            let st = if active {
-                "ACTIVE -> routes through ztest"
-            } else {
-                "opt-in (pass `--fix --shims` or `install.sh --auto`)"
-            };
-            let _ = writeln!(std::io::stdout(), "  shim  {:<14} : {st}", exe_name);
-        }
-    }
-
     0
 }
 
-fn is_active_ztest_shim(shim: &Path, self_exe: &Path) -> bool {
-    #[cfg(not(windows))]
-    {
-        fs::canonicalize(shim).is_ok_and(|c| c == self_exe)
+pub(crate) fn run_agents_command(
+    print_only: bool,
+    check_only: bool,
+    uninstall: bool,
+    requested_targets: &[String],
+) -> i32 {
+    if print_only {
+        print!("{}", render_agent_block());
+        return 0;
     }
-    #[cfg(windows)]
-    {
-        if fs::canonicalize(shim).is_ok_and(|c| c == self_exe) {
-            return true;
-        }
-        // On Windows where shims may be hardlinks or copies, verify byte-size & mtime match
-        // `self_exe` so upgrading `ztest.exe` refreshes stale shim copies/hardlinks!
-        if !is_ztest_shim_binary(shim) {
-            return false;
-        }
-        let (Ok(m_shim), Ok(m_self)) = (fs::metadata(shim), fs::metadata(self_exe)) else {
-            return false;
-        };
-        m_shim.len() == m_self.len() && m_shim.modified().ok() == m_self.modified().ok()
-    }
-}
 
-fn verify_safe_bin_dir_ancestors(bin_dir: &Path) -> std::io::Result<()> {
-    for anc in bin_dir.ancestors() {
-        if anc.as_os_str().is_empty() {
-            break;
-        }
-        if let Ok(meta) = fs::symlink_metadata(anc) {
-            if meta.file_type().is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing symlinked path ancestor {}", anc.display()),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let uid = meta.uid();
-                if uid != 0 && uid != crate::sys::euid() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("ancestor {} owned by another user", anc.display()),
-                    ));
+    let Some(home) = resolve_agent_home() else {
+        eprintln!("ztest --agents: HOME is not set");
+        return 1;
+    };
+
+    let targets = resolve_targets(&home, requested_targets);
+    let mut stale_or_missing = 0usize;
+
+    for target in targets {
+        if uninstall {
+            match uninstall_target(&target) {
+                Ok(true) => println!("removed ztest agent skill: {}", target.path.display()),
+                Ok(false) => {}
+                Err(e) => {
+                    eprintln!("ztest --agents: {}: {e}", target.path.display());
+                    return 1;
                 }
             }
+            continue;
         }
+
+        if check_only {
+            let status = check_target(&target);
+            println!("{:<10} {:<12} {}", target.name, status, target.path.display());
+            if status != "up-to-date" {
+                stale_or_missing += 1;
+            }
+            continue;
+        }
+
+        match install_target(&target) {
+            Ok(action) => println!("{:<10} {:<12} {}", target.name, action, target.path.display()),
+            Err(e) => {
+                eprintln!("ztest --agents: {}: {e}", target.path.display());
+                return 1;
+            }
+        }
+    }
+
+    if check_only && stale_or_missing > 0 { 1 } else { 0 }
+}
+
+struct AgentTarget {
+    name: &'static str,
+    probe_dir: PathBuf,
+    path: PathBuf,
+}
+
+fn resolve_targets(home: &Path, requested: &[String]) -> Vec<AgentTarget> {
+    let all = vec![
+        AgentTarget {
+            name: "claude",
+            probe_dir: home.join(".claude"),
+            path: home.join(".claude/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "codex",
+            probe_dir: home.join(".codex"),
+            path: home.join(".codex/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "cursor",
+            probe_dir: home.join(".cursor"),
+            path: home.join(".cursor/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "grok",
+            probe_dir: home.join(".grok"),
+            path: home.join(".grok/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "gemini",
+            probe_dir: home.join(".gemini"),
+            path: home.join(".gemini/antigravity/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "opencode",
+            probe_dir: home.join(".config/opencode"),
+            path: home.join(".config/opencode/skills/zentest/SKILL.md"),
+        },
+        AgentTarget {
+            name: "aider",
+            probe_dir: home.join(".config"),
+            path: home.join(".config/ztest/aider/CONVENTIONS.zentest.md"),
+        },
+        AgentTarget {
+            name: "raptor",
+            probe_dir: home.join(".raptor"),
+            path: home.join(".raptor/skills/zentest/SKILL.md"),
+        },
+    ];
+    if requested.is_empty() {
+        return all.into_iter().filter(|t| t.probe_dir.exists()).collect();
+    }
+    all.into_iter()
+        .filter(|t| requested.iter().any(|r| r.eq_ignore_ascii_case(t.name) || r == "all"))
+        .collect()
+}
+
+fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), String> {
+    let self_exe = env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;
+
+    let mut tools = vec!["pytest", "vitest", "jest", "nextest"];
+    if include_cargo {
+        tools.push("cargo");
+    }
+
+    for tool in tools {
+        let link_path = install_dir.join(tool);
+        if let Ok(lmeta) = fs::symlink_metadata(&link_path) {
+            if lmeta.file_type().is_symlink() && same_file_identity(&link_path, &self_exe) {
+                continue;
+            }
+            // NEVER delete a live non-ztest script/binary! Choose `.bak-pre-ztest` or `.bak-pre-ztest.<N>`.
+            let primary_bak = install_dir.join(format!("{tool}.bak-pre-ztest"));
+            let dst_bak = if !primary_bak.exists() {
+                primary_bak
+            } else {
+                (1..=1000usize)
+                    .map(|n| install_dir.join(format!("{tool}.bak-pre-ztest.{n}")))
+                    .find(|p| !p.exists())
+                    .ok_or_else(|| {
+                        format!(
+                            "refusing to overwrite `{}`: backup slots exhausted",
+                            link_path.display()
+                        )
+                    })?
+            };
+            fs::rename(&link_path, &dst_bak).map_err(|e| {
+                format!("failed backing up `{}` -> `{}`: {e}", link_path.display(), dst_bak.display())
+            })?;
+        }
+        create_shim_symlink(&self_exe, &link_path)?;
     }
     Ok(())
 }
 
-fn install_single_shim(bin_dir: &Path, exe_name: &str, self_exe: &Path) -> std::io::Result<()> {
-    verify_safe_bin_dir_ancestors(bin_dir)?;
-    fs::create_dir_all(bin_dir)?;
-    let meta = fs::symlink_metadata(bin_dir)?;
-    if meta.file_type().is_symlink() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "refusing symlinked bin directory",
-        ));
+#[cfg(unix)]
+fn create_shim_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(src, dst)
+        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
+}
+
+#[cfg(windows)]
+fn create_shim_symlink(src: &Path, dst: &Path) -> Result<(), String> {
+    std::os::windows::fs::symlink_file(src, dst)
+        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
+}
+
+fn render_skill_markdown() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    format!(
+        "\
+---
+name: zentest
+description: Use ZenTest (ztest) for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), incremental content-hashed checks (ztest check), failed-only reruns (ztest failed), and swarm-safe orphan/singleflight execution across Rust, Python, TypeScript/JS, and Go.
+---
+
+{BEGIN_MARKER_PREFIX}{ver} -->
+# ZenTest (`ztest`) — Agent Test & Build Discipline
+
+Prefer `ztest` over raw verbose test/linter invocations so passing chatter is folded into 1 line while **100% of compiler errors, panics, tracebacks, assertion diffs, and file:line:col locations** are preserved verbatim:
+
+1. **Fast inner-loop edit verification:** `ztest quick` (runs only tests affected by `git status`/diff; falls back to full suite on config/fixture changes).
+2. **Incremental lint + typecheck:** `ztest check` (content-hash cached across linked git worktrees; `ztest check --fix` to auto-fix).
+3. **Re-run only what just failed:** `ztest failed` (isolated per worktree).
+4. **Full suite (failed-first + distilled):** `ztest test` or `ztest run <cmd> [args...]`.
+5. **Inspect raw spillover log on demand:** `ztest log latest` or `ztest log <run_id> --grep <pattern>`.
+6. **Bypass when raw/interactive output is required:** `ZTEST_PASSTHROUGH=1 <cmd>` (automatic on `--json`, `--nocapture`, `--pdb`, `--watch`, `-s`).
+{END_MARKER}
+"
+    )
+}
+
+pub(crate) fn render_agent_block() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    format!(
+        "\
+{BEGIN_MARKER_PREFIX}{ver} -->
+## ZenTest (`ztest`)
+- Inner-loop affected tests: `ztest quick` | Failed-only rerun: `ztest failed` | Incremental lint/typecheck: `ztest check`
+- Explicit command distillation: `ztest run <cargo|pytest|vitest|jest|go ...>` | Raw log: `ztest log latest`
+{END_MARKER}
+"
+    )
+}
+
+fn check_target(t: &AgentTarget) -> &'static str {
+    let Ok(existing) = fs::read_to_string(&t.path) else {
+        return "missing";
+    };
+    let stamp = format!("{BEGIN_MARKER_PREFIX}{} -->", env!("CARGO_PKG_VERSION"));
+    if existing.contains(&stamp) {
+        "up-to-date"
+    } else if existing.contains(BEGIN_MARKER_PREFIX) {
+        "outdated"
+    } else {
+        "unmanaged"
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != crate::sys::euid() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "bin directory owned by another user",
-            ));
+}
+
+fn install_target(t: &AgentTarget) -> std::io::Result<&'static str> {
+    let desired = render_skill_markdown();
+    if let Ok(existing) = fs::read_to_string(&t.path) {
+        if existing == desired {
+            return Ok("unchanged");
         }
-    }
-
-    let shim_path = bin_dir.join(exe_name);
-    let pid = std::process::id();
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let staged = bin_dir.join(format!(".{exe_name}.ztest-stage.{pid}.{nonce:x}"));
-    let _ = fs::remove_file(&staged);
-    stage_link_or_copy(self_exe, &staged)?;
-
-    if let Ok(existing_meta) = shim_path.symlink_metadata()
-        && !is_ztest_shim_binary(&shim_path)
-        && !is_active_ztest_shim(&shim_path, self_exe)
-    {
-        let backup = bin_dir.join(format!("{exe_name}.bak-pre-ztest"));
-        if backup.symlink_metadata().is_ok() {
-            let rotated = bin_dir.join(format!("{exe_name}.bak-pre-ztest.{pid}.{nonce:x}"));
-            if let Err(e) = fs::rename(&backup, &rotated) {
-                let _ = fs::remove_file(&staged);
-                return Err(e);
+        // Preserve any hand-written unmanaged skill file by backing it up before replacing!
+        if !existing.contains(BEGIN_MARKER_PREFIX) {
+            let mut bak_os = t.path.as_os_str().to_os_string();
+            bak_os.push(".bak-pre-ztest");
+            let bak_path = PathBuf::from(bak_os);
+            if !bak_path.exists() {
+                let _ = fs::copy(&t.path, &bak_path);
             }
         }
-        let bak_stage = bin_dir.join(format!(".{exe_name}.bak-stage.{pid}.{nonce:x}"));
-        let _ = fs::remove_file(&bak_stage);
-        let backed = if existing_meta.file_type().is_symlink() {
-            fs::read_link(&shim_path).and_then(|tgt| create_symlink(&tgt, &bak_stage))
-        } else {
-            fs::copy(&shim_path, &bak_stage).map(|_| ())
-        };
-        if let Err(e) = backed.and_then(|()| atomic_replace_file(&bak_stage, &backup)) {
-            let _ = fs::remove_file(&bak_stage);
-            let _ = fs::remove_file(&staged);
-            return Err(e);
+        atomic_write_public_file(&t.path, "skill", desired.as_bytes())?;
+        return Ok("updated");
+    }
+    atomic_write_public_file(&t.path, "skill", desired.as_bytes())?;
+    Ok("installed")
+}
+
+fn uninstall_target(t: &AgentTarget) -> std::io::Result<bool> {
+    if !t.path.exists() {
+        return Ok(false);
+    }
+    let txt = fs::read_to_string(&t.path).unwrap_or_default();
+    if txt.contains(BEGIN_MARKER_PREFIX) {
+        fs::remove_file(&t.path)?;
+        if let Some(parent) = t.path.parent() {
+            let _ = fs::remove_dir(parent);
         }
+        return Ok(true);
     }
-
-    if let Err(e) = atomic_replace_file(&staged, &shim_path) {
-        let _ = fs::remove_file(&staged);
-        return Err(e);
-    }
-    Ok(())
-}
-
-fn create_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return std::os::unix::fs::symlink(src, dst);
-    #[cfg(windows)]
-    return std::os::windows::fs::symlink_file(src, dst);
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (src, dst);
-        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "symlinks unsupported"))
-    }
-}
-
-fn stage_link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
-    match create_symlink(src, dst) {
-        Ok(()) => Ok(()),
-        #[cfg(not(windows))]
-        Err(e) => Err(e),
-        #[cfg(windows)]
-        Err(_) => {
-            if fs::hard_link(src, dst).is_ok() {
-                return Ok(());
-            }
-            fs::copy(src, dst).map(|_| ())
-        }
-    }
-}
-
-fn file_mode_0644_or_default(p: &Path) -> fs::Permissions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = p;
-        fs::Permissions::from_mode(0o644)
-    }
-    #[cfg(not(unix))]
-    {
-        fs::metadata(p)
-            .map(|m| m.permissions())
-            .unwrap_or_else(|_| fs::metadata(".").expect("cwd metadata").permissions())
-    }
+    Ok(false)
 }

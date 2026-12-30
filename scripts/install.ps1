@@ -35,7 +35,7 @@ function Test-ZtestBinary([string]$Path) {
 }
 
 if ($Uninstall) {
-    foreach ($tool in @("pytest.exe", "vitest.exe", "jest.exe", "nextest.exe", "cargo.exe")) {
+    foreach ($tool in @("pytest.exe", "vitest.exe", "jest.exe", "nextest.exe", "cargo-nextest.exe", "cargo.exe", "go.exe", "ruff.exe", "ty.exe", "oxlint.exe")) {
         $target = Join-Path $InstallDir $tool
         $backup = "$target.bak-pre-ztest"
         if (Test-Path $backup) {

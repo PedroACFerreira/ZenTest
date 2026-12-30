@@ -115,6 +115,72 @@ fn chained_shims_break_recursion_and_stock_shebang_scripts_never_misclassify() {
     assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("PASS pytest: 12 passed"), "got: {stdout}");
+
+    // 2. Coexistence with `kache`-style proxy shims (which re-enter `PATH` from index 0!) AND
+    // nested subprocesses (`cargo test` / `pytest` spawning `pytest` again inside a test!).
+    let d_kache = sc.path().join("kache-shims");
+    let d_nested_real = sc.path().join("nested-real");
+    fs::create_dir_all(&d_kache).unwrap();
+    fs::create_dir_all(&d_nested_real).unwrap();
+
+    // `d_kache/pytest` simulates `kache`: if `KACHE_SEEN` isn't set, sets it and calls `d1/pytest`
+    // (top of PATH -> `ztest`!); if `KACHE_SEEN` IS set, delegates to `d_nested_real/pytest`? No:
+    // `kache` skips ITSELF on PATH, so it invokes `d1/pytest` (`ztest`!), and `ztest` must skip
+    // BOTH `d1/pytest` AND `d_kache/pytest` to reach `d_nested_real/pytest`!
+    write_executable(
+        &d_kache.join("pytest"),
+        &format!(
+            "#!/usr/bin/env bash\n# kache-like proxy re-scanning PATH from index 0 (hitting d1/pytest -> ztest)\nexec \"{}\" \"$@\"\n",
+            d1.join("pytest").display()
+        ),
+    );
+    write_executable(
+        &d_nested_real.join("pytest"),
+        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--inner\" ]; then\n  echo '=== 3 passed in 0.01s ==='\n  exit 0\nfi\npytest --inner >/dev/null\necho '=== 9 passed in 0.02s ==='\n",
+    );
+
+    let kache_path = format!(
+        "{}:{}:{}",
+        d1.display(),
+        d_kache.display(),
+        prepend_path(&d_nested_real)
+    );
+    let out_nested = Command::new(d1.join("pytest"))
+        .env("PATH", &kache_path)
+        .env("ZTEST_CACHE_DIR", &sc.cache_dir)
+        .env("TMPDIR", &sc.tmp_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out_nested.status.success(),
+        "nested + kache coexistence failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out_nested.stdout),
+        String::from_utf8_lossy(&out_nested.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out_nested.stdout).contains("PASS pytest: 9 passed"),
+        "got: {}",
+        String::from_utf8_lossy(&out_nested.stdout)
+    );
+
+    // 3. Genuine broken shim cycle (no real tool anywhere on PATH) halts cleanly at MAX_WRAPPER_HOPS!
+    let loop_path = format!("{}:{}:/usr/bin:/bin", d1.display(), d_kache.display());
+    let out_loop = Command::new(d1.join("pytest"))
+        .env("PATH", &loop_path)
+        .env("ZTEST_CACHE_DIR", &sc.cache_dir)
+        .env("TMPDIR", &sc.tmp_dir)
+        .output()
+        .unwrap();
+    assert!(!out_loop.status.success(), "broken cycle must fail cleanly");
+    let loop_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_loop.stdout),
+        String::from_utf8_lossy(&out_loop.stderr)
+    );
+    assert!(
+        loop_combined.contains("recursion limit"),
+        "expected recursion limit error, got: {loop_combined}"
+    );
 }
 
 #[test]
