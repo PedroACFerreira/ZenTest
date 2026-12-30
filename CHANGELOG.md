@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 (2026-12-30)
+
+- **Per-project, per-runner, and invocation-mode telemetry:** `ztest --stats` (and `--json`) now breaks local runs and token savings down by project (rolling linked Git worktrees up to their shared repository name), by test runner or checker, and by explicit `ztest` calls versus automatic runner stand-ins, while migrating existing `0.1.0` stats files seamlessly.
+- **Automatic `cargo nextest` stand-in and formatter passthrough:** `ztest --audit-agents --fix --shims` (and `install.sh --auto`) now links `cargo-nextest` alongside `nextest` so `cargo nextest run` routes through ZenTest automatically without wrapping `cargo`, and `ruff format` / `biome format` pass straight through untouched when shimmed.
+
 ## 0.1.0 (2026-12-30)
 
 First public release of `ZenTest` (`ztest`) for Linux, macOS, Windows, and BSDs.

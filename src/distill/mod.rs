@@ -956,6 +956,7 @@ fn run_distilled_command_inner(
 
     let distilled_bytes = out_bytes.len() as u64;
     crate::stats::record_distilled_run(
+        crate::stats::StatsBucket::from_runner(kind),
         raw_bytes,
         distilled_bytes,
         sup.exit_code == 0,

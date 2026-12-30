@@ -136,7 +136,13 @@ fn emit_zero_tests_needed(t0: Instant, reason: &str) -> i32 {
     let msg = format!("ztest quick: {reason} ({ms_str}ms)\n");
     let _ = io::stdout().lock().write_all(msg.as_bytes());
     crate::stats::record_quick_selection(0);
-    crate::stats::record_distilled_run(4096, msg.len() as u64, true, elapsed_us);
+    crate::stats::record_distilled_run(
+        crate::stats::StatsBucket::QuickZeroSkip,
+        4096,
+        msg.len() as u64,
+        true,
+        elapsed_us,
+    );
     0
 }
 

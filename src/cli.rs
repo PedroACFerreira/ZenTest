@@ -415,6 +415,18 @@ pub(crate) fn should_passthrough(
             }
         }
         "go" if classify_go(eff_args) == RunnerKind::Generic => return true,
+        "ruff" => {
+            let sub = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
+            if !matches!(sub, Some("check")) {
+                return true;
+            }
+        }
+        "biome" => {
+            let sub = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
+            if !matches!(sub, Some("check" | "lint" | "ci")) {
+                return true;
+            }
+        }
         s if is_python_exe(s) && classify_python_dash_m(eff_args) == RunnerKind::Generic => {
             return true;
         }

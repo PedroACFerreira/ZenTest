@@ -179,10 +179,112 @@ fn wait_free_mmap_telemetry_survives_256_concurrent_multi_worktree_agents_with_z
     };
     let runs_total = extract_u64("runs");
     let sf_followers = extract_u64("singleflight_coalesced");
+    let explicit_runs = extract_u64("explicit_runs");
     assert_eq!(
         runs_total + sf_followers,
         256,
         "expected 0 lost runs across 256 concurrent agents (`MAP_SHARED` atomic fetch_add), got json={json}"
+    );
+    assert_eq!(explicit_runs, 256, "expected 256 explicit_runs, got json={json}");
+    for w in 0..4usize {
+        assert!(
+            json.contains(&format!("\"project\":\"py-wt-{w}\"")),
+            "expected project py-wt-{w} in breakdown: {json}"
+        );
+    }
+}
+
+#[test]
+fn telemetry_rolls_up_linked_worktrees_splits_shim_vs_explicit_and_migrates_v3() {
+    let scratch = TestScratchDir::new("telemetry-worktree-shim");
+
+    // Seed a legacy 128-byte ZTSTATS3 file with enabled=1 and runs=5 to verify seamless upgrade.
+    let v1_dir = scratch.cache_dir.join("v1");
+    fs::create_dir_all(&v1_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&scratch.cache_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&v1_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut legacy = [0u8; 128];
+    legacy[0..8].copy_from_slice(b"ZTSTATS3");
+    legacy[8] = 1;
+    legacy[16..24].copy_from_slice(&5u64.to_le_bytes());
+    fs::write(v1_dir.join("stats.bin"), legacy).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(v1_dir.join("stats.bin"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let main_repo = scratch.path().join("CanvasApp");
+    init_git_repo(&main_repo);
+    fs::write(main_repo.join("pyproject.toml"), "[project]\nname = 'canvas'\n").unwrap();
+    fs::create_dir_all(main_repo.join("tests")).unwrap();
+    fs::write(main_repo.join("tests/test_a.py"), "def test_a(): assert True\n").unwrap();
+    git_commit_all(&main_repo, "init canvas");
+
+    let wt_dir = scratch.path().join("worktrees").join("feat-lane-1");
+    fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+    let wt_add = std::process::Command::new("git")
+        .current_dir(&main_repo)
+        .args(["worktree", "add", "-b", "feat-lane-1"])
+        .arg(&wt_dir)
+        .output()
+        .unwrap();
+    assert!(wt_add.status.success());
+
+    let shim_dir = scratch.path().join("shims");
+    let real_dir = scratch.path().join("real-bin");
+    fs::create_dir_all(&shim_dir).unwrap();
+    write_executable(
+        &real_dir.join("pytest"),
+        "#!/usr/bin/env bash\necho '10 passed in 0.02s'\n",
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(common::ztest_bin(), shim_dir.join("pytest")).unwrap();
+    #[cfg(windows)]
+    fs::copy(common::ztest_bin(), shim_dir.join("pytest.exe")).unwrap();
+
+    let path_env = format!(
+        "{}:{}:{}",
+        shim_dir.display(),
+        real_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Explicit `ztest run pytest` in `main_repo` (triggers ZTSTATS3 -> ZTSTATS4 upgrade!)
+    let r1 = scratch
+        .cmd()
+        .current_dir(&main_repo)
+        .env("PATH", &path_env)
+        .args(["run", "pytest"])
+        .output()
+        .unwrap();
+    assert!(r1.status.success());
+
+    // 2. Automatic stand-in `pytest` inside linked worktree `feat-lane-1` (must roll up into `CanvasApp`!)
+    let shim_bin = if cfg!(windows) { shim_dir.join("pytest.exe") } else { shim_dir.join("pytest") };
+    let r2 = std::process::Command::new(&shim_bin)
+        .current_dir(&wt_dir)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &scratch.cache_dir)
+        .env("TMPDIR", &scratch.tmp_dir)
+        .output()
+        .unwrap();
+    assert!(r2.status.success());
+
+    let st = scratch.cmd().args(["--stats", "--json"]).output().unwrap();
+    assert!(st.status.success());
+    let json = String::from_utf8_lossy(&st.stdout);
+    assert!(json.contains("\"runs\":7"), "5 legacy + 2 new runs expected: {json}");
+    assert!(json.contains("\"explicit_runs\":1"), "expected 1 explicit run: {json}");
+    assert!(json.contains("\"shim_runs\":1"), "expected 1 shim run: {json}");
+    assert!(json.contains("\"runner\":\"pytest\",\"runs\":2"), "expected pytest=2: {json}");
+    assert!(
+        json.contains("\"project\":\"CanvasApp\",\"runs\":2,\"explicit_runs\":1,\"shim_runs\":1"),
+        "expected linked worktree to roll up under CanvasApp with 1 explicit + 1 shim: {json}"
     );
 }
 

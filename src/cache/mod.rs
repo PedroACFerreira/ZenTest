@@ -65,6 +65,52 @@ impl WorkspaceIdentity {
     }
 }
 
+/// Resolves `(project_key_hash, project_label)` once per process, rolling linked Git worktrees
+/// up to their shared repository root folder name (e.g. `Canvas/worktrees/feat-x` -> `Canvas`).
+pub(crate) fn resolve_project_identity() -> Option<(u64, String)> {
+    static PROJ: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    PROJ.get_or_init(|| {
+        let cwd = env::current_dir().ok()?;
+        let already_canon = cfg!(target_os = "linux")
+            && cwd.is_absolute()
+            && fs::symlink_metadata(&cwd).is_ok_and(|m| !m.file_type().is_symlink());
+        let canon_cwd = if already_canon {
+            cwd
+        } else {
+            crate::sys::strip_windows_verbatim(fs::canonicalize(&cwd).unwrap_or(cwd))
+        };
+        let root = if let Some((wt_root, common_dir)) = resolve_git_dirs_fast(&canon_cwd) {
+            if common_dir.file_name().is_some_and(|n| n == ".git") {
+                common_dir.parent().map_or(wt_root, Path::to_path_buf)
+            } else {
+                common_dir
+            }
+        } else {
+            canon_cwd
+        };
+        let raw_name = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.strip_suffix(".git").filter(|p| !p.is_empty()).unwrap_or(s))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("root");
+        let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+        Some((hash, truncate_utf8(raw_name, 31)))
+    })
+    .clone()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
 fn resolve_git_dirs_fast(canon_start: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut cur: &Path = canon_start;
     loop {

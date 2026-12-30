@@ -1,5 +1,6 @@
-//! Opt-in local-only usage & refinement telemetry (`stats.bin` v3, strictly disabled until
-//! `--stats --enable`). Uses zero-syscall in-process batching + wait-free `MAP_SHARED` atomics.
+//! Opt-in local-only usage & refinement telemetry (`stats.bin` v4, 4 KiB single-page layout).
+//! Uses zero-syscall in-process batching + wait-free `MAP_SHARED` atomics across global counters,
+//! invocation mode (explicit `ztest` vs automatic shim), runner buckets, and 64B-aligned project slots.
 
 use std::{
     env,
@@ -11,16 +12,32 @@ use std::{
 };
 
 use crate::{
-    cli::StatsCmd,
+    cli::{RunnerKind, StatsCmd},
     sys::{
         cache_v1_dir_ref, is_local_mmap_safe_fs, le_u64, open_private_ro_meta, open_private_rw,
         read_exact_at_file, try_lock_bounded, write_all_at_file, write_fixed_1dp, write_fixed_2dp,
     },
 };
 
-const STATS_MAGIC: &[u8; 8] = b"ZTSTATS3";
-const STATS_LEN: usize = 128;
+const STATS_MAGIC: &[u8; 8] = b"ZTSTATS4";
+const LEGACY_V3_MAGIC: &[u8; 8] = b"ZTSTATS3";
+const LEGACY_V3_LEN: usize = 128;
+
+const STATS_WORDS: usize = 512;
+const STATS_LEN: usize = STATS_WORDS * 8; // 4096 B (1 OS page)
+
 const NUM_COUNTERS: usize = 14;
+const NUM_BUCKETS: usize = 14;
+const PROJ_SLOTS: usize = 58;
+const PROJ_PROBES: usize = 8;
+
+const WORD_COUNTERS_BASE: usize = 2; // 2..16 (14 words)
+const WORD_EXPLICIT_RUNS: usize = 16;
+const WORD_SHIM_RUNS: usize = 17;
+const WORD_OVERFLOW_RUNS: usize = 18;
+const WORD_OVERFLOW_SAVED: usize = 19;
+const WORD_BUCKETS_BASE: usize = 20; // 20..48 (14 * 2 words)
+const WORD_PROJECTS_BASE: usize = 48; // 48..512 (58 * 8 words, 64B cache-line aligned)
 
 const IDX_RUNS_TOTAL: usize = 0;
 const IDX_RUNS_PASSED: usize = 1;
@@ -37,13 +54,108 @@ const IDX_STAT_HITS: usize = 11;
 const IDX_BLOB_READS: usize = 12;
 const IDX_WRAPPER_OVERHEAD_US: usize = 13;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum StatsBucket {
+    CargoTest = 0,
+    CargoNextest = 1,
+    CargoCheck = 2,
+    Pytest = 3,
+    Unittest = 4,
+    PythonCheck = 5,
+    Vitest = 6,
+    Jest = 7,
+    JsCheck = 8,
+    GoTest = 9,
+    GoCheck = 10,
+    Generic = 11,
+    QuickZeroSkip = 12,
+    CheckWarmHit = 13,
+}
+
+impl StatsBucket {
+    #[inline]
+    pub(crate) fn from_runner(k: RunnerKind) -> Self {
+        match k {
+            RunnerKind::CargoTest => Self::CargoTest,
+            RunnerKind::CargoNextest => Self::CargoNextest,
+            RunnerKind::CargoCheck => Self::CargoCheck,
+            RunnerKind::Pytest => Self::Pytest,
+            RunnerKind::Unittest => Self::Unittest,
+            RunnerKind::PythonCheck => Self::PythonCheck,
+            RunnerKind::Vitest => Self::Vitest,
+            RunnerKind::Jest => Self::Jest,
+            RunnerKind::JsCheck => Self::JsCheck,
+            RunnerKind::GoTest => Self::GoTest,
+            RunnerKind::GoCheck => Self::GoCheck,
+            RunnerKind::Generic => Self::Generic,
+        }
+    }
+
+    const ALL_LABELS: [&'static str; NUM_BUCKETS] = [
+        "cargo test",
+        "cargo nextest",
+        "cargo check/clippy",
+        "pytest",
+        "unittest",
+        "python check",
+        "vitest",
+        "jest",
+        "js/ts check",
+        "go test",
+        "go check",
+        "other runner",
+        "ztest quick (0-test skip)",
+        "ztest check (warm hit)",
+    ];
+}
+
+static INVOKED_VIA_SHIM: AtomicBool = AtomicBool::new(false);
 static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 static PENDING: [AtomicU64; NUM_COUNTERS] = [const { AtomicU64::new(0) }; NUM_COUNTERS];
+static PENDING_INVOCATIONS: AtomicU64 = AtomicU64::new(0);
+static PENDING_BUCKET_RUNS: [AtomicU64; NUM_BUCKETS] = [const { AtomicU64::new(0) }; NUM_BUCKETS];
+static PENDING_BUCKET_SAVED: [AtomicU64; NUM_BUCKETS] = [const { AtomicU64::new(0) }; NUM_BUCKETS];
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Default)]
+struct ProjectSlot {
+    key_hash: u64,
+    runs: u64,
+    shim_runs: u64,
+    saved_bytes: u64,
+    name: String,
+}
+
+#[derive(Clone)]
 struct StatsSnapshot {
     enabled: bool,
     c: [u64; NUM_COUNTERS],
+    explicit_runs: u64,
+    shim_runs: u64,
+    overflow_runs: u64,
+    overflow_saved: u64,
+    buckets: [(u64, u64); NUM_BUCKETS],
+    projects: Vec<ProjectSlot>,
+}
+
+impl Default for StatsSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            c: [0; NUM_COUNTERS],
+            explicit_runs: 0,
+            shim_runs: 0,
+            overflow_runs: 0,
+            overflow_saved: 0,
+            buckets: [(0, 0); NUM_BUCKETS],
+            projects: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn set_invoked_via_shim() {
+    INVOKED_VIA_SHIM.store(true, Ordering::Relaxed);
 }
 
 #[inline]
@@ -51,26 +163,117 @@ fn stats_path() -> Option<PathBuf> {
     Some(cache_v1_dir_ref()?.join("stats.bin"))
 }
 
+fn pack_name_words(name: &str) -> [u64; 4] {
+    let mut raw = [0u8; 32];
+    let n = name.len().min(31);
+    raw[0] = n as u8;
+    raw[1..1 + n].copy_from_slice(&name.as_bytes()[..n]);
+    core::array::from_fn(|i| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()))
+}
+
+fn unpack_name_words(w: [u64; 4]) -> String {
+    let mut raw = [0u8; 32];
+    for (i, &v) in w.iter().enumerate() {
+        raw[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    let len = (raw[0] as usize).min(31);
+    if len == 0 {
+        return String::from("unknown");
+    }
+    String::from_utf8_lossy(&raw[1..1 + len]).into_owned()
+}
+
+fn decode_words(words: &[u64; STATS_WORDS]) -> StatsSnapshot {
+    let mut s = StatsSnapshot {
+        enabled: (words[1] & 0xff) != 0,
+        c: core::array::from_fn(|i| words[WORD_COUNTERS_BASE + i]),
+        explicit_runs: words[WORD_EXPLICIT_RUNS],
+        shim_runs: words[WORD_SHIM_RUNS],
+        overflow_runs: words[WORD_OVERFLOW_RUNS],
+        overflow_saved: words[WORD_OVERFLOW_SAVED],
+        buckets: core::array::from_fn(|b| {
+            (words[WORD_BUCKETS_BASE + b * 2], words[WORD_BUCKETS_BASE + b * 2 + 1])
+        }),
+        projects: Vec::new(),
+    };
+    for idx in 0..PROJ_SLOTS {
+        let base = WORD_PROJECTS_BASE + idx * 8;
+        let kh = words[base];
+        let runs = words[base + 1];
+        if kh >= 2 && runs > 0 {
+            s.projects.push(ProjectSlot {
+                key_hash: kh,
+                runs,
+                shim_runs: words[base + 2],
+                saved_bytes: words[base + 3],
+                name: unpack_name_words([
+                    words[base + 4],
+                    words[base + 5],
+                    words[base + 6],
+                    words[base + 7],
+                ]),
+            });
+        }
+    }
+    s
+}
+
 fn decode_stats_file(f: &File) -> StatsSnapshot {
     let mut b = [0u8; STATS_LEN];
     if read_exact_at_file(f, &mut b, 0).is_ok() && &b[0..8] == STATS_MAGIC {
-        let mut c = [0u64; NUM_COUNTERS];
-        for (i, slot) in c.iter_mut().enumerate() {
-            *slot = le_u64(&b, 16 + i * 8);
+        let words: [u64; STATS_WORDS] = core::array::from_fn(|i| le_u64(&b, i * 8));
+        return decode_words(&words);
+    }
+    let mut v3 = [0u8; LEGACY_V3_LEN];
+    if read_exact_at_file(f, &mut v3, 0).is_ok() && &v3[0..8] == LEGACY_V3_MAGIC {
+        let mut s = StatsSnapshot { enabled: v3[8] != 0, ..StatsSnapshot::default() };
+        for (i, slot) in s.c.iter_mut().enumerate() {
+            *slot = le_u64(&v3, 16 + i * 8);
         }
-        return StatsSnapshot { enabled: b[8] != 0, c };
+        return s;
     }
     StatsSnapshot::default()
 }
 
 fn encode_stats(cur: &StatsSnapshot) -> [u8; STATS_LEN] {
-    let mut b = [0u8; STATS_LEN];
-    b[0..8].copy_from_slice(STATS_MAGIC);
-    b[8] = u8::from(cur.enabled);
+    let mut words = [0u64; STATS_WORDS];
+    words[0] = u64::from_le_bytes(*STATS_MAGIC);
+    words[1] = u64::from(cur.enabled);
     for (i, &val) in cur.c.iter().enumerate() {
-        b[16 + i * 8..24 + i * 8].copy_from_slice(&val.to_le_bytes());
+        words[WORD_COUNTERS_BASE + i] = val;
     }
-    b
+    words[WORD_EXPLICIT_RUNS] = cur.explicit_runs;
+    words[WORD_SHIM_RUNS] = cur.shim_runs;
+    words[WORD_OVERFLOW_RUNS] = cur.overflow_runs;
+    words[WORD_OVERFLOW_SAVED] = cur.overflow_saved;
+    for (b, &(runs, saved)) in cur.buckets.iter().enumerate() {
+        words[WORD_BUCKETS_BASE + b * 2] = runs;
+        words[WORD_BUCKETS_BASE + b * 2 + 1] = saved;
+    }
+    for p in &cur.projects {
+        if p.key_hash < 2 || p.runs == 0 {
+            continue;
+        }
+        let start = (p.key_hash as usize) % PROJ_SLOTS;
+        for step in 0..PROJ_PROBES {
+            let slot = (start + step) % PROJ_SLOTS;
+            let base = WORD_PROJECTS_BASE + slot * 8;
+            if words[base] == 0 || words[base] == p.key_hash {
+                words[base] = p.key_hash;
+                words[base + 1] = words[base + 1].saturating_add(p.runs);
+                words[base + 2] = words[base + 2].saturating_add(p.shim_runs);
+                words[base + 3] = words[base + 3].saturating_add(p.saved_bytes);
+                let nw = pack_name_words(&p.name);
+                words[base + 4..base + 8].copy_from_slice(&nw);
+                break;
+            }
+        }
+    }
+    let mut out = [0u8; STATS_LEN];
+    for (i, &w) in words.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    out
 }
 
 #[inline(always)]
@@ -83,12 +286,14 @@ fn add_pending(idx: usize, val: u64) {
 
 #[inline]
 pub(crate) fn record_distilled_run(
+    bucket: StatsBucket,
     raw_bytes: u64,
     distilled_bytes: u64,
     passed: bool,
     wrapper_overhead_us: u64,
 ) {
     PENDING[IDX_RUNS_TOTAL].fetch_add(1, Ordering::Relaxed);
+    PENDING_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
     if passed {
         PENDING[IDX_RUNS_PASSED].fetch_add(1, Ordering::Relaxed);
     }
@@ -101,12 +306,19 @@ pub(crate) fn record_distilled_run(
     if wrapper_overhead_us != 0 {
         PENDING[IDX_WRAPPER_OVERHEAD_US].fetch_add(wrapper_overhead_us, Ordering::Relaxed);
     }
+    let b = bucket as usize;
+    PENDING_BUCKET_RUNS[b].fetch_add(1, Ordering::Relaxed);
+    let saved = raw_bytes.saturating_sub(distilled_bytes);
+    if saved != 0 {
+        PENDING_BUCKET_SAVED[b].fetch_add(saved, Ordering::Relaxed);
+    }
     HAS_PENDING.store(true, Ordering::Release);
 }
 
 #[inline]
 pub(crate) fn record_singleflight_follower(saved_ms: u64) {
     PENDING[IDX_SF_FOLLOWERS].fetch_add(1, Ordering::Relaxed);
+    PENDING_INVOCATIONS.fetch_add(1, Ordering::Relaxed);
     if saved_ms != 0 {
         PENDING[IDX_SF_SAVED_MS].fetch_add(saved_ms, Ordering::Relaxed);
     }
@@ -153,6 +365,74 @@ pub(crate) fn record_index_probe(stat_hits: u64, blob_reads: u64) {
     }
 }
 
+fn record_project_atomic(
+    words: &[AtomicU64],
+    key_hash: u64,
+    name: &str,
+    invocations: u64,
+    shim_invocations: u64,
+    saved_bytes: u64,
+) {
+    let start = (key_hash as usize) % PROJ_SLOTS;
+    for step in 0..PROJ_PROBES {
+        let slot = (start + step) % PROJ_SLOTS;
+        let base = WORD_PROJECTS_BASE + slot * 8;
+        let cur = words[base].load(Ordering::Acquire);
+        if cur == key_hash {
+            words[base + 1].fetch_add(invocations, Ordering::Relaxed);
+            if shim_invocations != 0 {
+                words[base + 2].fetch_add(shim_invocations, Ordering::Relaxed);
+            }
+            if saved_bytes != 0 {
+                words[base + 3].fetch_add(saved_bytes, Ordering::Relaxed);
+            }
+            return;
+        }
+        if cur == 0 {
+            match words[base].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    let nw = pack_name_words(name);
+                    for (j, &v) in nw.iter().enumerate() {
+                        words[base + 4 + j].store(v, Ordering::Relaxed);
+                    }
+                    words[base + 1].fetch_add(invocations, Ordering::Relaxed);
+                    if shim_invocations != 0 {
+                        words[base + 2].fetch_add(shim_invocations, Ordering::Relaxed);
+                    }
+                    if saved_bytes != 0 {
+                        words[base + 3].fetch_add(saved_bytes, Ordering::Relaxed);
+                    }
+                    words[base].store(key_hash, Ordering::Release);
+                    return;
+                }
+                Err(mut actual) => {
+                    for _ in 0..64 {
+                        if actual != 1 {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                        actual = words[base].load(Ordering::Acquire);
+                    }
+                    if actual == key_hash {
+                        words[base + 1].fetch_add(invocations, Ordering::Relaxed);
+                        if shim_invocations != 0 {
+                            words[base + 2].fetch_add(shim_invocations, Ordering::Relaxed);
+                        }
+                        if saved_bytes != 0 {
+                            words[base + 3].fetch_add(saved_bytes, Ordering::Relaxed);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    words[WORD_OVERFLOW_RUNS].fetch_add(invocations, Ordering::Relaxed);
+    if saved_bytes != 0 {
+        words[WORD_OVERFLOW_SAVED].fetch_add(saved_bytes, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn flush_pending_stats() {
     if !HAS_PENDING.swap(false, Ordering::AcqRel) {
         return;
@@ -164,20 +444,36 @@ pub(crate) fn flush_pending_stats() {
         deltas[i] = v;
         any |= v != 0;
     }
+    let invocations = PENDING_INVOCATIONS.swap(0, Ordering::Relaxed);
+    any |= invocations != 0;
+    let mut bucket_runs = [0u64; NUM_BUCKETS];
+    let mut bucket_saved = [0u64; NUM_BUCKETS];
+    for b in 0..NUM_BUCKETS {
+        bucket_runs[b] = PENDING_BUCKET_RUNS[b].swap(0, Ordering::Relaxed);
+        bucket_saved[b] = PENDING_BUCKET_SAVED[b].swap(0, Ordering::Relaxed);
+        any |= bucket_runs[b] != 0 || bucket_saved[b] != 0;
+    }
     if !any || env::var_os("ZTEST_NO_STATS").is_some() {
         return;
     }
     let Some(p) = stats_path() else { return };
     let Some((ro, meta)) = open_private_ro_meta(&p) else { return };
     let mut hdr = [0u8; 16];
-    if meta.len() < STATS_LEN as u64 || read_exact_at_file(&ro, &mut hdr, 0).is_err() || hdr[8] == 0
+    if meta.len() < LEGACY_V3_LEN as u64
+        || read_exact_at_file(&ro, &mut hdr, 0).is_err()
+        || hdr[8] == 0
     {
         return;
     }
-    let is_v3 = &hdr[0..8] == STATS_MAGIC;
+    let is_v4 = meta.len() >= STATS_LEN as u64 && &hdr[0..8] == STATS_MAGIC;
     drop(ro);
 
-    if is_v3
+    let via_shim = INVOKED_VIA_SHIM.load(Ordering::Relaxed);
+    let (exp_add, shim_add) = if via_shim { (0, invocations) } else { (invocations, 0) };
+    let proj_saved = deltas[IDX_RAW_BYTES].saturating_sub(deltas[IDX_DISTILLED_BYTES]);
+    let proj = if invocations != 0 { crate::cache::resolve_project_identity() } else { None };
+
+    if is_v4
         && cfg!(target_endian = "little")
         && let Ok(rw) = open_private_rw(&p, false)
         && is_local_mmap_safe_fs(&rw, &p)
@@ -187,8 +483,27 @@ pub(crate) fn flush_pending_stats() {
             if ok {
                 for (i, &d) in deltas.iter().enumerate() {
                     if d != 0 {
-                        words[2 + i].fetch_add(d, Ordering::Relaxed);
+                        words[WORD_COUNTERS_BASE + i].fetch_add(d, Ordering::Relaxed);
                     }
+                }
+                if exp_add != 0 {
+                    words[WORD_EXPLICIT_RUNS].fetch_add(exp_add, Ordering::Relaxed);
+                }
+                if shim_add != 0 {
+                    words[WORD_SHIM_RUNS].fetch_add(shim_add, Ordering::Relaxed);
+                }
+                for b in 0..NUM_BUCKETS {
+                    if bucket_runs[b] != 0 {
+                        words[WORD_BUCKETS_BASE + b * 2]
+                            .fetch_add(bucket_runs[b], Ordering::Relaxed);
+                    }
+                    if bucket_saved[b] != 0 {
+                        words[WORD_BUCKETS_BASE + b * 2 + 1]
+                            .fetch_add(bucket_saved[b], Ordering::Relaxed);
+                    }
+                }
+                if let Some((kh, ref pname)) = proj {
+                    record_project_atomic(words, kh, pname, invocations, shim_add, proj_saved);
                 }
             }
             ok
@@ -200,6 +515,30 @@ pub(crate) fn flush_pending_stats() {
     let _ = mutate_stats_locked(false, |s| {
         for (slot, &d) in s.c.iter_mut().zip(&deltas) {
             *slot = slot.saturating_add(d);
+        }
+        s.explicit_runs = s.explicit_runs.saturating_add(exp_add);
+        s.shim_runs = s.shim_runs.saturating_add(shim_add);
+        for b in 0..NUM_BUCKETS {
+            s.buckets[b].0 = s.buckets[b].0.saturating_add(bucket_runs[b]);
+            s.buckets[b].1 = s.buckets[b].1.saturating_add(bucket_saved[b]);
+        }
+        if let Some((kh, ref pname)) = proj {
+            if let Some(existing) = s.projects.iter_mut().find(|x| x.key_hash == kh) {
+                existing.runs = existing.runs.saturating_add(invocations);
+                existing.shim_runs = existing.shim_runs.saturating_add(shim_add);
+                existing.saved_bytes = existing.saved_bytes.saturating_add(proj_saved);
+            } else if s.projects.len() < PROJ_SLOTS {
+                s.projects.push(ProjectSlot {
+                    key_hash: kh,
+                    runs: invocations,
+                    shim_runs: shim_add,
+                    saved_bytes: proj_saved,
+                    name: pname.clone(),
+                });
+            } else {
+                s.overflow_runs = s.overflow_runs.saturating_add(invocations);
+                s.overflow_saved = s.overflow_saved.saturating_add(proj_saved);
+            }
         }
     });
 }
@@ -224,7 +563,7 @@ fn with_shared_stats_words<R>(
         if ptr == libc::MAP_FAILED || ptr.is_null() || !(ptr as usize).is_multiple_of(8) {
             return None;
         }
-        let res = f(core::slice::from_raw_parts(ptr.cast::<AtomicU64>(), STATS_LEN / 8));
+        let res = f(core::slice::from_raw_parts(ptr.cast::<AtomicU64>(), STATS_WORDS));
         let _ = libc::munmap(ptr, STATS_LEN);
         Some(res)
     }
@@ -265,7 +604,7 @@ fn with_shared_stats_words<R>(
         }
         let ptr = MapViewOfFile(hmap, access, 0, 0, STATS_LEN);
         let res = (!ptr.is_null() && (ptr as usize).is_multiple_of(8))
-            .then(|| f(core::slice::from_raw_parts(ptr.cast::<AtomicU64>(), STATS_LEN / 8)));
+            .then(|| f(core::slice::from_raw_parts(ptr.cast::<AtomicU64>(), STATS_WORDS)));
         if !ptr.is_null() {
             UnmapViewOfFile(ptr);
         }
@@ -284,9 +623,9 @@ fn load_stats() -> StatsSnapshot {
             // Plain volatile reads: a 64-bit atomic load on `i686` may be a `cmpxchg8b`, which writes
             // and would fault on this `PROT_READ` view.
             let read = |i: usize| unsafe { core::ptr::read_volatile(words[i].as_ptr()) };
-            (read(0) == u64::from_le_bytes(*STATS_MAGIC)).then(|| StatsSnapshot {
-                enabled: (read(1) & 0xff) != 0,
-                c: core::array::from_fn(|i| read(2 + i)),
+            (read(0) == u64::from_le_bytes(*STATS_MAGIC)).then(|| {
+                let raw_words: [u64; STATS_WORDS] = core::array::from_fn(read);
+                decode_words(&raw_words)
             })
         })
     {
@@ -338,7 +677,10 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             0
         }
         StatsCmd::Reset => {
-            if !mutate_stats_locked(true, |s| s.c = [0; NUM_COUNTERS]) {
+            if !mutate_stats_locked(true, |s| {
+                let en = s.enabled;
+                *s = StatsSnapshot { enabled: en, ..StatsSnapshot::default() };
+            }) {
                 let _ = writeln!(std::io::stderr(), "ztest stats: failed resetting stats.bin");
                 return 1;
             }
@@ -347,7 +689,17 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
         }
         StatsCmd::Show { json } => {
             use std::fmt::Write as _;
-            let s = load_stats();
+            let mut s = load_stats();
+            s.projects.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.name.cmp(&b.name)));
+            let mut active_buckets: Vec<(&'static str, u64, u64)> = s
+                .buckets
+                .iter()
+                .enumerate()
+                .filter(|(_, (runs, _))| *runs > 0)
+                .map(|(i, &(runs, saved))| (StatsBucket::ALL_LABELS[i], runs, saved))
+                .collect();
+            active_buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
             let c = &s.c;
             let saved_bytes = c[IDX_RAW_BYTES].saturating_sub(c[IDX_DISTILLED_BYTES]);
             let est_tokens_saved = saved_bytes / 4;
@@ -358,16 +710,63 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             };
             let avg_overhead_us =
                 c[IDX_WRAPPER_OVERHEAD_US].checked_div(c[IDX_RUNS_TOTAL]).unwrap_or(0);
-            let mut out = String::with_capacity(512);
+            let mut out = String::with_capacity(1024);
             if json {
                 let mut pct_s = String::with_capacity(8);
                 write_fixed_2dp(&mut pct_s, pct_hundredths);
+                let mut by_runner_json = String::from("[");
+                for (idx, (lbl, runs, saved)) in active_buckets.iter().enumerate() {
+                    if idx > 0 {
+                        by_runner_json.push(',');
+                    }
+                    let _ = write!(
+                        by_runner_json,
+                        "{{\"runner\":\"{}\",\"runs\":{runs},\"saved_bytes\":{saved},\"est_tokens_saved\":{}}}",
+                        json_escape(lbl),
+                        saved / 4
+                    );
+                }
+                by_runner_json.push(']');
+
+                let mut by_proj_json = String::from("[");
+                for (idx, p) in s.projects.iter().enumerate() {
+                    if idx > 0 {
+                        by_proj_json.push(',');
+                    }
+                    let exp = p.runs.saturating_sub(p.shim_runs);
+                    let _ = write!(
+                        by_proj_json,
+                        "{{\"project\":\"{}\",\"runs\":{},\"explicit_runs\":{exp},\"shim_runs\":{},\"saved_bytes\":{},\"est_tokens_saved\":{}}}",
+                        json_escape(&p.name),
+                        p.runs,
+                        p.shim_runs,
+                        p.saved_bytes,
+                        p.saved_bytes / 4
+                    );
+                }
+                if s.overflow_runs > 0 {
+                    if !s.projects.is_empty() {
+                        by_proj_json.push(',');
+                    }
+                    let _ = write!(
+                        by_proj_json,
+                        "{{\"project\":\"other\",\"runs\":{},\"explicit_runs\":{},\"shim_runs\":0,\"saved_bytes\":{},\"est_tokens_saved\":{}}}",
+                        s.overflow_runs,
+                        s.overflow_runs,
+                        s.overflow_saved,
+                        s.overflow_saved / 4
+                    );
+                }
+                by_proj_json.push(']');
+
                 let _ = writeln!(
                     out,
-                    "{{\"enabled\":{},\"runs\":{},\"passed\":{},\"raw_bytes\":{},\"distilled_bytes\":{},\"saved_bytes\":{},\"est_tokens_saved\":{},\"reduction_pct\":{pct_s},\"singleflight_coalesced\":{},\"singleflight_saved_ms\":{},\"orphan_reaps\":{},\"check_cache_hits\":{},\"check_units_run\":{},\"quick_runs\":{},\"quick_tests_skipped\":{},\"index_stat_hits\":{},\"index_blob_reads\":{},\"avg_wrapper_overhead_us\":{avg_overhead_us}}}",
+                    "{{\"enabled\":{},\"runs\":{},\"passed\":{},\"explicit_runs\":{},\"shim_runs\":{},\"raw_bytes\":{},\"distilled_bytes\":{},\"saved_bytes\":{},\"est_tokens_saved\":{},\"reduction_pct\":{pct_s},\"singleflight_coalesced\":{},\"singleflight_saved_ms\":{},\"orphan_reaps\":{},\"check_cache_hits\":{},\"check_units_run\":{},\"quick_runs\":{},\"quick_tests_skipped\":{},\"index_stat_hits\":{},\"index_blob_reads\":{},\"avg_wrapper_overhead_us\":{avg_overhead_us},\"by_runner\":{by_runner_json},\"by_project\":{by_proj_json}}}",
                     s.enabled,
                     c[IDX_RUNS_TOTAL],
                     c[IDX_RUNS_PASSED],
+                    s.explicit_runs,
+                    s.shim_runs,
                     c[IDX_RAW_BYTES],
                     c[IDX_DISTILLED_BYTES],
                     saved_bytes,
@@ -406,9 +805,11 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                 write_fixed_2dp(&mut sf_sec, c[IDX_SF_SAVED_MS] / 10);
                 let _ = writeln!(
                     out,
-                    "ztest local stats ({st})\n  distilled runs         : {} ({} green, avg {avg_overhead_us} us wrapper CPU)\n  output distilled       : {raw_mib} MiB -> {dist_mib} MiB ({pct_1dp}% saved, ~{} tokens)\n  singleflight coalesced : {} ({sf_sec}s duplicate runner time saved)\n  orphan groups reaped   : {}\n  check cache hits       : {} ({} uncached units executed)\n  quick selection        : {} run(s), {} unaffected test target(s) skipped\n  index metadata reuse   : {} zero-read stat hit(s), {} blob read(s)",
+                    "ztest local stats ({st})\n  distilled runs         : {} ({} green, avg {avg_overhead_us} us wrapper CPU)\n  invocation mode        : {} explicit ztest, {} automatic stand-in\n  output distilled       : {raw_mib} MiB -> {dist_mib} MiB ({pct_1dp}% saved, ~{} tokens)\n  singleflight coalesced : {} ({sf_sec}s duplicate runner time saved)\n  orphan groups reaped   : {}\n  check cache hits       : {} ({} uncached units executed)\n  quick selection        : {} run(s), {} unaffected test target(s) skipped\n  index metadata reuse   : {} zero-read stat hit(s), {} blob read(s)",
                     c[IDX_RUNS_TOTAL],
                     c[IDX_RUNS_PASSED],
+                    s.explicit_runs,
+                    s.shim_runs,
                     crate::distill::format_thousands(est_tokens_saved),
                     c[IDX_SF_FOLLOWERS],
                     c[IDX_ORPHAN_REAPS],
@@ -419,6 +820,44 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                     c[IDX_STAT_HITS],
                     c[IDX_BLOB_READS],
                 );
+                if !active_buckets.is_empty() {
+                    out.push_str("  by runner              : ");
+                    for (idx, (lbl, runs, saved)) in active_buckets.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(
+                            out,
+                            "{lbl} {runs} (~{} tok)",
+                            crate::distill::format_thousands(saved / 4)
+                        );
+                    }
+                    out.push('\n');
+                }
+                if !s.projects.is_empty() || s.overflow_runs > 0 {
+                    out.push_str("  by project             : ");
+                    for (idx, p) in s.projects.iter().enumerate() {
+                        if idx > 0 {
+                            out.push_str(", ");
+                        }
+                        let exp = p.runs.saturating_sub(p.shim_runs);
+                        let _ = write!(
+                            out,
+                            "{} {} ({} auto / {exp} explicit, ~{} tok)",
+                            p.name,
+                            p.runs,
+                            p.shim_runs,
+                            crate::distill::format_thousands(p.saved_bytes / 4)
+                        );
+                    }
+                    if s.overflow_runs > 0 {
+                        if !s.projects.is_empty() {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "other {}", s.overflow_runs);
+                    }
+                    out.push('\n');
+                }
             }
             let _ = std::io::stdout().write_all(out.as_bytes());
             0

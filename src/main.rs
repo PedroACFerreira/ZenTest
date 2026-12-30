@@ -96,6 +96,7 @@ fn main() -> ExitCode {
 
     let rest: Vec<OsString> = os_args.collect();
     let base_os = Path::new(&argv0).file_name().unwrap_or(argv0.as_os_str());
+    stats::set_invoked_via_shim();
     let code = dispatch_wrapped_tool(base_os, base, &rest, false);
     stats::flush_pending_stats();
     update::maybe_trigger_background_autoupdate();

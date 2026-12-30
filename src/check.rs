@@ -518,7 +518,13 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
         );
         let _ = io::stdout().lock().write_all(summary.as_bytes());
         crate::stats::record_check_activity(ctx.cached_clean as u64, 0);
-        crate::stats::record_distilled_run(3072, summary.len() as u64, true, elapsed_us);
+        crate::stats::record_distilled_run(
+            crate::stats::StatsBucket::CheckWarmHit,
+            3072,
+            summary.len() as u64,
+            true,
+            elapsed_us,
+        );
         return 0;
     }
 
