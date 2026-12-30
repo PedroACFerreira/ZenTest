@@ -177,7 +177,37 @@ pub(crate) fn stdin_is_piped_or_nonempty() -> bool {
         let f = ManuallyDrop::new(unsafe { File::from_raw_fd(libc::STDIN_FILENO) });
         f.metadata().is_ok_and(|m| {
             let ft = m.file_type();
-            ft.is_fifo() || ft.is_socket() || (ft.is_file() && m.len() > 0)
+            if ft.is_file() {
+                return m.len() > 0;
+            }
+            if !(ft.is_fifo() || ft.is_socket()) {
+                return false;
+            }
+            // Agent harnesses and CI runners routinely attach a closed empty pipe (`POLLHUP`, 0 bytes)
+            // to `stdin`; treat an already-EOF empty pipe like `/dev/null` so singleflight coalesces!
+            unsafe {
+                let mut pfd =
+                    libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+                let rc = libc::poll(&mut pfd, 1, 0);
+                if rc == 0 {
+                    true
+                } else if rc < 0 || (pfd.revents & libc::POLLNVAL) != 0 {
+                    false
+                } else if (pfd.revents & libc::POLLHUP) != 0 {
+                    #[cfg(not(target_os = "illumos"))]
+                    {
+                        let mut avail: libc::c_int = 0;
+                        libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut avail) == 0
+                            && avail > 0
+                    }
+                    #[cfg(target_os = "illumos")]
+                    {
+                        (pfd.revents & libc::POLLIN) != 0
+                    }
+                } else {
+                    true
+                }
+            }
         })
     };
     #[cfg(windows)]
@@ -186,12 +216,30 @@ pub(crate) fn stdin_is_piped_or_nonempty() -> bool {
         unsafe extern "system" {
             fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
             fn GetFileSizeEx(h: *mut core::ffi::c_void, sz: *mut i64) -> i32;
+            fn PeekNamedPipe(
+                h: *mut core::ffi::c_void,
+                buf: *mut core::ffi::c_void,
+                sz: u32,
+                read: *mut u32,
+                avail: *mut u32,
+                left: *mut u32,
+            ) -> i32;
         }
+        let h = GetStdHandle(-10i32 as u32);
         match win_std_handle_file_type(-10i32 as u32) {
-            3 => true,
+            3 => {
+                PeekNamedPipe(
+                    h,
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                ) != 0
+            }
             1 => {
                 let mut sz = 0i64;
-                GetFileSizeEx(GetStdHandle(-10i32 as u32), &mut sz) != 0 && sz > 0
+                GetFileSizeEx(h, &mut sz) != 0 && sz > 0
             }
             _ => false,
         }

@@ -67,6 +67,8 @@ impl TestScratchDir {
         c.env_remove("ZTEST_BYPASS");
         c.env_remove("ZTEST_SEEN_BINS");
         c.env_remove("ZTEST_NO_SINGLEFLIGHT");
+        c.env("ZTEST_CONFIG_DIR", self.root.join("ztest-config"));
+        c.env_remove("CI");
         c
     }
 }

@@ -38,7 +38,7 @@ fn swarm_128_heterogeneous_env_agents_coalesce_and_zero_lost_telemetry() {
          c=$(cat '{}')\n\
          echo $((c + 1)) > '{}'\n\
          rmdir '{}.lockdir'\n\
-         sleep 0.18\n\
+         sleep 0.28\n\
          echo 'running 3 tests'\n\
          echo 'test a ... ok'\n\
          echo 'test b ... ok'\n\
