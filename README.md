@@ -18,126 +18,81 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/bench-hero-dark.svg">
-    <img alt="ZenTest cuts passing test output by up to 99.9% (12,616 to 9 estimated tokens) and failing test output by up to 95.8% while keeping 100% of failures across our Rust, Python, Vitest, Go parallel subtest, and crash fixtures, running affected tests up to 2.5x faster and warm cross-worktree checks up to 62x faster." src="assets/brand/bench-hero-light.svg" width="760">
+    <img alt="ZenTest cuts passing test output by up to 99.9% and failing test output by up to 95.8% while keeping every failure across Rust, Python, TypeScript, and Go, running affected tests up to 2.5x faster and warm checks up to 62x faster." src="assets/brand/bench-hero-light.svg" width="760">
   </picture>
 </p>
 
-`ztest` runs your existing `pytest`, `cargo test`, `cargo nextest`, `vitest`, `jest`, or `go test` across Linux, macOS, Windows, and BSDs and prints a short result with the exact exit code. It ships as a `~1 MiB` Rust binary (`832 to 944 KiB` Windows `ARM64`/`x64`, `990 KiB` static Linux `ARM64`, `1,048 KiB` Linux `gnu`, `1,137 KiB` static Linux `musl`). In an interactive terminal or when JSON/JUnit output is requested, `ztest` hands straight off to your stock runner unchanged.
+`ztest` (ZenTest) wraps your existing `pytest`, `cargo test`, `cargo nextest`, `vitest`, `jest`, or `go test` on **Linux, macOS, Windows, and BSDs**. When everything passes, a thousand lines become one short line. When something breaks, you get the compiler error, assertion diff, panic, or crash log without the surrounding noise, and with the exact exit code. In a human terminal or when JSON or JUnit output is requested, `ztest` steps aside and runs your tool unchanged.
 
-- **Less to read, with the failures intact.** Output shrinks by up to `99.9%` on passing runs (`12,616` to `9` estimated tokens) and up to `95.8%` on failing runs, keeping every compiler error, assertion diff, panic, parallel Go subtest log, and crash tail in our test fixtures while saving up to `64 MiB` of raw output per run in `~/.cache/ztest/runs`.
-- **Shorter waits between edits.** `ztest quick` runs the tests your edit can reach ordered by historical co-failure (`436 ms` vs `1,110 ms` full `pytest`, up to `2.5x` faster on a 2,000-test repo). `ztest check` runs missed polyglot linters concurrently and skips `cargo clippy`, `ruff`, `ty`, `oxlint`, `tsc`, `sqruff`, and `go vet` runs that already passed on the same code and lockfile state across worktrees (warm hits under `1 ms` vs `29.3 ms` `ruff + ty`, up to `62x` faster with zero child processes).
-- **Built for multi-OS coding agents and massive swarms.** `ztest --audit-agents --fix` installs a short skill file for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor without editing `AGENTS.md` or touching `rg`, `find`, `cat`, or `git`. Identical concurrent bursts coalesce onto a single test run, while distinct worktree runs share a crash-safe concurrency slot pool (`ZTEST_MAX_CONCURRENT`) that right-sizes runner thread counts and records wait-free shared-memory telemetry (`stats.bin`).
+- **Short summaries, whole failures.** Passing runs shrink by up to 99.9% and failing runs by up to 95.8% while keeping every failure intact, including interleaved parallel Go subtests and unexpected crashes. The untouched output from each run is saved locally for 24 hours (`ztest log latest`) in case you ever want to read the raw lines.
+- **Faster edits and repeat checks.** `ztest quick` runs only the tests your edit can reach, starting with tests that have failed together before (up to 2.5x faster on a 2,000-test repo). `ztest check` runs your project's linters and typecheckers (`cargo clippy`, `ruff`, `ty`, `oxlint`, `tsc`, `sqruff`, `go vet`) in parallel and skips anything that already passed on the same files and lockfiles, even across separate Git worktrees (under 1 ms when warm).
+- **Ready for coding agents working in parallel.** Installing ZenTest adds skill guides for Claude Code, Codex, Cursor, Grok Build, Antigravity, OpenCode, Aider, and Raptor without editing `AGENTS.md` or touching `rg`, `find`, `cat`, or `git`. When multiple agents fire the exact same test or check at once, ZenTest runs it once and shares the result; when an agent times out and disconnects, ZenTest cleans up its child test processes automatically.
 
 ## Install
+
+On **Linux** or **macOS**:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash
 ```
 
-This installs `ztest` into `~/.local/bin` and wires agent skill files without wrapping any system runner. To also install loop-safe shims for `pytest`, `vitest`, `jest`, and `nextest` so headless agents benefit automatically:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash -s -- --auto
-```
-
-On Windows (`x86_64` or `ARM64`), run in PowerShell:
+On **Windows** (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.ps1 | iex
 ```
 
-Build from source or grab prebuilt archives for Linux (`x86_64` and `aarch64`, static `musl` and `gnu`), macOS 11+ (`arm64` and `x86_64`), Windows (`x86_64` and `aarch64`), and FreeBSD (`x86_64`) from [releases](https://github.com/PedroACFerreira/ZenTest/releases):
+The installer places the ~1 MB `ztest` binary in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), installs coding-agent skill guides, and keeps your install current as new [GitHub Releases](https://github.com/PedroACFerreira/ZenTest/releases) ship (verifying SHA-256 checksums before replacing anything). Pass `--auto` to `install.sh` (or run `ztest --audit-agents --fix --shims`) if you also want transparent stand-ins for `pytest`, `vitest`, `jest`, and `nextest` so agents use ZenTest automatically even when they forget `ztest` exists. Run `ztest update` anytime to update on demand, `ztest auto-update off` (or `--no-auto-update` / `-NoAutoUpdate`) to opt out of daily background checks, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Source builds work via Cargo (`Cargo.toml`, Rust 1.89+).
 
-```sh
-cargo install --locked --git https://github.com/PedroACFerreira/ZenTest zentest
-```
+## Everyday Commands
 
-## Quick tour
-
-```sh
-# Run affected tests first, rerun exact failures, or verify incremental lint and typechecks
-ztest quick
-ztest failed
-ztest check
-
-# Wrap any explicit test or build command, or inspect saved raw spillover output
-ztest run pytest
-ztest run go test ./...
-ztest log latest --lines 1:80
-
-# Check workspace wiring, inspect local telemetry, wire coding agents, or benchmark 100 MiB streams
-ztest --doctor
-ztest --stats
-ztest --audit-agents --fix
-ztest --bench
-```
-
-Re-running `install.sh` with `--uninstall` (or `install.ps1 -Uninstall` on Windows) removes `ztest` shims, restores any `.bak-pre-ztest` backup, and deletes installed skill files. Set `ZTEST_RAW=1` or `ZTEST_BYPASS=1` to bypass distillation for one command, or `ZTEST_TELEMETRY=0` to disable local `~/.cache/ztest/v1/stats.bin` counters.
-
-## Updates
-
-`ztest update` downloads the archive for this machine from GitHub Releases, checks it against `SHA256SUMS`, and swaps the `ztest` binary plus any copied runner shims with an atomic rename. `--check` only reports whether a newer release exists. `--force` installs even when the version string already matches.
-
-```sh
-ztest update --check
-ztest update
-ztest update --force
-ztest auto-update status
-ztest auto-update off
-ztest auto-update on
-```
-
-Background checks are on by default. A normal command may start one detached check at most every 24 hours, and that check does not block the command in front of it. `ZTEST_NO_AUTO_UPDATE=1` skips the check for the current process. `ztest auto-update off` records a lasting opt-out (`on` turns it back on, `status` prints the effective setting). The installers accept the same opt-out up front: `--no-auto-update` on `install.sh`, and `-NoAutoUpdate` on `install.ps1`.
+| What you want | Command |
+| :--- | :--- |
+| Run only tests affected by your current edits | `ztest quick` |
+| Re-run only the tests that failed last time | `ztest failed` |
+| Run changed lint and type checks across the repo | `ztest check` |
+| Wrap any specific test or build command | `ztest run pytest` or `ztest run cargo test` |
+| Inspect the untouched log from the last run | `ztest log latest` |
+| Check setup health, local savings, or updates | `ztest --doctor`, `ztest --stats`, or `ztest update` |
 
 ## Benchmarks
 
-| Workload | Baseline | `ztest` 0.1.0 | Gain |
-| :--- | :--- | ---: | ---: |
-| 1,000 passing `cargo test` lines | 50,464 B (~12,616 tok) | **38 B (~9 tok)** | **up to 99.9% fewer tokens** |
-| 500 `pytest` tests, 1 `AssertionError`, 47 warnings | 34,820 B (~8,705 tok) | **1,460 B (~365 tok)** | **up to 95.8% fewer tokens** |
-| Parallel `go test -v` (`=== PAUSE` / `=== CONT` fail) | `rtk` 1.4.0 (dropped error) | **412 B (kept `raft_test.go:89`)** | **100% fixture recall** |
-| CLI startup (`hyperfine -N`) & binary size vs `rtk` 1.4.0 | 0.83 ms / 13.8 MiB | **0.18 ms min (`musl`) / 0.81 to 1.11 MiB** | **up to 4.6x faster / 16x smaller** |
-| 100 MiB noisy ANSI stream (`ztest --bench`, `AVX-512BW`) | 6.29 MiB (`rtk` startup RSS) | **~20 ms (`5.0 GiB/s`) / ~2.2 MiB RSS** | **-49% instructions (923M to 471M), -50% cycles** |
-| `ztest run /usr/bin/true` wrapper overhead | n/a | **3.1 ms (0.35 ms user CPU)** | foreground wrapper cost |
-| 2-file edit on 2,000-test repo (`ztest quick` vs `pytest`) | 1,109.9 ms | **436.3 ms** | **up to 2.5x faster** |
-| Warm cross-worktree Python check (`ruff` + `ty`) | 29.3 ms | **< 1 ms** | **up to 62x faster** |
+| Task | Baseline | ZenTest | Result |
+| :--- | ---: | ---: | ---: |
+| 1,000 passing `cargo test` lines | 50.5 KB (~12,616 tokens) | **38 B (~9 tokens)** | **99.9% smaller** |
+| 500 `pytest` tests, 1 failure, 47 repeated warnings | 34.8 KB (~8,705 tokens) | **1.46 KB (~365 tokens)** | **95.8% smaller, 100% of failures kept** |
+| Parallel `go test -v` with paused subtest failure | `rtk` 1.4 (dropped error) | **412 B** | **Kept failing `raft_test.go:89` log** |
+| Two-file edit in a 2,000-test Python repo | 1,110 ms (`pytest`) | **436 ms (`ztest quick`)** | **2.5x faster** |
+| Repeat lint + typecheck across Git worktrees | 29.3 ms (`ruff` + `ty`) | **< 1 ms (`ztest check`)** | **62x faster** |
+| Wrapper startup and binary size vs `rtk` 1.4 | 0.83 ms / 13.8 MB | **0.18 ms / ~1 MB** | **4.6x faster startup, 13x smaller** |
 
-Measured on AMD Ryzen 9 9950X3D (Linux `x86_64`) with `hyperfine 2.0.0` and `/usr/bin/time -v`. Full methodology and per-scenario tables live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured on Fedora Linux (AMD Ryzen 9 9950X3D) against stock runners and `rtk` 1.4. Full methodology and numbers are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), or run `ztest --bench` on your own machine.
 
-## How it works
+## Good to Know
+
+- **Small, quiet test suites.** If your runner already prints ten lines, there is very little left to fold.
+- **One slow test.** ZenTest skips unrelated test files and trims noise, so it cannot speed up work inside a single slow test.
+- **Shared config edits.** Editing lockfiles, shared configs, root `conftest.py`, or a single-crate Rust project runs the full suite so nothing affected is missed.
+- **Dynamic imports.** `ztest quick` traces normal imports in source files, so plugins loaded dynamically by name at runtime can be missed. Always run your full suite in CI.
+- **Raw output anytime.** Set `ZTEST_RAW=1` to bypass ZenTest for a single command, or `ZTEST_TELEMETRY=0` to turn off local savings counters.
+
+## How It Works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
-    <img alt="ZenTest routes interactive TTYs and JSON callers straight to the stock runner, streams raw output into ~/.cache/ztest/runs while distilling failures via SIMD parsers, and shares authenticated cross-worktree import and check stamps in ~/.cache/ztest/v1." src="assets/brand/how-it-works-light.svg" width="760">
+    <img alt="ZenTest passes human terminals and JSON callers straight to the underlying runner, saves the untouched log in ~/.cache/ztest/runs while keeping failures, and shares clean check results across Git worktrees." src="assets/brand/how-it-works-light.svg" width="760">
   </picture>
 </p>
 
-1. **Direct handoff for humans and JSON callers.** Interactive terminals and machine flags (`--json`, `--junit-xml`, `--message-format=json`, `-json`) `exec` straight into your stock tool with zero bytes altered.
-2. **SIMD streaming distiller plus spillover log.** Raw pipe bytes write untouched to `~/.cache/ztest/runs/<id>.log` (`0600`, up to `64 MiB` per run, 24h expiry) while per-language state machines fold passing noise and keep compiler diagnostics, diffs, panics, Go parallel subtest buffers, and crash tails (up to `4 MiB` inline).
-3. **Cross-worktree authenticated cache.** Static reverse-import graphs (`ZTESTIDX`), co-failure history (`ZTCOFAIL`), and lockfile-aware check stamps (`ZTESTCHK`) live in `~/.cache/ztest/v1` keyed by `git-common-dir` and protected by a per-user MAC key, never touching `/tmp` or `.git/`.
-4. **Headless process guard.** Identical concurrent agent runs coalesce onto one execution (`ZTESTFLT`), and abandoned agent pipes reap their child process group cleanly via `pidfd`, `kqueue`, `SIGCHLD`, or Windows Job Objects.
+ZenTest checks first whether a human terminal or a machine-readable flag (`--json`, `--junit-xml`) is calling; if so, it hands straight off to your installed runner untouched. Otherwise it saves the runner's raw output in your user cache (`~/.cache/ztest` on Unix, `%LOCALAPPDATA%\ztest` on Windows, up to 64 MB per run for 24 hours) while language-aware parsers collapse passing progress lines and keep errors, assertion diffs, panics, and crash tails. Import maps, past failure history, and clean check results live in the same private user cache rather than inside your repository, so linked Git worktrees share warm results right away. Design details are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and on the [project site](https://pedroacferreira.github.io/ZenTest/).
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for binary formats and safety invariants.
+## Companion Tools
 
-## When ztest won't help
+- **[ZenGrep (`zrg`)](https://github.com/PedroACFerreira/ZenGrep)**: A drop-in `ripgrep` that remembers your repo (~1 ms repeat searches).
+- **[ZenFind (`zf` / `zfd`)](https://github.com/PedroACFerreira/ZenFind)**: Instant whole-disk file search and `fd`-compatible lookup.
+- **[ZenGit (`zgit`)](https://github.com/PedroACFerreira/ZenGit)**: A drop-in `git` wrapper for millisecond commit history search (`git log -S` and `-G`).
 
-- **Small, quiet test suites.** If your runner already prints ten lines, there is very little output to fold.
-- **One slow monolithic test.** `ztest` skips unrelated test files and folds output; it cannot speed up code inside a single slow test.
-- **Edits that reach everything.** Changes to shared configs, lockfiles, root `conftest.py`, or single-crate Rust workspaces run the full suite.
-- **Dynamic imports and reflection.** `ztest quick` traces static imports, so runtime plugin loading can be missed; always run the full suite in CI.
-- **Machine-readable reporters and oversized logs.** `--json` and `--junit-xml` runs pass through untouched, and saved spillover logs cap at `64 MiB` per run for 24 hours.
+## Credits and License
 
-## Companion tools
-
-ZenTest is part of a small family of drop-in Rust CLI accelerators with external caches and strict caller safety:
-
-- **[ZenGrep (`zrg`)](https://github.com/PedroACFerreira/ZenGrep)**: drop-in `rg` accelerator with an automatic trigram cache (`1 ms` warm symbol searches).
-- **[ZenFind (`zf` / `zfd`)](https://github.com/PedroACFerreira/ZenFind)**: sub-millisecond file discovery and `fd`-compatible search.
-- **[ZenGit (`zgit`)](https://github.com/PedroACFerreira/ZenGit)**: drop-in `git` accelerator for millisecond history search (`git log -S` and `-G`) with stock `git` output parity.
-
-## Credits and license
-
-ZenTest delegates test execution, linting, and typechecking to your installed toolchain (`cargo`, `nextest`, `pytest`, `ruff`, `ty`, `vitest`, `jest`, `oxlint`, `sqruff`, and `go`).
-
-ZenTest is copyright (c) 2026 Pedro Ferreira and is dual-licensed under the [MIT license](LICENSE-MIT) or [The Unlicense](UNLICENSE), at your option (see [COPYING](COPYING)).
+ZenTest runs your installed test runners, linters, and typecheckers (`cargo`, `nextest`, `pytest`, `ruff`, `ty`, `vitest`, `jest`, `oxlint`, `sqruff`, and `go`). Copyright (c) 2026 Pedro Ferreira, dual-licensed under the [MIT license](LICENSE-MIT) or [The Unlicense](UNLICENSE), at your option (see [COPYING](COPYING)).

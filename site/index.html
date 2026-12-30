@@ -614,17 +614,17 @@
       <div class="wrap">
         <div class="eyebrow">
           <span class="dot" aria-hidden="true"></span>
-          <span>ztest 0.1.0 . ~1 MiB single Rust binary . Linux, macOS, Windows, BSD</span>
+          <span>ztest 0.1.0 for Linux, macOS, Windows, and BSD</span>
         </div>
         <h1>Keep the failures. <span class="accent-text">Fold everything that passed.</span></h1>
         <p class="lede">
-          <code>ztest</code> wraps your existing <code>pytest</code>, <code>cargo test</code>, <code>nextest</code>, <code>vitest</code>, <code>jest</code>, or <code>go test</code>. Coding agents get the exact compiler error, assertion diff, or crash without burning context on a thousand passing lines, and interactive terminals keep their stock output unchanged.
+          <code>ztest</code> wraps your existing <code>pytest</code>, <code>cargo test</code>, <code>nextest</code>, <code>vitest</code>, <code>jest</code>, or <code>go test</code>. Coding agents get the compiler error, assertion diff, or crash without burning context on a thousand passing lines, and human terminals keep their normal output unchanged.
         </p>
 
         <div class="install-card" aria-label="Installation commands">
           <div class="install-tabs" role="tablist" aria-label="Operating system">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-install="safe">Linux &amp; macOS</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="auto">Auto-wire agent shims</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="auto">With agent stand-ins</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="win">Windows PowerShell</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-install="cargo">Cargo</button>
           </div>
@@ -633,10 +633,7 @@
             <button type="button" class="copy-btn" id="copyBtn">Copy</button>
           </div>
           <p class="install-note" id="installNote">
-            Installs <code>ztest</code> to <code>~/.local/bin</code> and wires agent skill guides without wrapping system binaries.
-          </p>
-          <p class="install-note">
-            <code>ztest update</code> checks the GitHub Release archive against <code>SHA256SUMS</code>, then atomically swaps the binary and copied shims. <code>ztest update --check</code> only reports. <code>--force</code> swaps even when the version already matches. Background checks run at most once every 24 hours and do not block the command. Opt out with <code>ZTEST_NO_AUTO_UPDATE=1</code>, <code>ztest auto-update off</code>, <code>--no-auto-update</code>, or <code>-NoAutoUpdate</code>.
+            Installs <code>ztest</code> (~1 MB) to <code>~/.local/bin</code>, sets up coding-agent skill guides, and keeps itself updated from GitHub Releases (opt out anytime with <code>ztest auto-update off</code>).
           </p>
         </div>
 
@@ -751,12 +748,12 @@
             <div class="cmd-head">
               <code class="cmd-pill">ztest quick</code>
               <span class="q-wrap">
-                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain singleflight">?</button>
-                <span class="q-pop" role="tooltip"><strong>Singleflight coalescing</strong>When multiple agents fire the exact same test or check command at once on an unchanged tree, one run executes and shares its result cleanly.</span>
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain shared runs">?</button>
+                <span class="q-pop" role="tooltip"><strong>Shared duplicate runs</strong>When multiple agents fire the same test or check at once on unchanged code, ZenTest runs it once and shares the result.</span>
               </span>
             </div>
             <h3>Run only what your edit can reach</h3>
-            <p>Walks reverse static imports across Rust workspaces, Python packages (including <code>.pyi</code> stubs and <code>conftest.py</code>), TypeScript/JS modules, and Go packages, running historically coupled failures first.</p>
+            <p>Traces imports across Rust workspaces, Python packages, TypeScript/JS modules, and Go packages, running tests that have failed together first.</p>
           </div>
 
           <div class="cmd-card">
@@ -768,31 +765,31 @@
               </span>
             </div>
             <h3>Instant rerun of the last broken tests</h3>
-            <p>Remembers the exact failing test node IDs per worktree and dispatches a targeted rerun (<code>pytest node::id</code>, <code>cargo test name</code>, <code>vitest -t</code>, or <code>go test -run ^Test$</code>).</p>
+            <p>Remembers the failing tests in each checkout folder and re-runs just those tests right away.</p>
           </div>
 
           <div class="cmd-card">
             <div class="cmd-head">
               <code class="cmd-pill">ztest check</code>
               <span class="q-wrap">
-                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain orphan reaping">?</button>
-                <span class="q-pop" role="tooltip"><strong>Orphan process-group guard</strong>If a timed-out agent closes its output pipe mid-run, ztest terminates the child process group cleanly so runaway compilers do not pile up.</span>
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain automatic cleanup">?</button>
+                <span class="q-pop" role="tooltip"><strong>Automatic process cleanup</strong>If a timed-out agent disconnects mid-run, ZenTest stops its child test processes cleanly so stuck compilers do not pile up.</span>
               </span>
             </div>
-            <h3>Lockfile-aware cross-worktree gate</h3>
-            <p>Runs <code>cargo clippy</code>, <code>ruff</code> + <code>ty</code>, <code>oxlint</code>, <code>sqruff</code>, and <code>go vet</code> only on packages or files whose source closure, config, or lockfile changed, sharing clean stamps across linked worktrees.</p>
+            <h3>Skip checks that already passed</h3>
+            <p>Runs <code>cargo clippy</code>, <code>ruff</code>, <code>ty</code>, <code>oxlint</code>, <code>sqruff</code>, and <code>go vet</code> in parallel and skips anything whose source files, config, and lockfile already passed in any worktree.</p>
           </div>
 
           <div class="cmd-card">
             <div class="cmd-head">
               <code class="cmd-pill">ztest log latest</code>
               <span class="q-wrap">
-                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain raw log">?</button>
-                <span class="q-pop" role="tooltip"><strong>Raw spillover log</strong>The runner's untouched byte stream saved in ~/.cache/ztest/runs (0600 permissions), up to 64 MiB per run within a 512 MiB 24-hour ring budget.</span>
+                <button type="button" class="q-btn" aria-expanded="false" aria-label="Explain saved full log">?</button>
+                <span class="q-pop" role="tooltip"><strong>Saved full log</strong>The runner's untouched output saved privately in ~/.cache/ztest/runs, up to 64 MB per run for 24 hours.</span>
               </span>
             </div>
-            <h3>Zero dead ends when debugging</h3>
-            <p>Every failing summary prints a short log ID. Slice specific line ranges (<code>--lines 120:180</code>) or regex-filter (<code>--grep AssertionError</code>) without re-running a slow test suite.</p>
+            <h3>Read the raw output anytime</h3>
+            <p>Every failing summary prints a short log ID so you can inspect any line range or search the untouched output without re-running a slow suite.</p>
           </div>
         </div>
       </div>
@@ -801,9 +798,9 @@
     <section class="block" id="benchmarks">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Measured benchmarks and architecture</h2>
+          <h2>Benchmarks and how it works</h2>
           <p class="sec-sub">
-            Benchmarked on AMD Ryzen 9 9950X3D (Linux <code>x86_64</code>) with <code>hyperfine 2.0.0</code> and <code>/usr/bin/time -v</code> against stock runners and <code>rtk 1.4.0</code>.
+            Measured on Fedora Linux (AMD Ryzen 9 9950X3D) against stock runners and <code>rtk 1.4</code>.
           </p>
         </div>
 
@@ -818,60 +815,48 @@
           <table>
             <thead>
               <tr>
-                <th>Workload</th>
-                <th class="num">Stock / rtk 1.4.0</th>
-                <th class="num">ztest 0.1.0</th>
-                <th class="num">Measured gain</th>
+                <th>Task</th>
+                <th class="num">Baseline</th>
+                <th class="num">ZenTest</th>
+                <th class="num">Result</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>1,000 passing <code>cargo test</code> lines</td>
-                <td class="num">50,464 B (~12,616 tok)</td>
-                <td class="num"><strong>38 B (~9 tok)</strong></td>
-                <td class="num gain-cell">up to 99.9% fewer tokens</td>
+                <td class="num">50.5 KB (~12,616 tokens)</td>
+                <td class="num"><strong>38 B (~9 tokens)</strong></td>
+                <td class="num gain-cell">99.9% smaller</td>
               </tr>
               <tr>
                 <td>500 <code>pytest</code> tests, 1 failure, 47 warnings</td>
-                <td class="num">34,820 B (~8,705 tok)</td>
-                <td class="num"><strong>1,460 B (~365 tok)</strong></td>
-                <td class="num gain-cell">up to 95.8% fewer tokens</td>
+                <td class="num">34.8 KB (~8,705 tokens)</td>
+                <td class="num"><strong>1.46 KB (~365 tokens)</strong></td>
+                <td class="num gain-cell">95.8% smaller, 100% of failures kept</td>
               </tr>
               <tr>
-                <td>Parallel <code>go test -v</code> (<code>=== PAUSE</code> / <code>=== CONT</code> fail)</td>
-                <td class="num">rtk 1.4.0 dropped error</td>
-                <td class="num"><strong>412 B (kept raft_test.go:89)</strong></td>
-                <td class="num gain-cell">100% fixture recall</td>
+                <td>Parallel <code>go test -v</code> with paused subtest failure</td>
+                <td class="num">rtk 1.4 dropped error</td>
+                <td class="num"><strong>412 B</strong></td>
+                <td class="num gain-cell">Kept failing raft_test.go:89 log</td>
               </tr>
               <tr>
-                <td>CLI startup min &amp; binary size vs <code>rtk 1.4.0</code></td>
-                <td class="num">0.83 ms / 13.8 MiB</td>
-                <td class="num"><strong>0.18 ms (musl) / 0.81 to 1.11 MiB</strong></td>
-                <td class="num gain-cell">up to 4.6x faster / 16x smaller</td>
+                <td>Two-file edit on a 2,000-test Python repo</td>
+                <td class="num">1,110 ms (<code>pytest</code>)</td>
+                <td class="num"><strong>436 ms (<code>ztest quick</code>)</strong></td>
+                <td class="num gain-cell">2.5x faster</td>
               </tr>
               <tr>
-                <td>100 MiB noisy ANSI stream (<code>ztest --bench</code>, <code>AVX-512BW</code>)</td>
-                <td class="num">6.29 MiB (rtk startup RSS)</td>
-                <td class="num"><strong>~20 ms (5.0 GiB/s) / ~2.2 MiB RSS</strong></td>
-                <td class="num gain-cell">-49% instructions (923M to 471M), -50% cycles</td>
+                <td>Repeat Python check across Git worktrees</td>
+                <td class="num">29.3 ms (<code>ruff</code> + <code>ty</code>)</td>
+                <td class="num"><strong>&lt; 1 ms (<code>ztest check</code>)</strong></td>
+                <td class="num gain-cell">62x faster</td>
               </tr>
               <tr>
-                <td><code>ztest run /usr/bin/true</code> wrapper overhead</td>
-                <td class="num">stock <code>/usr/bin/true</code></td>
-                <td class="num"><strong>3.1 ms (0.35 ms user CPU)</strong></td>
-                <td class="num gain-cell">foreground wrapper cost</td>
-              </tr>
-              <tr>
-                <td>2-file leaf edit on 2,000-test repo (<code>ztest quick</code>)</td>
-                <td class="num">1,109.9 ms (pytest -q)</td>
-                <td class="num"><strong>436.3 ms</strong></td>
-                <td class="num gain-cell">up to 2.5x faster</td>
-              </tr>
-              <tr>
-                <td>Warm cross-worktree Python check (<code>ruff</code> + <code>ty</code>)</td>
-                <td class="num">29.3 ms</td>
-                <td class="num"><strong>&lt; 1 ms</strong></td>
-                <td class="num gain-cell">up to 62x faster</td>
+                <td>Startup speed and binary size vs <code>rtk 1.4</code></td>
+                <td class="num">0.83 ms / 13.8 MB</td>
+                <td class="num"><strong>0.18 ms / ~1 MB</strong></td>
+                <td class="num gain-cell">4.6x faster startup, 13x smaller</td>
               </tr>
             </tbody>
           </table>
@@ -880,26 +865,26 @@
         <div class="figure-box" style="margin-top: 18px; margin-bottom: 0;">
           <picture>
             <source id="howPicDark" media="(prefers-color-scheme: dark)" srcset="assets/brand/how-it-works-dark.svg">
-            <img id="howPicImg" src="assets/brand/how-it-works-light.svg" width="760" height="252" alt="ZenTest streaming architecture: raw spillover to ~/.cache/ztest/runs, SIMD failure distillation, and cross-worktree cache stamps.">
+            <img id="howPicImg" src="assets/brand/how-it-works-light.svg" width="760" height="252" alt="ZenTest saves untouched runner logs in ~/.cache/ztest/runs, folds passing noise while keeping failures, and shares clean check results across Git worktrees.">
           </picture>
         </div>
 
         <div class="glossary-grid" aria-label="Plain-English key concepts">
           <div class="gloss-item">
-            <strong>Shim</strong>
-            <span>A tiny loop-safe stand-in with the same name as your test runner. Uninstalling restores any previous binary.</span>
+            <strong>Stand-in wrapper</strong>
+            <span>An optional loop-safe shortcut with the same name as your test runner. Uninstalling puts everything back.</span>
           </div>
           <div class="gloss-item">
-            <strong>Peak wrapper memory</strong>
-            <span>The most RAM ztest itself used on a 100 MiB log: about 2.2 MiB. Your test runner's RAM is separate.</span>
+            <strong>Wrapper memory</strong>
+            <span>ZenTest itself uses under 3 MB of memory even on a 100 MB test log. Your test runner's memory is separate.</span>
           </div>
           <div class="gloss-item">
-            <strong>Interactive handoff</strong>
-            <span>In a human terminal or with <code>--json</code> / <code>--junit-xml</code>, ztest execs straight into the real tool untouched.</span>
+            <strong>Human terminal handoff</strong>
+            <span>In an interactive terminal or with <code>--json</code> / <code>--junit-xml</code>, ZenTest hands straight off to your tool untouched.</span>
           </div>
           <div class="gloss-item">
-            <strong>Private cache</strong>
-            <span>All state lives in <code>~/.cache/ztest</code> (0700 mode, MAC-authenticated). Zero writes to <code>/tmp</code> or <code>.git/</code>.</span>
+            <strong>Private user cache</strong>
+            <span>All logs and check results stay in <code>~/.cache/ztest</code>, outside your repository and never in <code>/tmp</code>.</span>
           </div>
         </div>
       </div>
@@ -915,14 +900,14 @@
               <li><strong>One slow monolithic test.</strong> <code>ztest</code> skips unrelated test files and folds noise; it cannot speed up code inside a slow test.</li>
               <li><strong>Edits that touch everything.</strong> Modifying shared config, lockfiles, root <code>conftest.py</code>, or single-crate Rust workspaces runs the full suite.</li>
               <li><strong>Dynamic imports.</strong> <code>ztest quick</code> reads static imports, so runtime plugin imports can be missed. Always run your full suite in CI.</li>
-              <li><strong>Machine reporters &amp; giant logs.</strong> JSON and JUnit runs pass through unchanged, and saved raw logs cap at 64 MiB per run for 24 hours.</li>
+              <li><strong>Machine reporters &amp; giant logs.</strong> JSON and JUnit runs pass through unchanged, and saved raw logs cap at 64 MB per run for 24 hours.</li>
             </ul>
           </div>
 
           <div class="info-panel">
             <h3>Works with the coding agent you already use</h3>
             <p style="font-size: 0.91rem; color: var(--muted);">
-              <code>ztest --audit-agents --fix</code> installs a concise skill file for every supported agent without editing your <code>AGENTS.md</code>, <code>CLAUDE.md</code>, or shell rc files, and never intercepts <code>rg</code>, <code>find</code>, <code>cat</code>, or <code>git</code>.
+              <code>ztest --audit-agents --fix</code> sets up a short skill guide for your coding agents without editing your <code>AGENTS.md</code>, <code>CLAUDE.md</code>, or shell startup files, and never touches <code>rg</code>, <code>find</code>, <code>cat</code>, or <code>git</code>.
             </p>
             <div class="agent-tags" aria-label="Supported coding agents">
               <span class="agent-tag">Claude Code</span>
@@ -935,7 +920,7 @@
               <span class="agent-tag">Raptor</span>
             </div>
             <p style="font-size: 0.89rem; color: var(--muted);">
-              Passing <code>--shims</code> links loop-safe stand-ins for <code>pytest</code>, <code>vitest</code>, <code>jest</code>, and <code>nextest</code> (<code>--cargo-shim</code> opts <code>cargo</code> in separately) so headless agents benefit automatically even when they forget to type <code>ztest</code>.
+              Passing <code>--shims</code> links stand-ins for <code>pytest</code>, <code>vitest</code>, <code>jest</code>, and <code>nextest</code> (<code>--cargo-shim</code> opts <code>cargo</code> in separately) so coding agents use ZenTest automatically even when they forget to type <code>ztest</code>.
             </p>
           </div>
         </div>
@@ -946,20 +931,20 @@
       <div class="wrap">
         <div class="sec-head">
           <h2>Companion tools in the Zen suite</h2>
-          <p class="sec-sub">Small, single-binary Rust accelerators with external caches and strict caller safety.</p>
+          <p class="sec-sub">Small, single-binary tools that stay out of your repository and hand off cleanly in interactive terminals.</p>
         </div>
         <div class="companions-grid">
           <a class="comp-card" href="https://github.com/PedroACFerreira/ZenGrep">
             <strong>ZenGrep (zrg)</strong>
-            <span>Drop-in ripgrep accelerator with an automatic trigram cache for 1 ms warm symbol searches.</span>
+            <span>A drop-in ripgrep that remembers your repo (~1 ms repeat searches).</span>
           </a>
           <a class="comp-card" href="https://github.com/PedroACFerreira/ZenFind">
             <strong>ZenFind (zf / zfd)</strong>
-            <span>Sub-millisecond file discovery, duplicate detection, and fd-compatible workspace search.</span>
+            <span>Instant whole-disk file search and fd-compatible workspace lookup.</span>
           </a>
           <a class="comp-card" href="https://github.com/PedroACFerreira/ZenGit">
             <strong>ZenGit (zgit)</strong>
-            <span>Drop-in git accelerator for millisecond git log -S and -G searches with stock git output parity.</span>
+            <span>A drop-in git wrapper for millisecond commit history search (git log -S and -G).</span>
           </a>
         </div>
       </div>
@@ -969,7 +954,7 @@
   <footer>
     <div class="wrap foot-inner">
       <span>ZenTest is copyright (c) 2026 Pedro Ferreira. Dual-licensed under MIT or The Unlicense.</span>
-      <span><a href="https://github.com/PedroACFerreira/ZenTest">Source &amp; Releases</a> . Zero tracking; opt-out background updates.</span>
+      <span><a href="https://github.com/PedroACFerreira/ZenTest">Source &amp; Releases</a> (zero tracking, optional background updates)</span>
     </div>
   </footer>
 
@@ -1005,19 +990,19 @@
       var installs = {
         safe: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash",
-          note: "Installs ztest to ~/.local/bin and wires agent skill guides without wrapping system binaries."
+          note: "Installs ztest (~1 MB) to ~/.local/bin, sets up coding-agent skill guides, and keeps itself updated from GitHub Releases (opt out anytime with ztest auto-update off)."
         },
         auto: {
           cmd: "curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.sh | bash -s -- --auto",
-          note: "Also links loop-safe shims for pytest, vitest, jest, and nextest so headless agents benefit automatically."
+          note: "Also links stand-ins for pytest, vitest, jest, and nextest so coding agents use ZenTest automatically."
         },
         win: {
           cmd: "irm https://raw.githubusercontent.com/PedroACFerreira/ZenTest/main/scripts/install.ps1 | iex",
-          note: "Installs ztest.exe into %USERPROFILE%\\.local\\bin and wires user PATH cleanly on x86_64 and ARM64."
+          note: "Installs ztest.exe into %USERPROFILE%\\.local\\bin, adds it to your user PATH, and sets up agent skill guides."
         },
         cargo: {
           cmd: "cargo install --locked --git https://github.com/PedroACFerreira/ZenTest zentest",
-          note: "Builds from source with Rust 1.89+ (single Unix libc crate, zero dependencies on Windows)."
+          note: "Builds from source with Rust 1.89+ across Linux, macOS, Windows, and BSDs."
         }
       };
       var installCmd = document.getElementById("installCmd");
