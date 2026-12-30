@@ -45,7 +45,7 @@ concurrency:
 
 jobs:
   verify-linux-and-portability:
-    name: fmt, 9-target clippy, static musl, & parity suite
+    name: fmt, 11-target clippy, static musl, & parity suite
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -64,13 +64,15 @@ jobs:
             aarch64-apple-darwin,
             x86_64-pc-windows-msvc,
             aarch64-pc-windows-msvc,
+            x86_64-unknown-freebsd,
+            x86_64-unknown-netbsd,
             i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Check Clippy across all 9 OS and architecture targets
+      - name: Check Clippy across all 11 OS and architecture targets
         run: |
           for tgt in \
             x86_64-unknown-linux-gnu \
@@ -81,11 +83,12 @@ jobs:
             aarch64-apple-darwin \
             x86_64-pc-windows-msvc \
             aarch64-pc-windows-msvc \
+            x86_64-unknown-freebsd \
+            x86_64-unknown-netbsd \
             i686-unknown-linux-gnu
           do
-            cargo clippy --locked --target "$tgt" -- -D warnings
+            cargo clippy --locked --all-targets --target "$tgt" -- -D warnings
           done
-          cargo clippy --locked --all-targets -- -D warnings
       - name: Build static musl & gnu release binaries and verify zero dynamic deps
         run: |
           export TMPDIR="${RUNNER_TEMP:-$HOME/.cache/ztest-ci}"
@@ -106,3 +109,29 @@ jobs:
           mkdir -p "$TMPDIR"
           cargo test --locked --release
           ./target/release/ztest --bench
+
+  verify-native-macos-and-windows:
+    name: native-runtime-${{ matrix.os }}
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run native OS test suite, doctor, and SIMD benchmark
+        shell: bash
+        run: |
+          export TMPDIR="${RUNNER_TEMP:-$HOME/.cache/ztest-ci}"
+          mkdir -p "$TMPDIR"
+          cargo test --locked --release
+          EXT=""
+          [ "${{ runner.os }}" = "Windows" ] && EXT=".exe"
+          "./target/release/ztest${EXT}" --doctor
+          "./target/release/ztest${EXT}" --bench --mib 32

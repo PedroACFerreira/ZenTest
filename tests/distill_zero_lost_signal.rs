@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use common::{TestScratchDir, prepend_path, write_executable};

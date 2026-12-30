@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use common::{
@@ -139,12 +140,8 @@ fn chained_shims_break_recursion_and_stock_shebang_scripts_never_misclassify() {
         "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--inner\" ]; then\n  echo '=== 3 passed in 0.01s ==='\n  exit 0\nfi\npytest --inner >/dev/null\necho '=== 9 passed in 0.02s ==='\n",
     );
 
-    let kache_path = format!(
-        "{}:{}:{}",
-        d1.display(),
-        d_kache.display(),
-        prepend_path(&d_nested_real)
-    );
+    let kache_path =
+        format!("{}:{}:{}", d1.display(), d_kache.display(), prepend_path(&d_nested_real));
     let out_nested = Command::new(d1.join("pytest"))
         .env("PATH", &kache_path)
         .env("ZTEST_CACHE_DIR", &sc.cache_dir)

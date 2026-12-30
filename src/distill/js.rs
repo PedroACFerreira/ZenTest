@@ -22,7 +22,7 @@ impl LanguageParser for JsParser {
             return;
         }
 
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             if self.in_failure_block && !self.in_jest_summary_replay {
                 acc.push_diag(line);
@@ -30,8 +30,6 @@ impl LanguageParser for JsParser {
             return;
         }
 
-        // Jest replays all failures a second time after `Summary of all failing tests`; skip
-        // duplicating diagnostics if we already captured them inline!
         if trimmed == "Summary of all failing tests" && acc.has_diag() {
             acc.flush_stack();
             self.in_failure_block = false;
@@ -40,8 +38,8 @@ impl LanguageParser for JsParser {
             return;
         }
 
-        // First-byte dispatch for summary/progress/failure banners (`Opus A10`)
-        match trimmed.as_bytes()[0] {
+        let b0 = trimmed.as_bytes()[0];
+        match b0 {
             b'T' => {
                 if parse_vitest_or_jest_summary(trimmed, acc) {
                     self.in_failure_block = false;
@@ -117,57 +115,59 @@ impl LanguageParser for JsParser {
             _ => {}
         }
 
-        // Unicode status prefixes (`✓`, `√`, `❯`, `⎯⎯⎯`, `●`, `×`, `✕`)
-        if trimmed.starts_with("✓ ") || trimmed.starts_with("√ ") {
-            self.in_failure_block = false;
-            acc.saw_structured_summary = true;
-            if let Some((p, s)) = extract_paren_test_counts(trimmed) {
-                acc.passed += p;
-                acc.skipped += s;
-            } else {
-                acc.passed += 1;
-            }
-            acc.folded_lines += 1;
-            return;
-        }
-
-        // Vitest failing suite header (`❯ src/cart.test.ts (2 tests | 1 failed)`)
-        if let Some(rest) = trimmed.strip_prefix("❯ ")
-            && !self.in_failure_block
-            && rest.contains("failed)")
-        {
-            acc.saw_structured_summary = true;
-            if let Some(spec) = rest.split_whitespace().next() {
-                acc.record_failed_target(spec);
-            }
-            acc.push_diag(line);
-            return;
-        }
-
-        if trimmed == "● Console" {
-            self.in_failure_block = false;
-            acc.note_non_passing_tail(line);
-            return;
-        }
-
-        if trimmed.starts_with("⎯⎯⎯") || trimmed.starts_with("● ") {
-            acc.flush_stack();
-            if self.in_jest_summary_replay && trimmed.starts_with("● ") {
+        // Unicode status prefixes (`✓`, `√`, `❯`, `⎯⎯⎯`, `●`, `×`, `✕`) — gated on `b0 >= 0x80`
+        // so pure ASCII lines skip all 7 multi-byte prefix comparisons in 1 branch!
+        if b0 >= 0x80 {
+            if trimmed.starts_with("✓ ") || trimmed.starts_with("√ ") {
+                self.in_failure_block = false;
+                acc.saw_structured_summary = true;
+                if let Some((p, s)) = extract_paren_test_counts(trimmed) {
+                    acc.passed += p;
+                    acc.skipped += s;
+                } else {
+                    acc.passed += 1;
+                }
                 acc.folded_lines += 1;
                 return;
             }
-            self.in_failure_block = true;
-            acc.saw_structured_summary = true;
-            acc.push_diag(line);
-            return;
-        }
 
-        if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") {
-            self.in_failure_block = true;
-            acc.failed += 1;
-            acc.saw_structured_summary = true;
-            acc.push_diag(line);
-            return;
+            if let Some(rest) = trimmed.strip_prefix("❯ ")
+                && !self.in_failure_block
+                && rest.contains("failed)")
+            {
+                acc.saw_structured_summary = true;
+                if let Some(spec) = rest.split_ascii_whitespace().next() {
+                    acc.record_failed_target(spec);
+                }
+                acc.push_diag(line);
+                return;
+            }
+
+            if trimmed == "● Console" {
+                self.in_failure_block = false;
+                acc.note_non_passing_tail(line);
+                return;
+            }
+
+            if trimmed.starts_with("⎯⎯⎯") || trimmed.starts_with("● ") {
+                acc.flush_stack();
+                if self.in_jest_summary_replay && trimmed.starts_with("● ") {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                self.in_failure_block = true;
+                acc.saw_structured_summary = true;
+                acc.push_diag(line);
+                return;
+            }
+
+            if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") {
+                self.in_failure_block = true;
+                acc.failed += 1;
+                acc.saw_structured_summary = true;
+                acc.push_diag(line);
+                return;
+            }
         }
 
         // Vitest `typecheck` / `tsc` diagnostics (`error TS2322:`, `src/x.ts:10:5 - error TS...`)

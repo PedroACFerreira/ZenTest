@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::sys::{atomic_write_public_file, same_file_identity};
+use crate::sys::atomic_write_public_file;
 
 const BEGIN_MARKER_PREFIX: &str = "<!-- ztest:agent:v";
 const END_MARKER: &str = "<!-- /ztest:agent -->";
@@ -162,9 +162,10 @@ fn resolve_targets(home: &Path, requested: &[String]) -> Vec<AgentTarget> {
         .collect()
 }
 
+#[cold]
 fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), String> {
     let self_exe = env::current_exe()
-        .and_then(fs::canonicalize)
+        .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
         .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;
@@ -175,18 +176,20 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
     }
 
     for tool in tools {
-        let link_path = install_dir.join(tool);
+        let shim_name = crate::wrapper::platform_shim_filename(tool);
+        let link_path = install_dir.join(&shim_name);
         if let Ok(lmeta) = fs::symlink_metadata(&link_path) {
-            if lmeta.file_type().is_symlink() && same_file_identity(&link_path, &self_exe) {
+            if crate::wrapper::is_existing_ztest_shim(&link_path, &lmeta, &self_exe) {
                 continue;
             }
-            // NEVER delete a live non-ztest script/binary! Choose `.bak-pre-ztest` or `.bak-pre-ztest.<N>`.
-            let primary_bak = install_dir.join(format!("{tool}.bak-pre-ztest"));
+            // NEVER delete a live non-ztest script/binary! Copy/hardlink backup BEFORE atomic replace
+            // so `link_path` is NEVER missing from PATH even for 1 nanosecond!
+            let primary_bak = install_dir.join(format!("{shim_name}.bak-pre-ztest"));
             let dst_bak = if !primary_bak.exists() {
                 primary_bak
             } else {
                 (1..=1000usize)
-                    .map(|n| install_dir.join(format!("{tool}.bak-pre-ztest.{n}")))
+                    .map(|n| install_dir.join(format!("{shim_name}.bak-pre-ztest.{n}")))
                     .find(|p| !p.exists())
                     .ok_or_else(|| {
                         format!(
@@ -195,25 +198,34 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
                         )
                     })?
             };
-            fs::rename(&link_path, &dst_bak).map_err(|e| {
-                format!("failed backing up `{}` -> `{}`: {e}", link_path.display(), dst_bak.display())
-            })?;
+            if lmeta.file_type().is_symlink() {
+                #[cfg(unix)]
+                {
+                    let target = fs::read_link(&link_path).map_err(|e| {
+                        format!("failed reading symlink `{}`: {e}", link_path.display())
+                    })?;
+                    std::os::unix::fs::symlink(&target, &dst_bak).map_err(|e| {
+                        format!("failed backing up symlink `{}`: {e}", dst_bak.display())
+                    })?;
+                }
+                #[cfg(not(unix))]
+                {
+                    fs::rename(&link_path, &dst_bak)
+                        .map_err(|e| format!("failed backing up `{}`: {e}", link_path.display()))?;
+                }
+            } else if fs::hard_link(&link_path, &dst_bak).is_err() {
+                fs::copy(&link_path, &dst_bak).map_err(|e| {
+                    format!(
+                        "failed backing up `{}` -> `{}`: {e}",
+                        link_path.display(),
+                        dst_bak.display()
+                    )
+                })?;
+            }
         }
-        create_shim_symlink(&self_exe, &link_path)?;
+        crate::wrapper::create_shim_link_or_copy(&self_exe, &link_path)?;
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn create_shim_symlink(src: &Path, dst: &Path) -> Result<(), String> {
-    std::os::unix::fs::symlink(src, dst)
-        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
-}
-
-#[cfg(windows)]
-fn create_shim_symlink(src: &Path, dst: &Path) -> Result<(), String> {
-    std::os::windows::fs::symlink_file(src, dst)
-        .map_err(|e| format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display()))
 }
 
 fn render_skill_markdown() -> String {

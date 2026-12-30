@@ -1,5 +1,6 @@
 //! Streaming lossless-on-failure test/build output distiller, raw spillover log store
-//! (`~/.cache/ztest/runs/<run_id>.log`), warning deduplicator, and internal runner frame condenser.
+//! (`~/.cache/ztest/runs/<run_id>.log`), zero-hash-on-repeat warning deduplicator, and
+//! internal runner frame condenser.
 
 pub(crate) mod go;
 pub(crate) mod js;
@@ -11,7 +12,8 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     fs::{self, File},
-    io::{BufWriter, Write},
+    hash::{BuildHasherDefault, Hasher},
+    io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU16, Ordering},
     time::{Duration, Instant, SystemTime},
@@ -27,11 +29,14 @@ use crate::{
         write_stdout_patient,
     },
     simd::{
+        FLAG_HAS_CR_BS_BEL, FLAG_HAS_HI, LINE_BATCH_CAP, LineDesc, NO_CTL, SCAN_WINDOW_MAX,
         fast_validate_utf8, find_newline, has_visible_bytes_after_escapes, sanitize_line,
+        sanitize_line_at, scan_lines_batch,
     },
     sys::{
-        atomic_replace_file, atomic_write_private, create_private_dir_all, now_epoch_millis,
-        open_private_rw, open_private_temp, os_csprng_u64, runs_dir,
+        atomic_replace_file, atomic_write_private, ensure_private_dir_cached, now_epoch_millis,
+        open_private_rw, open_private_temp, os_csprng_u64, runs_dir_ref,
+        stdin_is_piped_or_nonempty, write_fixed_2dp,
     },
 };
 
@@ -49,6 +54,29 @@ const PASSTHROUGH_TAIL_MAX_BYTES: usize = 256 * 1024;
 
 static RUN_SEQ: AtomicU16 = AtomicU16::new(1);
 
+/// Identity hasher for already well-mixed `fast_hash64` keys (`0` redundant SipHash-1-3 rounds!).
+#[derive(Default)]
+pub(crate) struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Ok(arr) = bytes.try_into() {
+            self.0 = u64::from_ne_bytes(arr);
+        }
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+type FastU64Set = HashSet<u64, BuildHasherDefault<IdentityU64Hasher>>;
+
 #[derive(Default)]
 pub(crate) struct DistillAccumulator {
     pub passed: usize,
@@ -58,7 +86,7 @@ pub(crate) struct DistillAccumulator {
     pub folded_lines: usize,
     pub diag_buf: String,
     pub diag_line_count: usize,
-    pub diag_line_hashes: HashSet<u64>,
+    pub diag_line_hashes: FastU64Set,
     pub diag_capped: bool,
     pub failed_targets: Vec<String>,
     pub failed_target_set: HashSet<String>,
@@ -80,11 +108,29 @@ impl DistillAccumulator {
             if self.diag_buf.capacity() == 0 {
                 self.diag_buf.reserve(4096);
             }
-            self.diag_buf.push_str(line);
+            // Bound single-line slice to remaining budget so a single multi-MiB line cannot overshoot `4 MiB`!
+            let rem = MAX_DIAG_BUFFER_BYTES - self.diag_buf.len();
+            let slice = if line.len() > rem {
+                let mut end = rem;
+                while end > 0 && !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                &line[..end]
+            } else {
+                line
+            };
+            self.diag_buf.push_str(slice);
             self.diag_buf.push('\n');
             self.diag_line_count += 1;
             if self.diag_line_hashes.len() < 16_384 {
-                self.diag_line_hashes.insert(fast_hash64(line.as_bytes()));
+                self.diag_line_hashes.insert(fast_hash64(slice.as_bytes()));
+            }
+            if slice.len() < line.len() && !self.diag_capped {
+                self.diag_capped = true;
+                self.diag_buf.push_str(
+                    "... [diagnostic buffer cap reached; inspect full raw log via `ztest log`]\n",
+                );
+                self.diag_line_count += 1;
             }
         } else {
             if !self.diag_capped {
@@ -94,7 +140,6 @@ impl DistillAccumulator {
                 );
                 self.diag_line_count += 1;
             }
-            // Preserve the final panic / assertion / summary lines at the tail of >4 MiB streams!
             self.note_non_passing_tail(line);
         }
     }
@@ -136,7 +181,7 @@ impl DistillAccumulator {
     }
 
     pub(crate) fn record_failed_target(&mut self, target: &str) {
-        let trimmed = target.trim();
+        let trimmed = target.trim_ascii();
         if !trimmed.is_empty()
             && self.failed_targets.len() < 4_096
             && self.failed_target_set.insert(trimmed.to_string())
@@ -146,16 +191,15 @@ impl DistillAccumulator {
     }
 
     pub(crate) fn remove_failed_target(&mut self, target: &str) {
-        let trimmed = target.trim();
+        let trimmed = target.trim_ascii();
         if self.failed_target_set.remove(trimmed) {
             self.failed_targets.retain(|t| t != trimmed);
         }
     }
 
-    /// Zero-allocation steady-state ring buffer: recycles evicted `String` allocations so
-    /// millions of unmatched lines allocate 0 heap blocks once the 64-slot ring warms up.
+    /// Zero-allocation steady-state ring buffer: recycles evicted `String` allocations.
     pub(crate) fn note_non_passing_tail(&mut self, line: &str) {
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             return;
         }
         let capped_line = if line.len() > 8_192 {
@@ -243,29 +287,29 @@ impl DistillAccumulator {
     }
 }
 
-/// Deduplicates identical warning messages (`[x47] DeprecationWarning: ...`) with zero heap
-/// allocations on duplicate hits and exact unique/duplicate accounting past 64 distinct keys.
+/// Deduplicates identical warning messages (`[x47] DeprecationWarning: ...`) with an O(1) pre-hash
+/// hot-slot check (`8` instructions instead of `normalize + hash` on repeated back-to-back warnings!).
 #[derive(Default)]
 pub(crate) struct WarningDeduper {
     items: Vec<(u64, String, usize)>,
     last_idx: usize,
-    overflow_hashes: HashSet<u64>,
+    overflow_hashes: FastU64Set,
+    overflow_extra_unique: usize,
     pub total_warnings: usize,
 }
 
 impl WarningDeduper {
     pub(crate) fn add(&mut self, raw_warning: &str) -> bool {
-        let key = normalize_warning_key(raw_warning);
-        let h = fast_hash64(key.as_bytes());
         self.total_warnings += 1;
-        // O(1) hot-slot check for back-to-back duplicate warnings!
-        if let Some((eh, ek, count)) = self.items.get_mut(self.last_idx)
-            && *eh == h
+        let key = normalize_warning_key(raw_warning);
+        // Pre-hash hot-slot equality check: skips `fast_hash64` completely on repeated warnings!
+        if let Some((_, ek, count)) = self.items.get_mut(self.last_idx)
             && ek == key
         {
             *count += 1;
             return false;
         }
+        let h = fast_hash64(key.as_bytes());
         for (idx, (eh, ek, count)) in self.items.iter_mut().enumerate() {
             if *eh == h && ek == key {
                 *count += 1;
@@ -277,15 +321,18 @@ impl WarningDeduper {
             self.last_idx = self.items.len();
             self.items.push((h, key.to_string(), 1));
             true
+        } else if self.overflow_hashes.contains(&h) {
+            false
         } else if self.overflow_hashes.len() < 65_536 {
             self.overflow_hashes.insert(h)
         } else {
-            false
+            self.overflow_extra_unique += 1;
+            true
         }
     }
 
     pub(crate) fn unique_count(&self) -> usize {
-        self.items.len() + self.overflow_hashes.len()
+        self.items.len() + self.overflow_hashes.len() + self.overflow_extra_unique
     }
 
     pub(crate) fn folded_duplicates(&self) -> usize {
@@ -296,29 +343,25 @@ impl WarningDeduper {
         self.items
             .iter()
             .take(max_items)
-            .map(|(_, k, c)| {
-                if *c > 1 { format!("  [x{c}] {k}") } else { format!("  {k}") }
-            })
+            .map(|(_, k, c)| if *c > 1 { format!("  [x{c}] {k}") } else { format!("  {k}") })
             .collect()
     }
 }
 
 #[inline]
 fn normalize_warning_key(s: &str) -> &str {
-    let trimmed = s.trim();
+    let trimmed = s.trim_ascii();
     if crate::simd::find_byte(trimmed.as_bytes(), b'W').is_some()
         && let Some(idx) = trimmed.find("Warning:")
     {
-        let prefix_start =
-            trimmed[..idx].rfind(|c: char| c.is_whitespace() || c == ':').map_or(0, |p| p + 1);
-        return trimmed[prefix_start..].trim();
+        let prefix_start = trimmed[..idx]
+            .rfind(|c: char| c.is_ascii_whitespace() || c == ':')
+            .map_or(0, |p| p + 1);
+        return trimmed[prefix_start..].trim_ascii();
     }
     trimmed
 }
 
-/// Folds contiguous runs (`>= 4` lines) of pure internal test-runner / stdlib backtrace frames
-/// in \(O(1)\) memory (4 `String` slots total!) while ALWAYS preserving the exact top boundary
-/// frame, exact bottom boundary frame (even across 100,000-deep recursion!), and 100% of user frames.
 #[derive(Default)]
 pub(crate) struct StackCondenser {
     f0: String,
@@ -385,10 +428,10 @@ impl StackCondenser {
 
 #[inline]
 pub(crate) fn is_internal_runner_frame(line: &str, kind: RunnerKind) -> bool {
-    let t = line.trim_start();
+    let t = line.trim_ascii_start();
     match kind {
         RunnerKind::CargoTest | RunnerKind::CargoNextest | RunnerKind::CargoCheck => {
-            if t.starts_with("at /rustc/") {
+            if t.starts_with("at /rustc/") || t.starts_with("at \\rustc\\") {
                 return true;
             }
             if !t.contains("::") {
@@ -403,7 +446,9 @@ pub(crate) fn is_internal_runner_frame(line: &str, kind: RunnerKind) -> bool {
                 || t.contains("std::rt::lang_start")
         }
         RunnerKind::Pytest | RunnerKind::Unittest | RunnerKind::PythonCheck => {
-            (t.starts_with("File \"") || t.contains("site-packages/"))
+            (t.starts_with("File \"")
+                || t.contains("site-packages/")
+                || t.contains("site-packages\\"))
                 && (t.contains("/_pytest/")
                     || t.contains("\\_pytest\\")
                     || t.contains("/pluggy/")
@@ -413,9 +458,13 @@ pub(crate) fn is_internal_runner_frame(line: &str, kind: RunnerKind) -> bool {
         RunnerKind::Vitest | RunnerKind::Jest | RunnerKind::JsCheck => {
             (t.starts_with("at ") || t.starts_with("❯ "))
                 && (t.contains("node_modules/vitest/")
+                    || t.contains("node_modules\\vitest\\")
                     || t.contains("node_modules/@vitest/")
+                    || t.contains("node_modules\\@vitest\\")
                     || t.contains("node_modules/jest-circus/")
+                    || t.contains("node_modules\\jest-circus\\")
                     || t.contains("node_modules/jest-runner/")
+                    || t.contains("node_modules\\jest-runner\\")
                     || t.contains("node:internal/"))
         }
         RunnerKind::GoTest | RunnerKind::GoCheck => {
@@ -465,7 +514,7 @@ struct GenericParser;
 
 impl LanguageParser for GenericParser {
     fn feed_line(&mut self, _is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             return;
         }
@@ -506,8 +555,8 @@ struct SpilloverLog {
 
 impl SpilloverLog {
     fn open() -> Option<Self> {
-        let dir = runs_dir()?;
-        create_private_dir_all(&dir).ok()?;
+        let dir = runs_dir_ref()?;
+        ensure_private_dir_cached(dir).ok()?;
         for _ in 0..8 {
             let run_id = next_run_id();
             let final_path = dir.join(format!("{run_id}.log"));
@@ -515,8 +564,6 @@ impl SpilloverLog {
                 continue;
             }
             let (file, tmp_path) = open_private_temp(&final_path, "raw").ok()?;
-            // Hold `LOCK_EX` on `.raw.tmp.*` while live so concurrent GC (`try_lock`) can NEVER
-            // unlink an active long-running test suite's spillover file!
             let _ = file.try_lock();
             return Some(Self {
                 run_id,
@@ -552,24 +599,44 @@ impl SpilloverLog {
     }
 
     fn finalize(mut self, cwd: Option<&Path>) -> Option<(String, PathBuf)> {
-        // Hold `locked_file` (`LOCK_EX`) alive UNTIL `hard_link`/`atomic_replace_file` completes
-        // so concurrent GC can NEVER unlink `.tmp.` in the window between `flush` and publish!
         let locked_file = self.writer.take().and_then(|mut w| {
             let _ = w.flush();
             w.into_inner().ok()
         });
-        let published = match fs::hard_link(&self.tmp_path, &self.final_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(&self.tmp_path);
-                true
+        let dir = self.final_path.parent().map(Path::to_path_buf);
+
+        // Publish without ever overwriting another agent's colliding `run_id` (`EEXIST` -> mint fresh ID)!
+        let mut published = false;
+        for attempt in 0..4u8 {
+            if attempt > 0
+                && let Some(ref d) = dir
+            {
+                self.run_id = next_run_id();
+                self.final_path = d.join(format!("{}.log", self.run_id));
             }
-            Err(_) => atomic_replace_file(&self.tmp_path, &self.final_path).is_ok(),
-        };
+            match fs::hard_link(&self.tmp_path, &self.final_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&self.tmp_path);
+                    published = true;
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    published = atomic_replace_file(&self.tmp_path, &self.final_path).is_ok();
+                    break;
+                }
+            }
+        }
         drop(locked_file);
         if published {
-            if let Some(dir) = self.final_path.parent() {
-                update_latest_ptrs(dir, &self.run_id, cwd);
-                maybe_enforce_runs_ring_budget(dir, self.written >= 4 * 1024 * 1024);
+            if let Some(ref d) = dir {
+                // Run ring GC BEFORE updating `latest` pointers so `latest` never points to a pruned file!
+                maybe_enforce_runs_ring_budget(
+                    d,
+                    self.written >= 4 * 1024 * 1024,
+                    &self.final_path,
+                );
+                update_latest_ptrs(d, &self.run_id, cwd);
             }
             Some((self.run_id, self.final_path))
         } else {
@@ -592,16 +659,16 @@ fn update_latest_ptrs(dir: &Path, run_id: &str, cwd: Option<&Path>) {
     let _ = atomic_write_private(&dir.join("latest"), "ptr", run_id.as_bytes());
 }
 
-/// Generates a 96-bit (`24-hex-char`) collision-free run ID (`48-bit epoch_ms + 16-bit seq + 32-bit CSPRNG`).
+/// Generates a 112-bit (`28-hex-char`) collision-free run ID (`48-bit epoch_ms + 16-bit seq + 48-bit CSPRNG`).
 fn next_run_id() -> String {
     let epoch_ms = now_epoch_millis() & 0xffff_ffff_ffff;
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed) as u64;
-    let rand32 = (os_csprng_u64() & 0xffff_ffff) as u32;
+    let rand48 = os_csprng_u64() & 0xffff_ffff_ffff;
     let hi = (epoch_ms << 16) | seq;
-    format!("{hi:016x}{rand32:08x}")
+    format!("{hi:016x}{rand48:012x}")
 }
 
-fn maybe_enforce_runs_ring_budget(dir: &Path, large_write: bool) {
+fn maybe_enforce_runs_ring_budget(dir: &Path, large_write: bool, protect_path: &Path) {
     let lock_path = dir.join(".runs.lock");
     if !large_write
         && let Ok(m) = fs::metadata(&lock_path)
@@ -610,21 +677,24 @@ fn maybe_enforce_runs_ring_budget(dir: &Path, large_write: bool) {
     {
         return;
     }
-    let _ = enforce_runs_ring_budget_inner(dir, false);
+    let _ = enforce_runs_ring_budget_inner(dir, false, Some(protect_path));
 }
 
 pub(crate) fn enforce_runs_ring_budget(dir: &Path) -> (usize, u64) {
-    enforce_runs_ring_budget_inner(dir, true)
+    enforce_runs_ring_budget_inner(dir, true, None)
 }
 
-fn enforce_runs_ring_budget_inner(dir: &Path, manual_gc: bool) -> (usize, u64) {
+fn enforce_runs_ring_budget_inner(
+    dir: &Path,
+    manual_gc: bool,
+    protect_path: Option<&Path>,
+) -> (usize, u64) {
     let lock_path = dir.join(".runs.lock");
     let Ok(mut lock) = open_private_rw(&lock_path, false) else { return (0, 0) };
     if lock.try_lock().is_err() {
         return (0, 0);
     }
     if !manual_gc {
-        // Touch `.runs.lock` so concurrent swarm agents skip directory scans for the next 60s!
         let _ = lock.write_all(b"g");
         let _ = lock.set_len(1);
     }
@@ -635,6 +705,9 @@ fn enforce_runs_ring_budget_inner(dir: &Path, manual_gc: bool) -> (usize, u64) {
     let (mut kept, mut total_bytes, mut removed, mut reclaimed) = (Vec::new(), 0u64, 0usize, 0u64);
     for ent in rd.flatten() {
         let p = ent.path();
+        if protect_path == Some(p.as_path()) {
+            continue;
+        }
         let fname = ent.file_name();
         let nb = fname.as_encoded_bytes();
         let is_log = nb.ends_with(b".log");
@@ -648,15 +721,13 @@ fn enforce_runs_ring_budget_inner(dir: &Path, manual_gc: bool) -> (usize, u64) {
         }
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         if is_tmp {
-            if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300) {
-                // Only unlink `.tmp.` if no active `ztest` process holds `LOCK_EX` on it!
-                if let Ok(tf) = open_private_rw(&p, false)
-                    && tf.try_lock().is_ok()
-                    && fs::remove_file(&p).is_ok()
-                {
-                    removed += 1;
-                    reclaimed += meta.len();
-                }
+            if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300)
+                && let Ok(tf) = open_private_rw(&p, false)
+                && tf.try_lock().is_ok()
+                && fs::remove_file(&p).is_ok()
+            {
+                removed += 1;
+                reclaimed += meta.len();
             }
             continue;
         }
@@ -692,11 +763,10 @@ pub(crate) struct DistillOutcome {
     pub raw_bytes: u64,
     pub distilled_bytes: u64,
     pub run_id: Option<String>,
+    #[allow(dead_code)]
     pub coalesced: bool,
 }
 
-/// Executes `(bin, args)` with singleflight coalescing, headless orphan reaping, byte-exact raw
-/// spillover logging, and streaming lossless-on-failure distillation.
 pub(crate) fn run_distilled_command(
     bin: &Path,
     tool_label: &str,
@@ -705,7 +775,19 @@ pub(crate) fn run_distilled_command(
     seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
 ) -> DistillOutcome {
-    run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, true)
+    run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, None, true)
+}
+
+pub(crate) fn run_distilled_command_with_header(
+    bin: &Path,
+    tool_label: &str,
+    args: &[OsString],
+    cwd: Option<&Path>,
+    seen_bins: &std::ffi::OsStr,
+    kind: RunnerKind,
+    header_note: Option<&str>,
+) -> DistillOutcome {
+    run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, header_note, true)
 }
 
 pub(crate) fn run_distilled_command_no_sf(
@@ -716,28 +798,10 @@ pub(crate) fn run_distilled_command_no_sf(
     seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
 ) -> DistillOutcome {
-    run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, false)
+    run_distilled_command_inner(bin, tool_label, args, cwd, seen_bins, kind, None, false)
 }
 
-fn stdin_has_live_stream() -> bool {
-    #[cfg(unix)]
-    unsafe {
-        if libc::isatty(libc::STDIN_FILENO) != 0 {
-            return false;
-        }
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(libc::STDIN_FILENO, &mut st) != 0 {
-            return false;
-        }
-        let ft = st.st_mode & libc::S_IFMT;
-        ft == libc::S_IFIFO || ft == libc::S_IFSOCK || (ft == libc::S_IFREG && st.st_size > 0)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn run_distilled_command_inner(
     bin: &Path,
     tool_label: &str,
@@ -745,15 +809,15 @@ fn run_distilled_command_inner(
     cwd: Option<&Path>,
     seen_bins: &std::ffi::OsStr,
     kind: RunnerKind,
+    header_note: Option<&str>,
     enable_sf: bool,
 ) -> DistillOutcome {
     crate::guard::install_signal_forwarders();
 
     let sf_enabled = enable_sf
         && kind.is_singleflight_safe()
-        && !stdin_has_live_stream()
-        && !std::env::var_os("ZTEST_NO_SINGLEFLIGHT")
-            .is_some_and(|v| v == "1" || v == "true");
+        && !stdin_is_piped_or_nonempty()
+        && !std::env::var_os("ZTEST_NO_SINGLEFLIGHT").is_some_and(|v| v == "1" || v == "true");
     let sf = if sf_enabled {
         acquire_singleflight(bin, args, cwd)
     } else {
@@ -787,8 +851,6 @@ fn run_distilled_command_inner(
     };
 
     let t0 = Instant::now();
-    // Lazy spillover log: only touch the filesystem (`open_private_temp` + `flock`) once the child
-    // actually emits `>= 1` byte (or exits non-zero), eliminating 12 file/rename syscalls on silent passes!
     let mut spill: Option<SpilloverLog> = None;
     let mut spill_disabled = false;
     let mut engine = StreamDistillEngine::new(kind);
@@ -842,8 +904,16 @@ fn run_distilled_command_inner(
     let f0 = Instant::now();
     let finalized_log = spill.and_then(|s| s.finalize(cwd));
     let run_id = finalized_log.as_ref().map(|(id, _)| id.clone());
-    let rendered =
-        engine.finish_and_format(sup.exit_code, kind.label(tool_label), elapsed, run_id.as_deref());
+    let base_lbl = kind.label(tool_label);
+    let owned_lbl;
+    let full_lbl: &str = match header_note {
+        Some(n) if !n.is_empty() => {
+            owned_lbl = format!("{base_lbl} ({n})");
+            &owned_lbl
+        }
+        _ => base_lbl,
+    };
+    let rendered = engine.finish_and_format(sup.exit_code, full_lbl, elapsed, run_id.as_deref());
     distill_ns = distill_ns.saturating_add(f0.elapsed().as_nanos() as u64);
 
     let failed_targets = if sup.exit_code == 0 {
@@ -874,7 +944,7 @@ fn run_distilled_command_inner(
     }
 }
 
-/// In-memory streaming engine (zero-allocation steady state on passing streams).
+/// In-memory streaming engine (zero upfront heap allocations on clean ASCII streams!).
 pub(crate) struct StreamDistillEngine {
     kind: RunnerKind,
     parser: ParserImpl,
@@ -903,9 +973,9 @@ impl StreamDistillEngine {
             kind,
             parser,
             acc: DistillAccumulator::default(),
-            partial_out: Vec::with_capacity(4096),
-            partial_err: Vec::with_capacity(4096),
-            line_scratch: Vec::with_capacity(4096),
+            partial_out: Vec::new(),
+            partial_err: Vec::new(),
+            line_scratch: Vec::new(),
         }
     }
 
@@ -925,13 +995,38 @@ impl StreamDistillEngine {
             }
         }
 
-        let tail_start = crate::simd::for_each_line_classified(chunk, |raw_line, has_ctl, has_hi| {
-            dispatch_classified_line(parser, acc, line_scratch, is_stderr, raw_line, has_ctl, has_hi);
-        });
-        chunk = &chunk[tail_start..];
-
-        if !chunk.is_empty() {
-            append_bounded_partial(partial, chunk);
+        // Leaf-batched SIMD line classification (`128` lines per batch, `<= 32 KiB` windows):
+        // zero `vzeroupper` / register-spill transitions between lines!
+        let mut batch = [LineDesc::default(); LINE_BATCH_CAP];
+        while !chunk.is_empty() {
+            let win_len = chunk.len().min(SCAN_WINDOW_MAX);
+            let window = &chunk[..win_len];
+            let (cnt, consumed) = scan_lines_batch(window, &mut batch);
+            if cnt == 0 {
+                // Zero `\n` in the entire `win_len` window: append whole window to `partial`!
+                append_bounded_partial(partial, window);
+                chunk = &chunk[win_len..];
+                continue;
+            }
+            for desc in &batch[..cnt] {
+                let raw_line = &window[desc.start as usize..desc.end as usize];
+                dispatch_batch_line(
+                    parser,
+                    acc,
+                    line_scratch,
+                    is_stderr,
+                    raw_line,
+                    desc.first_ctl,
+                    desc.flags,
+                );
+            }
+            chunk = &chunk[consumed..];
+            // If `window` covered the end of `chunk` and `cnt < LINE_BATCH_CAP`, any remaining
+            // bytes in `chunk` have no `\n` yet -> append directly to `partial` and finish!
+            if cnt < LINE_BATCH_CAP && consumed < win_len && chunk.len() == win_len - consumed {
+                append_bounded_partial(partial, chunk);
+                break;
+            }
         }
     }
 
@@ -966,10 +1061,10 @@ impl StreamDistillEngine {
         self.parser.finish(exit_code, &mut self.acc);
         self.acc.flush_stack();
 
-        let secs = elapsed.as_secs_f64();
+        let hundredths_sec = ((elapsed.as_nanos() + 5_000_000) / 10_000_000) as u64;
+        let mut secs_str = String::with_capacity(8);
+        write_fixed_2dp(&mut secs_str, hundredths_sec);
 
-        // VERDICT INVARIANT: `exit_code == 0` ALWAYS reports `PASS` (never false-FAIL on XPASS, LEAK,
-        // `go build -v`, or warning-only linter runs!).
         if exit_code == 0 {
             let mut out = String::with_capacity(256);
             if matches!(self.kind, RunnerKind::Generic) && !self.acc.saw_structured_summary {
@@ -992,7 +1087,6 @@ impl StreamDistillEngine {
                 return out;
             }
 
-            // Surface unique compiler/linter warnings on `cargo check` / `clippy` / linters so locations are never hidden!
             if matches!(
                 self.kind,
                 RunnerKind::CargoCheck
@@ -1022,13 +1116,13 @@ impl StreamDistillEngine {
                 if self.acc.skipped > 0 {
                     let _ = writeln!(
                         out,
-                        "PASS {label}: {} passed, {} skipped in {secs:.2}s{warn_note}",
+                        "PASS {label}: {} passed, {} skipped in {secs_str}s{warn_note}",
                         self.acc.passed, self.acc.skipped
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "PASS {label}: {} passed in {secs:.2}s{warn_note}",
+                        "PASS {label}: {} passed in {secs_str}s{warn_note}",
                         self.acc.passed
                     );
                 }
@@ -1036,23 +1130,18 @@ impl StreamDistillEngine {
                 let p = self.acc.go_pkgs_passed;
                 let _ = writeln!(
                     out,
-                    "PASS {label}: {p} package{} passed in {secs:.2}s{warn_note}",
+                    "PASS {label}: {p} package{} passed in {secs_str}s{warn_note}",
                     if p == 1 { "" } else { "s" }
                 );
             } else {
-                let _ = writeln!(out, "PASS {label}: all checks passed in {secs:.2}s{warn_note}");
+                let _ = writeln!(out, "PASS {label}: all checks passed in {secs_str}s{warn_note}");
             }
             return out;
         }
 
-        // FAILURE PATH (`exit_code != 0`) — Zero Lost Signal Invariant!
-        // Take `diag_buf` directly instead of copying up to 4 MiB a second time!
         let mut out = std::mem::take(&mut self.acc.diag_buf);
         out.reserve(512);
 
-        // Always append unseen lines from `crash_tail` (stack overflows, `Caused by: SIGABRT`,
-        // `--message-format=short` errors, `TestMain` logs, inline `print()` before crash) using
-        // O(1) hash lookup so partial earlier diagnostics can NEVER hide the final fatal cause!
         for l in &self.acc.crash_tail {
             let lh = fast_hash64(l.as_bytes());
             if !self.acc.diag_line_hashes.contains(&lh) {
@@ -1073,7 +1162,7 @@ impl StreamDistillEngine {
             }
         }
 
-        let _ = write!(out, "FAIL {label} (exit {exit_code}) in {secs:.2}s");
+        let _ = write!(out, "FAIL {label} (exit {exit_code}) in {secs_str}s");
         if self.acc.passed > 0 || self.acc.failed > 0 || self.acc.skipped > 0 {
             let _ = write!(
                 out,
@@ -1087,7 +1176,7 @@ impl StreamDistillEngine {
         }
         out.push('\n');
 
-        let total_folded = self.acc.folded_lines + self.acc.warnings.folded_duplicates();
+        let total_folded = (self.acc.folded_lines + self.acc.warnings.folded_duplicates()) as u64;
         if let Some(id) = run_id {
             if total_folded > 0 {
                 let _ = writeln!(
@@ -1104,19 +1193,19 @@ impl StreamDistillEngine {
 }
 
 #[inline(always)]
-fn dispatch_classified_line(
+fn dispatch_batch_line(
     parser: &mut ParserImpl,
     acc: &mut DistillAccumulator,
     line_scratch: &mut Vec<u8>,
     is_stderr: bool,
     raw_line: &[u8],
-    has_ctl: bool,
-    has_hi: bool,
+    first_ctl: u16,
+    flags: u16,
 ) {
-    if !has_ctl {
+    let has_hi = (flags & FLAG_HAS_HI) != 0;
+    if first_ctl == NO_CTL {
         if !has_hi {
             // ULTRA-FAST ZERO-COPY PATH: pure 7-bit ASCII with zero control bytes!
-            // SAFETY: `!has_hi` guarantees every byte in `raw_line` has bit 7 == 0 (`< 0x80`).
             let s = unsafe { core::str::from_utf8_unchecked(raw_line) };
             parser.feed_line(is_stderr, s, acc);
             return;
@@ -1131,11 +1220,14 @@ fn dispatch_classified_line(
         return;
     }
 
-    let clean = sanitize_line(raw_line, true, line_scratch);
+    let clean = sanitize_line_at(
+        raw_line,
+        first_ctl as usize,
+        (flags & FLAG_HAS_CR_BS_BEL) != 0,
+        true,
+        line_scratch,
+    );
     if !has_hi {
-        // `sanitize_line` only copies sub-slices of `raw_line` (never invents bytes `>= 0x80`),
-        // so `!has_hi` on `raw_line` guarantees `clean` is 100% 7-bit ASCII valid UTF-8!
-        // SAFETY: Every byte in `clean` is `< 0x80`.
         let s = unsafe { core::str::from_utf8_unchecked(clean) };
         parser.feed_line(is_stderr, s, acc);
     } else {
@@ -1167,15 +1259,13 @@ fn dispatch_raw_line_inner(
     }
 }
 
-/// Appends to a partial line up to `256 KiB`; if a long `\r` spinner bar exceeds the cap, discards
-/// stale frames before the last `\r` that has visible bytes after it; otherwise keeps UTF-8-aligned
-/// head + tail! Also handles `\r` split right at the end of the previous chunk (`partial.ends_with(b"\r")`).
 fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
     if incoming.is_empty() {
         return;
     }
-    // If `partial` ended with a bare `\r` at the previous chunk boundary and `incoming` starts
-    // with visible overwrite text, collapse the stale pre-`\r` spinner frames immediately!
+    if partial.capacity() == 0 {
+        partial.reserve(incoming.len().clamp(512, 4096));
+    }
     if partial.len() >= 16 * 1024
         && partial.ends_with(b"\r")
         && has_visible_bytes_after_escapes(incoming)
@@ -1188,7 +1278,6 @@ fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
         return;
     }
 
-    // Single forward O(N) pass (`find_effective_cr_start`) instead of quadratic backward rescans!
     if let Some(eff_start) = crate::simd::find_effective_cr_start(incoming, 0) {
         let after = &incoming[eff_start..];
         partial.clear();
@@ -1201,18 +1290,14 @@ fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
         return;
     }
     if incoming == b"\r" {
-        // Single-byte `\r` chunk: keep trailing `\r` so if the next chunk starts with visible
-        // overwrite text, `partial.ends_with(b"\r")` at entry collapses the stale spinner frames!
         partial.truncate(partial.len().min(MAX_PARTIAL_LINE_BYTES - 1));
         partial.push(b'\r');
         return;
     }
 
-    // No rewriting `\r`: preserve UTF-8-aligned ~128 KiB head + truncation marker + rolling UTF-8 tail!
     const HEAD_MAX: usize = 128 * 1024;
     const MARKER: &[u8] = b" ... [long line truncated; see raw log] ... ";
 
-    // Find existing marker if `partial` was already truncated on an earlier chunk.
     let existing_marker_pos = if partial.len() >= HEAD_MAX - 4 + MARKER.len() {
         let probe_start = HEAD_MAX.saturating_sub(4);
         let probe_end = (HEAD_MAX + MARKER.len()).min(partial.len());
@@ -1276,7 +1361,6 @@ fn append_bounded_partial(partial: &mut Vec<u8>, incoming: &[u8]) {
     }
 }
 
-/// Ensures `buf[..limit]` does not end mid-codepoint (preventing spurious `U+FFFD`).
 fn utf8_safe_prefix_len(buf: &[u8], limit: usize) -> usize {
     let n = limit.min(buf.len());
     if n == 0 || buf[n - 1] < 0x80 {
@@ -1299,16 +1383,23 @@ fn utf8_safe_prefix_len(buf: &[u8], limit: usize) -> usize {
     if i + width <= n { n } else { i }
 }
 
-pub(crate) fn format_thousands(mut n: usize) -> String {
-    if n < 1_000 {
-        return n.to_string();
+/// Single-allocation stack-formatted comma-separated integer (`u64`-wide so 32-bit `i686` never truncates!).
+pub(crate) fn format_thousands(mut n: u64) -> String {
+    if n == 0 {
+        return "0".to_string();
     }
-    let mut groups = Vec::new();
-    while n >= 1_000 {
-        groups.push(format!("{:03}", n % 1_000));
-        n /= 1_000;
+    let mut buf = [0u8; 32];
+    let mut pos = buf.len();
+    let mut digits = 0u32;
+    while n > 0 {
+        if digits > 0 && digits.is_multiple_of(3) {
+            pos -= 1;
+            buf[pos] = b',';
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        digits += 1;
     }
-    groups.push(n.to_string());
-    groups.reverse();
-    groups.join(",")
+    unsafe { core::str::from_utf8_unchecked(&buf[pos..]) }.to_string()
 }

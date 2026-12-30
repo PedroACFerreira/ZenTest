@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use std::{
@@ -184,13 +185,8 @@ fn multi_worktree_log_isolation_and_wildcard_build_failure_rerun() {
 
     // 2. Wildcard `"*"` build-failure sentinel: `primary` failed during compilation (0 named test targets),
     // so `ztest failed` in `primary` MUST NOT print "no previously failed test targets recorded"!
-    let rerun_a = scratch
-        .cmd()
-        .current_dir(&repo)
-        .env("PATH", &path_env)
-        .arg("failed")
-        .output()
-        .unwrap();
+    let rerun_a =
+        scratch.cmd().current_dir(&repo).env("PATH", &path_env).arg("failed").output().unwrap();
     assert!(!rerun_a.status.success());
     let rerun_txt = String::from_utf8_lossy(&rerun_a.stdout);
     assert!(
@@ -303,7 +299,8 @@ fn parser_edge_cases_nextest_flaky_xdist_parametrized_vitest_go_and_rustc_gutter
     let nx_txt = String::from_utf8_lossy(&nx.stdout);
     assert!(nx_txt.contains("PASS") && nx_txt.contains("2 passed") && !nx_txt.contains("14 |"));
 
-    let after_flaky = scratch.cmd().current_dir(&repo).env("PATH", &path_env).arg("failed").output().unwrap();
+    let after_flaky =
+        scratch.cmd().current_dir(&repo).env("PATH", &path_env).arg("failed").output().unwrap();
     assert!(after_flaky.status.success());
     assert!(String::from_utf8_lossy(&after_flaky.stdout).contains("no failed tests recorded"));
 
@@ -317,13 +314,8 @@ fn parser_edge_cases_nextest_flaky_xdist_parametrized_vitest_go_and_rustc_gutter
         .output()
         .unwrap();
     assert!(!py.status.success());
-    let py_rerun = scratch
-        .cmd()
-        .current_dir(&repo)
-        .env("PATH", &path_env)
-        .arg("failed")
-        .output()
-        .unwrap();
+    let py_rerun =
+        scratch.cmd().current_dir(&repo).env("PATH", &path_env).arg("failed").output().unwrap();
     assert!(
         py_rerun.status.success(),
         "expected `ztest failed` to pass exact `tests/test_math.py::test_sub[10 - 3]` node ID, got: {}",
@@ -453,11 +445,9 @@ fn cli_cwd_uv_unwrap_log_slicing_traversal_guard_and_public_agent_perms() {
         claude_dir_mode, 0o755,
         "agent config write must NOT tighten ~/.claude from 0755 to 0700!"
     );
-    let claude_skill_mode = fs::metadata(claude_dir.join("skills/zentest/SKILL.md"))
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
+    let claude_skill_mode =
+        fs::metadata(claude_dir.join("skills/zentest/SKILL.md")).unwrap().permissions().mode()
+            & 0o777;
     assert_eq!(claude_skill_mode, 0o644, "public agent skill file should be 0644");
 
     // 5. Reversed `--lines 5:3` must fail closed instead of silently clamping!
@@ -479,8 +469,10 @@ fn convergence_round_regressions_early_eof_noisy_grandchild_go_crash_and_narrowe
     fs::create_dir_all(repo.join("tests")).unwrap();
     fs::write(repo.join("pkg/a.py"), "def a(): return 1\n").unwrap();
     fs::write(repo.join("pkg/b.py"), "def b(): return 2\n").unwrap();
-    fs::write(repo.join("tests/test_a.py"), "from pkg.a import a\ndef test_a(): assert a() == 1\n").unwrap();
-    fs::write(repo.join("tests/test_b.py"), "from pkg.b import b\ndef test_b(): assert b() == 2\n").unwrap();
+    fs::write(repo.join("tests/test_a.py"), "from pkg.a import a\ndef test_a(): assert a() == 1\n")
+        .unwrap();
+    fs::write(repo.join("tests/test_b.py"), "from pkg.b import b\ndef test_b(): assert b() == 2\n")
+        .unwrap();
     git_commit_all(&repo, "init");
 
     let bin_dir = scratch.path().join("bins");
@@ -616,13 +608,8 @@ fn convergence_round_regressions_early_eof_noisy_grandchild_go_crash_and_narrowe
     assert!(!fail_b.status.success());
 
     fs::write(repo.join("pkg/a.py"), "def a(): return 1 # edit a only\n").unwrap();
-    let quick_a = scratch
-        .cmd()
-        .current_dir(&repo)
-        .env("PATH", &path_env)
-        .arg("quick")
-        .output()
-        .unwrap();
+    let quick_a =
+        scratch.cmd().current_dir(&repo).env("PATH", &path_env).arg("quick").output().unwrap();
     assert!(quick_a.status.success());
 
     // Now run `ztest failed` with `FAIL_B=1` -> must STILL re-run `tests/test_b.py::test_b` and fail!

@@ -8,6 +8,21 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lang {
+    Rust = 1,
+    Python = 2,
+    JsTs = 3,
+    Go = 4,
+}
+
+impl Lang {
+    #[inline(always)]
+    pub(crate) fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunnerKind {
     CargoTest,
     CargoNextest,
@@ -74,12 +89,7 @@ pub(crate) enum Action {
     Failed { passthrough_args: Vec<OsString> },
     Check { fix: bool, paths: Vec<PathBuf> },
     RunExplicit { cmd: OsString, args: Vec<OsString> },
-    Log {
-        selector: Option<String>,
-        grep: Option<String>,
-        lines: Option<LineSpec>,
-        path_only: bool,
-    },
+    Log { selector: Option<String>, grep: Option<String>, lines: Option<LineSpec>, path_only: bool },
     Verify { cmd_and_args: Vec<OsString> },
     Stats(StatsCmd),
     Cache { gc: bool, clear: bool, json: bool },
@@ -97,29 +107,63 @@ pub(crate) enum Action {
 pub(crate) fn detect_runner(tool_name: &str, args: &[OsString]) -> RunnerKind {
     let base = tool_basename(tool_name);
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
-    match eff_tool {
-        "cargo" => classify_cargo(eff_args),
-        "cargo-nextest" | "nextest" => RunnerKind::CargoNextest,
-        "pytest" | "py.test" => RunnerKind::Pytest,
-        "ruff" | "ty" | "pyright" | "mypy" | "flake8" => RunnerKind::PythonCheck,
-        s if is_python_exe(s) => classify_python_dash_m(eff_args),
-        "vitest" => RunnerKind::Vitest,
-        "jest" => RunnerKind::Jest,
-        "oxlint" | "tsc" | "biome" | "eslint" => RunnerKind::JsCheck,
-        "go" => classify_go(eff_args),
-        "golangci-lint" | "staticcheck" => RunnerKind::GoCheck,
-        _ => RunnerKind::Generic,
+    if eff_tool.eq_ignore_ascii_case("cargo") {
+        classify_cargo(eff_args)
+    } else if eff_tool.eq_ignore_ascii_case("cargo-nextest")
+        || eff_tool.eq_ignore_ascii_case("nextest")
+    {
+        RunnerKind::CargoNextest
+    } else if eff_tool.eq_ignore_ascii_case("pytest") || eff_tool.eq_ignore_ascii_case("py.test") {
+        RunnerKind::Pytest
+    } else if eff_tool.eq_ignore_ascii_case("ruff")
+        || eff_tool.eq_ignore_ascii_case("ty")
+        || eff_tool.eq_ignore_ascii_case("pyright")
+        || eff_tool.eq_ignore_ascii_case("mypy")
+        || eff_tool.eq_ignore_ascii_case("flake8")
+    {
+        RunnerKind::PythonCheck
+    } else if is_python_exe(eff_tool) {
+        classify_python_dash_m(eff_args)
+    } else if eff_tool.eq_ignore_ascii_case("vitest") {
+        RunnerKind::Vitest
+    } else if eff_tool.eq_ignore_ascii_case("jest") {
+        RunnerKind::Jest
+    } else if eff_tool.eq_ignore_ascii_case("oxlint")
+        || eff_tool.eq_ignore_ascii_case("tsc")
+        || eff_tool.eq_ignore_ascii_case("biome")
+        || eff_tool.eq_ignore_ascii_case("eslint")
+    {
+        RunnerKind::JsCheck
+    } else if eff_tool.eq_ignore_ascii_case("go") {
+        classify_go(eff_args)
+    } else if eff_tool.eq_ignore_ascii_case("golangci-lint")
+        || eff_tool.eq_ignore_ascii_case("staticcheck")
+    {
+        RunnerKind::GoCheck
+    } else {
+        RunnerKind::Generic
     }
 }
 
 pub(crate) fn tool_basename(s: &str) -> &str {
-    // Strip npm/npx package version suffix (`vitest@latest` -> `vitest`, `@scope/vitest@1.0` -> `vitest`)
-    let base = Path::new(s).file_name().and_then(OsStr::to_str).unwrap_or(s);
-    let no_ext = base
-        .strip_suffix(".exe")
-        .or_else(|| base.strip_suffix(".cmd"))
-        .or_else(|| base.strip_suffix(".bat"))
-        .unwrap_or(base);
+    // Strip both `/` and Windows `\` path components + case-insensitive `.exe`/`.cmd`/`.bat`/`.com`
+    // + npm/npx package version suffix (`vitest@latest` -> `vitest`, `CARGO.EXE` -> `CARGO`).
+    let after_sep = match s.rfind(['/', '\\']) {
+        Some(idx) => &s[idx + 1..],
+        None => s,
+    };
+    let base = Path::new(after_sep).file_name().and_then(OsStr::to_str).unwrap_or(after_sep);
+    let no_ext = if base.len() > 4 && {
+        let tail = &base[base.len() - 4..];
+        tail.eq_ignore_ascii_case(".exe")
+            || tail.eq_ignore_ascii_case(".cmd")
+            || tail.eq_ignore_ascii_case(".bat")
+            || tail.eq_ignore_ascii_case(".com")
+    } {
+        &base[..base.len() - 4]
+    } else {
+        base
+    };
     if let Some((pkg, ver)) = no_ext.rsplit_once('@')
         && !pkg.is_empty()
         && !ver.is_empty()
@@ -131,17 +175,40 @@ pub(crate) fn tool_basename(s: &str) -> &str {
 }
 
 #[inline]
-fn is_python_exe(s: &str) -> bool {
-    matches!(s, "python" | "python3" | "py" | "pypy" | "pypy3")
-        || (s.starts_with("python3.") && s[8..].bytes().all(|b| b.is_ascii_digit()) && s.len() > 8)
-        || (s.starts_with("pypy3.") && s[6..].bytes().all(|b| b.is_ascii_digit()) && s.len() > 6)
+pub(crate) fn is_python_exe(s: &str) -> bool {
+    s.eq_ignore_ascii_case("python")
+        || s.eq_ignore_ascii_case("python3")
+        || s.eq_ignore_ascii_case("py")
+        || s.eq_ignore_ascii_case("pypy")
+        || s.eq_ignore_ascii_case("pypy3")
+        || (s.len() > 8
+            && s[..8].eq_ignore_ascii_case("python3.")
+            && s[8..].bytes().all(|b| b.is_ascii_digit()))
+        || (s.len() > 6
+            && s[..6].eq_ignore_ascii_case("pypy3.")
+            && s[6..].bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn unwrap_polyglot_launcher<'a>(
+#[inline]
+fn lower_ascii_stack<'a>(s: &'a str, buf: &'a mut [u8; 32]) -> &'a str {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        return s;
+    }
+    if s.len() > buf.len() || !s.is_ascii() {
+        return s;
+    }
+    for (i, b) in s.bytes().enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    core::str::from_utf8(&buf[..s.len()]).unwrap_or(s)
+}
+
+pub(crate) fn unwrap_polyglot_launcher<'a>(
     base: &'a str,
     args: &'a [OsString],
 ) -> (&'a str, &'a [OsString]) {
-    match base {
+    let mut lb = [0u8; 32];
+    match lower_ascii_stack(base, &mut lb) {
         "uv" => {
             if args.first().and_then(|a| a.to_str()) == Some("run") {
                 let mut i = 1usize;
@@ -267,7 +334,10 @@ fn unwrap_polyglot_launcher<'a>(
                 }
                 if first == "run"
                     && let Some(inner) = args.get(1).and_then(|a| a.to_str())
-                    && matches!(tool_basename(inner), "vitest" | "jest" | "tsc" | "oxlint" | "biome")
+                    && matches!(
+                        tool_basename(inner),
+                        "vitest" | "jest" | "tsc" | "oxlint" | "biome"
+                    )
                 {
                     return (tool_basename(inner), &args[2..]);
                 }
@@ -386,8 +456,7 @@ pub(crate) fn should_passthrough(
     if is_raw_bypass_env() {
         return true;
     }
-    let force_distill =
-        env::var_os("ZTEST_FORCE_DISTILL").is_some_and(|v| v == "1" || v == "true");
+    let force_distill = env::var_os("ZTEST_FORCE_DISTILL").is_some_and(|v| v == "1" || v == "true");
     if stdout_is_tty && stdin_is_tty && !force_distill {
         return true;
     }
@@ -396,7 +465,8 @@ pub(crate) fn should_passthrough(
     }
     let base = tool_basename(tool_name);
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
-    match eff_tool {
+    let mut lb = [0u8; 32];
+    match lower_ascii_stack(eff_tool, &mut lb) {
         "cargo" => {
             let kind = classify_cargo(eff_args);
             if matches!(kind, RunnerKind::Generic) {
@@ -420,7 +490,9 @@ pub(crate) fn should_passthrough(
             }
         }
         "go" if matches!(classify_go(eff_args), RunnerKind::Generic) => return true,
-        s if is_python_exe(s) && matches!(classify_python_dash_m(eff_args), RunnerKind::Generic) => {
+        s if is_python_exe(s)
+            && matches!(classify_python_dash_m(eff_args), RunnerKind::Generic) =>
+        {
             return true;
         }
         _ => {}
@@ -430,20 +502,28 @@ pub(crate) fn should_passthrough(
 
 pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]) -> bool {
     let base = tool_basename(tool_name);
-    let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
+    let (raw_eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
+    let mut lb = [0u8; 32];
+    let eff_tool = lower_ascii_stack(raw_eff_tool, &mut lb);
     let is_pytest = matches!(eff_tool, "pytest" | "py.test")
         || (is_python_exe(eff_tool) && classify_python_dash_m(eff_args) == RunnerKind::Pytest);
 
     let is_checker_tool = matches!(
         eff_tool,
-        "ruff" | "ty" | "pyright" | "mypy" | "flake8" | "oxlint" | "tsc" | "biome" | "eslint" | "sqruff"
+        "ruff"
+            | "ty"
+            | "pyright"
+            | "mypy"
+            | "flake8"
+            | "oxlint"
+            | "tsc"
+            | "biome"
+            | "eslint"
+            | "sqruff"
     );
     // LSP / daemon subcommands (`ruff server`, `ty server`) must ALWAYS passthrough!
     if is_checker_tool
-        && matches!(
-            eff_args.first().and_then(|a| a.to_str()),
-            Some("server" | "lsp" | "daemon")
-        )
+        && matches!(eff_args.first().and_then(|a| a.to_str()), Some("server" | "lsp" | "daemon"))
     {
         return true;
     }
@@ -558,11 +638,7 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
         if let Some(s) = post_dd[j].to_str() {
             if matches!(
                 s,
-                "--nocapture"
-                    | "--list"
-                    | "--format=json"
-                    | "--format=terse"
-                    | "--format=junit"
+                "--nocapture" | "--list" | "--format=json" | "--format=terse" | "--format=junit"
             ) {
                 return true;
             }
@@ -587,9 +663,7 @@ pub(crate) fn prepare_distilled_args(
     let mut out = Vec::with_capacity(args.len() + 1);
     out.extend_from_slice(args);
     if kind == RunnerKind::Jest
-        && !args.iter().any(|a| {
-            a.to_str().is_some_and(|s| s.starts_with("--watch") || s == "--ci")
-        })
+        && !args.iter().any(|a| a.to_str().is_some_and(|s| s.starts_with("--watch") || s == "--ci"))
     {
         out.push(OsString::from("--watchAll=false"));
     }
@@ -603,9 +677,8 @@ pub(crate) fn parse_ztest_args(args: &[OsString]) -> Result<ParsedCli, String> {
     while idx < args.len() {
         let Some(tok) = args[idx].to_str() else { break };
         if tok == "-C" || tok == "--cwd" {
-            let dir = args
-                .get(idx + 1)
-                .ok_or_else(|| format!("missing directory path after `{tok}`"))?;
+            let dir =
+                args.get(idx + 1).ok_or_else(|| format!("missing directory path after `{tok}`"))?;
             cwd = Some(PathBuf::from(dir));
             idx += 2;
             continue;
@@ -837,9 +910,9 @@ fn parse_log_args(rest: &[OsString]) -> Result<Action, String> {
                     }
                     lines = Some(LineSpec::Range(start, end));
                 } else {
-                    let n = spec_str
-                        .parse::<usize>()
-                        .map_err(|_| format!("expected integer after `--lines`, got `{spec_str}`"))?;
+                    let n = spec_str.parse::<usize>().map_err(|_| {
+                        format!("expected integer after `--lines`, got `{spec_str}`")
+                    })?;
                     lines = Some(LineSpec::Tail(n));
                 }
             }
@@ -865,7 +938,8 @@ fn parse_wrapper_args(rest: &[OsString]) -> Result<(Option<PathBuf>, Vec<String>
         match rest[i].to_str().unwrap_or("") {
             "--dir" => {
                 i += 1;
-                let p = rest.get(i).ok_or_else(|| "expected directory after `--dir`".to_string())?;
+                let p =
+                    rest.get(i).ok_or_else(|| "expected directory after `--dir`".to_string())?;
                 dir = Some(PathBuf::from(p));
             }
             s if !s.starts_with('-') => tools.push(s.to_string()),
@@ -876,31 +950,33 @@ fn parse_wrapper_args(rest: &[OsString]) -> Result<(Option<PathBuf>, Vec<String>
     Ok((dir, tools))
 }
 
+#[cold]
+#[inline(never)]
 pub(crate) fn print_help() {
-    print!(
-        "\
-ztest {ver} — Lossless-on-failure test/build output distiller, smart selector & swarm runner
-
-USAGE:
-  ztest [-C <DIR>] quick [ARGS...]     Run only tests affected by current git diff (fallback: full suite)
-  ztest [-C <DIR>] test [ARGS...]      Smart test run (failed-first + affected priority + distillation)
-  ztest [-C <DIR>] failed [ARGS...]    Re-run only tests that failed on the previous run in this worktree
-  ztest [-C <DIR>] check [--fix] [PATH...]
-                                       Incremental polyglot lint/typecheck cached by file content hash
-  ztest [-C <DIR>] run <CMD> [ARGS...] Run any test/build command with streaming distillation & guardrails
-  ztest [-C <DIR>] log [ID|latest] [--path] [--grep PAT] [--lines N|START:END]
-                                       Inspect byte-exact raw output from ~/.cache/ztest/runs/
-  ztest --verify [CMD ARGS...]         Prove 0 lost failure/location lines & exit-code parity
-  ztest --stats [--json|--enable|--disable|--reset]
-                                       Opt-in token/byte/coalesce/cache savings ledger (off by default)
-  ztest --cache [--gc|--clear|--json]  Inspect, garbage-collect, or clear shared cross-worktree caches
-  ztest --audit-agents [--fix] [--shims] [--cargo-shim]
-                                       Install/verify skills across all 8 coding agents & optional shims
-  ztest --doctor [--json]              Inspect detected runners, PATH wrappers, cache health & guardrails
-  ztest --bench [--mib N] [--json] [DIR]
-                                       Run in-memory distillation throughput & repo latency micro-benchmark
-  ztest --completions <bash|zsh|fish>  Emit shell completion script
-",
-        ver = env!("CARGO_PKG_VERSION")
+    use std::io::Write as _;
+    let msg = concat!(
+        "ztest ",
+        env!("CARGO_PKG_VERSION"),
+        " — Lossless-on-failure test/build output distiller, smart selector & swarm runner\n\n\
+USAGE:\n\
+  ztest [-C <DIR>] quick [ARGS...]     Run only tests affected by current git diff (fallback: full suite)\n\
+  ztest [-C <DIR>] test [ARGS...]      Smart test run (failed-first + affected priority + distillation)\n\
+  ztest [-C <DIR>] failed [ARGS...]    Re-run only tests that failed on the previous run in this worktree\n\
+  ztest [-C <DIR>] check [--fix] [PATH...]\n\
+                                       Incremental polyglot lint/typecheck cached by file content hash\n\
+  ztest [-C <DIR>] run <CMD> [ARGS...] Run any test/build command with streaming distillation & guardrails\n\
+  ztest [-C <DIR>] log [ID|latest] [--path] [--grep PAT] [--lines N|START:END]\n\
+                                       Inspect byte-exact raw output from ~/.cache/ztest/runs/\n\
+  ztest --verify [CMD ARGS...]         Prove 0 lost failure/location lines & exit-code parity\n\
+  ztest --stats [--json|--enable|--disable|--reset]\n\
+                                       Opt-in token/byte/coalesce/cache savings ledger (off by default)\n\
+  ztest --cache [--gc|--clear|--json]  Inspect, garbage-collect, or clear shared cross-worktree caches\n\
+  ztest --audit-agents [--fix] [--shims] [--cargo-shim]\n\
+                                       Install/verify skills across all 8 coding agents & optional shims\n\
+  ztest --doctor [--json]              Inspect detected runners, PATH wrappers, cache health & guardrails\n\
+  ztest --bench [--mib N] [--json] [DIR]\n\
+                                       Run in-memory distillation throughput & repo latency micro-benchmark\n\
+  ztest --completions <bash|zsh|fish>  Emit shell completion script\n"
     );
+    let _ = std::io::stdout().write_all(msg.as_bytes());
 }

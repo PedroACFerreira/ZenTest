@@ -239,13 +239,13 @@ fn extract_go_result_test_name(rest: &str) -> &str {
 impl LanguageParser for GoParser {
     fn feed_line(&mut self, _is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
         if self.kind == RunnerKind::GoCheck {
-            if !line.trim().is_empty() {
+            if !line.trim_ascii().is_empty() {
                 acc.push_diag(line);
             }
             return;
         }
 
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
 
         // Go `-race` detector block (`==================` ... `WARNING: DATA RACE` ... `==================`)
         if line == "==================" {

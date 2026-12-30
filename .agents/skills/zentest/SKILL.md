@@ -1,11 +1,11 @@
 ---
 name: zentest
-description: Use ZenTest (ztest) for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), instant failure reruns (ztest failed), cross-worktree incremental lint/typecheck gates (ztest check), and raw log inspection (ztest log).
+description: Use ZenTest (ztest) across Linux, macOS, Windows, and BSDs for lossless-on-failure test/build output distillation, smart affected-test selection (ztest quick), instant failure reruns (ztest failed), zero-subprocess warm cross-worktree lint/typecheck gates (ztest check), swarm slot throttling, and raw log inspection (ztest log).
 ---
 
 # ZenTest (`ztest`) Agent Guide
 
-`ztest` keeps verification fast and context-window clean across Rust, Python, TypeScript/JS, SQL, and Go without dropping compiler errors, assertion diffs, panics, or failing test logs.
+`ztest` keeps verification fast, cross-platform (Linux, macOS, Windows, BSDs), and context-window clean across Rust, Python, TypeScript/JS, SQL, and Go without dropping compiler errors, assertion diffs, panics, or failing test logs.
 
 ## Core Commands
 
@@ -17,7 +17,7 @@ description: Use ZenTest (ztest) for lossless-on-failure test/build output disti
   ```bash
   ztest failed
   ```
-- Run incremental lint and typecheck (`cargo clippy`/`check`, `ruff` + `ty`, `oxlint`, `sqruff`, `go vet`) using cross-worktree content-addressed stamps:
+- Run parallel incremental lint and typecheck (`cargo clippy`/`check`, `ruff` + `ty`, `oxlint` + `tsc`, `sqruff`, `go vet`) using cross-worktree content-addressed stamps (`~0.3–0.5 ms` warm hit with zero child processes):
   ```bash
   ztest check
   ```
@@ -26,7 +26,7 @@ description: Use ZenTest (ztest) for lossless-on-failure test/build output disti
   ztest run pytest
   ztest run cargo test
   ```
-- Inspect the byte-exact raw spillover log from any failure, or check local token-savings telemetry:
+- Inspect the byte-exact raw spillover log from any failure, check wait-free swarm telemetry, or cap cross-worktree concurrency (`ZTEST_MAX_CONCURRENT=4`):
   ```bash
   ztest log latest --lines 1:80
   ztest log <run_id> --grep AssertionError

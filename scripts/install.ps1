@@ -108,6 +108,16 @@ try {
     $env:ZTEST_AGENT_HOME = $AgentHome
     & $FinalExe @AuditArgs
     if ($LASTEXITCODE -ne 0) { throw "ztest --audit-agents failed with exit code $LASTEXITCODE" }
+
+    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $Parts = if ($UserPath) { $UserPath -split ';' | Where-Object { $_ -ne "" } } else { @() }
+    $NormInstall = $InstallDir.TrimEnd('\')
+    $AlreadyPresent = $Parts | Where-Object { $_.TrimEnd('\') -ieq $NormInstall }
+    if (-not $AlreadyPresent) {
+        $NewUserPath = if ($UserPath -and $UserPath.Trim() -ne "") { "$InstallDir;$UserPath" } else { $InstallDir }
+        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+        $env:PATH = "$InstallDir;$env:PATH"
+    }
     Write-Host "Installed ztest -> $FinalExe"
 } finally {
     if (Test-Path $WorkDir) { Remove-Item -Recurse -Force $WorkDir }

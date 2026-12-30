@@ -1,7 +1,9 @@
-//! Supervised non-blocking streaming child execution + bounded stdout backpressure + passthrough `exec`.
+//! Supervised non-blocking streaming child execution + Win32 Job Object / Unix process-group
+//! tree reaping + cross-worktree concurrency slot leasing + bounded stdout backpressure.
 
 pub(crate) mod orphan;
 pub(crate) mod singleflight;
+pub(crate) mod slots;
 
 use std::{
     env,
@@ -19,7 +21,6 @@ use crate::wrapper::apply_child_wrapper_env;
 const DEFAULT_IDLE_HANG_SECS: u64 = 180;
 #[cfg(unix)]
 const STDOUT_WRITE_STALL_SECS: u64 = 30;
-#[cfg(unix)]
 const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
 
 pub(crate) struct SupervisedRun {
@@ -27,23 +28,20 @@ pub(crate) struct SupervisedRun {
     pub reaped_orphan: bool,
 }
 
-fn configured_idle_timeout() -> Option<Duration> {
+/// Returns `(idle_timeout, explicitly_configured_by_user)`.
+fn configured_idle_timeout() -> (Option<Duration>, bool) {
     if let Some(raw) = env::var_os("ZTEST_IDLE_TIMEOUT_SECS")
         && let Some(s) = raw.to_str()
         && let Ok(n) = s.parse::<u64>()
     {
-        return (n > 0).then(|| Duration::from_secs(n));
+        return ((n > 0).then(|| Duration::from_secs(n)), true);
     }
-    Some(Duration::from_secs(DEFAULT_IDLE_HANG_SECS))
+    (Some(Duration::from_secs(DEFAULT_IDLE_HANG_SECS)), false)
 }
 
 /// Replaces the current `ztest` process via `execvp` on Unix (zero overhead, exact TTY/signal semantics)
-/// or spawns with inherited stdio on Windows.
-pub(crate) fn direct_exec_tool(
-    bin: &Path,
-    args: &[OsString],
-    seen_bins: &std::ffi::OsStr,
-) -> ! {
+/// or spawns with inherited stdio on Windows (preserving full 32-bit exit codes!).
+pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::ffi::OsStr) -> ! {
     crate::sys::restore_file_size_signal();
     let mut cmd = Command::new(bin);
     cmd.args(args);
@@ -72,13 +70,9 @@ pub(crate) fn direct_exec_tool(
     }
 }
 
-/// Runs `bin` with isolated process-group supervision, streaming `stdout` and `stderr` chunks
-/// directly into `on_chunk(is_stderr, bytes)` without buffering unbounded child output in memory.
-///
-/// Reaps the entire child process group BEFORE `child.wait()` (preventing any PID/PGID reuse race!) if:
-/// 1. `ztest` receives `SIGINT` / `SIGTERM` / `SIGHUP` / `SIGQUIT`,
-/// 2. `ztest`'s own stdout pipe/socket closes (`POLLHUP` — caller agent timed out / died), or
-/// 3. The child produces 0 output AND 0 CPU/IO activity for `ZTEST_IDLE_TIMEOUT_SECS`.
+/// Runs `bin` with isolated process-group / Win32 Job Object supervision and cross-worktree
+/// concurrency slot right-sizing, streaming `stdout` and `stderr` chunks directly into
+/// `on_chunk(is_stderr, bytes)` without buffering unbounded child output in memory.
 pub(crate) fn run_supervised_streaming<F>(
     bin: &Path,
     args: &[OsString],
@@ -89,16 +83,7 @@ pub(crate) fn run_supervised_streaming<F>(
 where
     F: FnMut(bool, &[u8]),
 {
-    #[cfg(unix)]
     install_signal_forwarders();
-
-    let mut cmd = Command::new(bin);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    apply_child_wrapper_env(&mut cmd, seen_bins);
-    orphan::configure_isolated_process_group(&mut cmd);
 
     if let Some(sig) = orphan::received_signal() {
         return Ok(SupervisedRun { exit_code: 128 + (sig & 0x7f), reaped_orphan: true });
@@ -108,15 +93,46 @@ where
         return Ok(SupervisedRun { exit_code: 143, reaped_orphan: true });
     }
 
+    // Acquire a crash-safe cross-worktree concurrency slot right before spawning `bin`
+    // (singleflight followers NEVER reach here, so followers hold 0 slots while waiting!).
+    let slot_lease = match slots::acquire_execution_slot() {
+        slots::SlotAcquire::Granted(lease) => lease,
+        slots::SlotAcquire::Aborted(code) => {
+            if code == 143 {
+                crate::stats::record_orphan_reap();
+            }
+            return Ok(SupervisedRun { exit_code: code, reaped_orphan: true });
+        }
+    };
+
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        #[cfg(windows)]
+        {
+            // Strip `\\?\` verbatim prefix so `cmd.exe` batch scripts (`vitest.cmd`) never reject `cwd`!
+            let clean_dir = crate::sys::strip_windows_verbatim(dir.to_path_buf());
+            cmd.current_dir(clean_dir);
+        }
+        #[cfg(not(windows))]
+        {
+            cmd.current_dir(dir);
+        }
+    }
+    apply_child_wrapper_env(&mut cmd, seen_bins);
+    slot_lease.apply_to_command(&mut cmd);
+    orphan::configure_isolated_process_group(&mut cmd);
+
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    let tree_guard = orphan::ChildTreeGuard::attach(&child);
     orphan::register_active_child(child_pid);
 
-    let res = stream_child_pipes(&mut child, child_pid, &mut on_chunk);
+    let res = stream_child_pipes(&mut child, child_pid, &tree_guard, &mut on_chunk);
 
-    // Clear `ACTIVE_CHILD_PGID` inside `stream_child_pipes` BEFORE `child.wait()` reaps the zombie;
-    // repeat here defensively for error paths.
-    orphan::clear_active_child();
+    orphan::clear_active_child(child_pid);
+    drop(tree_guard);
+    drop(slot_lease);
     res
 }
 
@@ -124,6 +140,7 @@ where
 fn stream_child_pipes<F>(
     child: &mut Child,
     child_pid: u32,
+    _tree_guard: &orphan::ChildTreeGuard,
     on_chunk: &mut F,
 ) -> io::Result<SupervisedRun>
 where
@@ -139,7 +156,7 @@ where
     set_nonblocking(out_fd);
     set_nonblocking(err_fd);
 
-    let idle_limit = configured_idle_timeout();
+    let (idle_limit, explicit_idle) = configured_idle_timeout();
     let mut last_activity = Instant::now();
     let mut last_proc_probe = last_activity;
     let mut last_exit_peek = last_activity;
@@ -151,23 +168,21 @@ where
     loop {
         if let Some(sig) = orphan::received_signal() {
             orphan::terminate_process_group(child_pid, Duration::from_millis(250));
-            orphan::clear_active_child();
+            orphan::clear_active_child(child_pid);
             let _ = child.wait();
             return Ok(SupervisedRun { exit_code: 128 + (sig & 0x7f), reaped_orphan: true });
         }
 
-        // Only exit once BOTH pipes hit EOF AND `child` itself has entered zombie state
-        // (`peek_child_exited_nowait`), so a child closing fd 1 & 2 early during teardown is
-        // NEVER prematurely `SIGKILL`ed!
         if out_fd < 0 && err_fd < 0 && orphan::peek_child_exited_nowait(child_pid) {
             break;
         }
 
-        let poll_ms = if child_exited_at.is_some() || (out_fd < 0 && err_fd < 0) { 25 } else { 250 };
+        let poll_ms =
+            if child_exited_at.is_some() || (out_fd < 0 && err_fd < 0) { 25 } else { 250 };
         let stdout_broken = poll_two_fds_and_stdout(out_fd, err_fd, poll_ms);
         if stdout_broken {
             orphan::terminate_process_group(child_pid, Duration::from_millis(200));
-            orphan::clear_active_child();
+            orphan::clear_active_child(child_pid);
             let _ = child.wait();
             crate::stats::record_orphan_reap();
             return Ok(SupervisedRun { exit_code: 143, reaped_orphan: true });
@@ -202,8 +217,6 @@ where
             last_activity = now;
         }
 
-        // Probe child exit independently of `read_any` so a noisy leaked grandchild spamming
-        // stdout/stderr after `child` exits CANNOT keep `ztest` wedged past the 1s hard cap!
         if child_exited_at.is_none()
             && (!read_any || now.duration_since(last_exit_peek) >= Duration::from_millis(50))
         {
@@ -215,15 +228,10 @@ where
 
         if let Some(ex_at) = child_exited_at {
             let post = now.duration_since(ex_at);
-            if post >= Duration::from_secs(1)
-                || (!read_any && post >= POST_EXIT_PIPE_DRAIN_GRACE)
-            {
+            if post >= Duration::from_secs(1) || (!read_any && post >= POST_EXIT_PIPE_DRAIN_GRACE) {
                 break;
             }
-        } else if !read_any
-            && let Some(limit) = idle_limit
-        {
-            // Only probe `/proc` after `>= 5s` of complete pipe silence and at most once per `1s`!
+        } else if !read_any && let Some(limit) = idle_limit {
             let silent_dur = now.duration_since(last_activity);
             if silent_dur >= Duration::from_secs(5)
                 && now.duration_since(last_proc_probe) >= Duration::from_secs(1)
@@ -237,9 +245,14 @@ where
                     last_activity = now;
                 }
             }
-            if now.duration_since(last_activity) >= limit {
+            // Only kill on the default 180s timeout when the OS CPU/IO sampler is supported
+            // (`have_proc_baseline`), OR when the user explicitly set `ZTEST_IDLE_TIMEOUT_SECS`!
+            let can_idle_reap = explicit_idle
+                || have_proc_baseline
+                || cfg!(any(target_os = "linux", target_os = "macos"));
+            if can_idle_reap && now.duration_since(last_activity) >= limit {
                 orphan::terminate_process_group(child_pid, Duration::from_millis(300));
-                orphan::clear_active_child();
+                orphan::clear_active_child(child_pid);
                 let _ = child.wait();
                 crate::stats::record_orphan_reap();
                 let _ = writeln!(
@@ -254,18 +267,17 @@ where
 
     drop(out_pipe);
     drop(err_pipe);
-    // Kill any leaked background grandchild WHILE `child_pid` is still pinned as a zombie,
-    // clear `ACTIVE_CHILD_PGID`, and ONLY THEN reap `child` via `child.wait()`!
     orphan::kill_lingering_pgrp_while_pinned(child_pid);
-    orphan::clear_active_child();
+    orphan::clear_active_child(child_pid);
     let status = child.wait()?;
     Ok(SupervisedRun { exit_code: exit_code_from_status(status), reaped_orphan: false })
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn stream_child_pipes<F>(
     child: &mut Child,
     child_pid: u32,
+    tree_guard: &orphan::ChildTreeGuard,
     on_chunk: &mut F,
 ) -> io::Result<SupervisedRun>
 where
@@ -277,8 +289,9 @@ where
     let err_pipe = child.stderr.take();
     let (tx, rx) = mpsc::sync_channel::<(bool, Vec<u8>)>(64);
 
-    let spawn_reader = |pipe: Option<std::process::ChildStdout>, tx: mpsc::SyncSender<(bool, Vec<u8>)>| {
-        thread::spawn(move || {
+    let spawn_reader = |pipe: Option<std::process::ChildStdout>,
+                        tx: mpsc::SyncSender<(bool, Vec<u8>)>| {
+        thread::Builder::new().name("zt-out".into()).spawn(move || {
             if let Some(mut r) = pipe {
                 let mut buf = [0u8; 32_768];
                 while let Ok(n) = r.read(&mut buf) {
@@ -289,8 +302,9 @@ where
             }
         })
     };
-    let spawn_err = |pipe: Option<std::process::ChildStderr>, tx: mpsc::SyncSender<(bool, Vec<u8>)>| {
-        thread::spawn(move || {
+    let spawn_err = |pipe: Option<std::process::ChildStderr>,
+                     tx: mpsc::SyncSender<(bool, Vec<u8>)>| {
+        thread::Builder::new().name("zt-err".into()).spawn(move || {
             if let Some(mut r) = pipe {
                 let mut buf = [0u8; 32_768];
                 while let Ok(n) = r.read(&mut buf) {
@@ -302,34 +316,128 @@ where
         })
     };
 
-    let h_out = spawn_reader(out_pipe, tx.clone());
-    let h_err = spawn_err(err_pipe, tx);
+    let h_out = spawn_reader(out_pipe, tx.clone())?;
+    let h_err = spawn_err(err_pipe, tx)?;
 
-    let idle_limit = configured_idle_timeout();
+    let (idle_limit, explicit_idle) = configured_idle_timeout();
     let mut last_activity = Instant::now();
+    let mut last_job_probe = last_activity;
+    let mut last_exit_peek = last_activity;
+    let mut last_job_sample = 0u64;
+    let mut have_job_baseline = false;
+    let mut child_exited: Option<(Instant, std::process::ExitStatus)> = None;
+
     loop {
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        if let Some(sig) = orphan::received_signal() {
+            tree_guard.terminate_tree((128 + (sig & 0x7f)) as u32);
+            orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+            orphan::clear_active_child(child_pid);
+            let _ = child.wait();
+            drop(rx);
+            let _ = h_out.join();
+            let _ = h_err.join();
+            return Ok(SupervisedRun { exit_code: 128 + (sig & 0x7f), reaped_orphan: true });
+        }
+
+        if orphan::stdout_pipe_reader_closed() {
+            tree_guard.terminate_tree(143);
+            orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+            orphan::clear_active_child(child_pid);
+            let _ = child.wait();
+            drop(rx);
+            let _ = h_out.join();
+            let _ = h_err.join();
+            crate::stats::record_orphan_reap();
+            return Ok(SupervisedRun { exit_code: 143, reaped_orphan: true });
+        }
+
+        let wait_ms = if child_exited.is_some() { 25 } else { 150 };
+        let mut read_any = false;
+        match rx.recv_timeout(Duration::from_millis(wait_ms)) {
             Ok((is_err, bytes)) => {
-                last_activity = Instant::now();
+                read_any = true;
                 on_chunk(is_err, &bytes);
+                // Drain up to 31 more queued chunks immediately before re-checking exit/signals
+                for _ in 0..31 {
+                    match rx.try_recv() {
+                        Ok((ie, b)) => on_chunk(ie, &b),
+                        Err(_) => break,
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(limit) = idle_limit
-                    && last_activity.elapsed() >= limit
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        let now = Instant::now();
+        if read_any {
+            last_activity = now;
+        }
+
+        // Poll `child.try_wait()` so leaked grandchildren holding inherited stdout/stderr pipes
+        // NEVER hang `ztest.exe` past the 150ms quiet / 1s hard post-exit drain cap!
+        if child_exited.is_none()
+            && (!read_any || now.duration_since(last_exit_peek) >= Duration::from_millis(50))
+        {
+            last_exit_peek = now;
+            if let Ok(Some(st)) = child.try_wait() {
+                child_exited = Some((now, st));
+            }
+        }
+
+        if let Some((ex_at, _)) = child_exited {
+            let post = now.duration_since(ex_at);
+            if post >= Duration::from_secs(1) || (!read_any && post >= POST_EXIT_PIPE_DRAIN_GRACE) {
+                // Reap any lingering grandchildren holding inherited stdout/stderr handles!
+                tree_guard.terminate_tree(1);
+                break;
+            }
+        } else if !read_any && let Some(limit) = idle_limit {
+            let silent_dur = now.duration_since(last_activity);
+            if silent_dur >= Duration::from_secs(5)
+                && now.duration_since(last_job_probe) >= Duration::from_secs(1)
+            {
+                last_job_probe = now;
+                if let Some(sample) = tree_guard.sample_job_activity()
+                    && (!have_job_baseline || sample != last_job_sample)
                 {
-                    orphan::terminate_process_group(child_pid, Duration::from_millis(300));
-                    orphan::clear_active_child();
-                    let _ = child.wait();
-                    return Ok(SupervisedRun { exit_code: 124, reaped_orphan: true });
+                    have_job_baseline = true;
+                    last_job_sample = sample;
+                    last_activity = now;
                 }
+            }
+            if (explicit_idle || have_job_baseline) && now.duration_since(last_activity) >= limit {
+                tree_guard.terminate_tree(124);
+                orphan::terminate_process_group(child_pid, Duration::from_millis(100));
+                orphan::clear_active_child(child_pid);
+                let _ = child.wait();
+                drop(rx);
+                let _ = h_out.join();
+                let _ = h_err.join();
+                crate::stats::record_orphan_reap();
+                let _ = writeln!(
+                    io::stderr(),
+                    "ztest: reaped hung process group (0 output & 0 CPU/IO for {}s)",
+                    limit.as_secs()
+                );
+                return Ok(SupervisedRun { exit_code: 124, reaped_orphan: true });
             }
         }
     }
+
+    // Drain any final in-flight channel messages emitted right before pipe EOF
+    while let Ok((ie, b)) = rx.try_recv() {
+        on_chunk(ie, &b);
+    }
+    drop(rx);
+    tree_guard.terminate_tree(1);
     let _ = h_out.join();
     let _ = h_err.join();
-    orphan::clear_active_child();
-    let status = child.wait()?;
+    orphan::clear_active_child(child_pid);
+    let status = match child_exited {
+        Some((_, st)) => st,
+        None => child.wait()?,
+    };
     Ok(SupervisedRun { exit_code: exit_code_from_status(status), reaped_orphan: false })
 }
 
@@ -356,37 +464,27 @@ fn set_nonblocking(fd: i32) {
 
 #[cfg(unix)]
 fn poll_two_fds_and_stdout(fd_a: i32, fd_b: i32, timeout_ms: i32) -> bool {
+    let stdout_kind = crate::sys::stdout_pipe_or_socket_kind();
     let mut fds = [
         libc::pollfd { fd: fd_a, events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: fd_b, events: libc::POLLIN, revents: 0 },
         libc::pollfd {
-            fd: if crate::sys::stdout_pipe_or_socket_kind() >= 2 {
-                libc::STDOUT_FILENO
-            } else {
-                -1
-            },
-            events: 0,
+            fd: if stdout_kind >= 2 { libc::STDOUT_FILENO } else { -1 },
+            events: orphan::stdout_poll_events(stdout_kind),
             revents: 0,
         },
     ];
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout_ms) };
     if rc > 0 && fds[2].fd >= 0 {
         let rev = fds[2].revents;
-        return (rev & (libc::POLLERR | libc::POLLNVAL)) != 0
-            || ((rev & libc::POLLHUP) != 0 && (rev & libc::POLLOUT) == 0);
+        return (rev & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0;
     }
     false
 }
 
 #[cfg(unix)]
-fn drain_fd_nonblocking<F: FnMut(&[u8])>(
-    fd: i32,
-    buf: &mut [u8],
-    mut on_bytes: F,
-) -> DrainOutcome {
+fn drain_fd_nonblocking<F: FnMut(&[u8])>(fd: i32, buf: &mut [u8], mut on_bytes: F) -> DrainOutcome {
     let mut got_data = false;
-    // Cap to 8 reads (`512 KiB`) per turn so `stream_child_pipes` always re-evaluates signals,
-    // `STDOUT_FILENO` `POLLHUP`, `err_fd`, and the 1s post-exit drain cap even under pipe floods!
     for _ in 0..8 {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
@@ -403,7 +501,11 @@ fn drain_fd_nonblocking<F: FnMut(&[u8])>(
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return if got_data { DrainOutcome::DataAndMore } else { DrainOutcome::WouldBlock };
+            if err.kind() == io::ErrorKind::WouldBlock {
+                return if got_data { DrainOutcome::DataAndMore } else { DrainOutcome::WouldBlock };
+            }
+            // Permanent error (`EIO`, `EBADF`): close descriptor cleanly instead of spinning!
+            return if got_data { DrainOutcome::DataAndEof } else { DrainOutcome::Eof };
         }
     }
     DrainOutcome::DataAndMore
@@ -424,8 +526,7 @@ pub(crate) fn exit_code_from_status(st: std::process::ExitStatus) -> i32 {
 }
 
 /// Writes final distilled bytes to `stdout` without mutating shared `O_NONBLOCK` flags on
-/// inherited `STDOUT_FILENO` open file descriptions (safe when parallel processes share a pipe!)
-/// and without hanging forever if the downstream reader wedged!
+/// inherited `STDOUT_FILENO` open file descriptions and without hanging forever on wedged readers!
 pub(crate) fn write_stdout_patient(bytes: &[u8]) -> io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
@@ -453,11 +554,7 @@ fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
                 format!("interrupted by signal {sig}"),
             ));
         }
-        let mut pfd = libc::pollfd {
-            fd: libc::STDOUT_FILENO,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
+        let mut pfd = libc::pollfd { fd: libc::STDOUT_FILENO, events: libc::POLLOUT, revents: 0 };
         let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
         if rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
@@ -489,13 +586,15 @@ fn write_polled_bounded(mut bytes: &[u8], is_socket: bool) -> io::Result<()> {
                     )
                 }
             } else {
-                // `PIPE_BUF` (4096 B) writes after `POLLOUT` are atomic and non-blocking on pipes
-                // without ever mutating shared `O_NONBLOCK` on `STDOUT_FILENO`!
+                // `PIPE_BUF` (4096 B on Linux, 512 B on macOS/BSD) writes after `POLLOUT` are
+                // guaranteed atomic and non-blocking without mutating shared `O_NONBLOCK`!
+                #[allow(clippy::unnecessary_cast)]
+                const PIPE_ATOM: usize = libc::PIPE_BUF as usize;
                 unsafe {
                     libc::write(
                         libc::STDOUT_FILENO,
                         bytes.as_ptr().cast(),
-                        bytes.len().min(libc::PIPE_BUF),
+                        bytes.len().min(PIPE_ATOM),
                     )
                 }
             };

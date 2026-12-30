@@ -39,9 +39,24 @@ impl RustParser {
 
 impl LanguageParser for RustParser {
     fn feed_line(&mut self, is_stderr: bool, line: &str, acc: &mut DistillAccumulator) {
+        // ULTRA-FAST PATH #0: Inside `State::CompilerWarning`, fold rustc snippet gutter lines
+        // (`  --> ...`, `   |`, `14 | ...`, `   = note: ...`, empty lines) FIRST in ~3 instructions!
+        if self.state == State::CompilerWarning {
+            if line.is_empty() {
+                acc.folded_lines += 1;
+                return;
+            }
+            let t = line.trim_ascii_start();
+            if is_unambiguous_rustc_gutter_nonempty(t) {
+                acc.folded_lines += 1;
+                return;
+            }
+        }
+
         // ULTRA-FAST PATH #1: `libtest` (`cargo test`) per-test lines (`test foo ... ok`)
         // account for >80% of all lines in `cargo test` streams!
         if self.state != State::NextestFailure
+            && line.as_bytes().first() == Some(&b't')
             && let Some(rest) = line.strip_prefix("test ")
         {
             if rest.ends_with(" ... ok") {
@@ -68,27 +83,28 @@ impl LanguageParser for RustParser {
             }
         }
 
-        let trimmed = line.trim_start();
-
-        // ULTRA-FAST PATH #1b: Inside `State::CompilerWarning`, fold rustc snippet gutter lines
-        // (`  --> ...`, `   |`, `14 | ...`, `   = note: ...`) immediately before running general
-        // substring matchers, while letting new `warning:` / `error` / Cargo progress / test lines
-        // transition cleanly!
-        if self.state == State::CompilerWarning && is_unambiguous_rustc_gutter(line, trimmed) {
-            acc.folded_lines += 1;
+        let trimmed = line.trim_ascii_start();
+        let Some(&b0) = trimmed.as_bytes().first() else {
+            match self.state {
+                State::CompilerError
+                | State::CustomBuildFailure
+                | State::LibtestFailures
+                | State::NextestFailure => acc.push_diag_with_stack_filter(line, self.kind),
+                State::CompilerWarning => acc.folded_lines += 1,
+                State::Normal => {}
+            }
             return;
-        }
+        };
 
         // ULTRA-FAST PATH #2: Cargo build / fetch chatter — first-byte dispatched!
-        // Only filter when line comes from stderr, has Cargo's right-aligned leading spaces, or is
-        // an unambiguous `Running unittests` / `Running tests/` / `Doc-tests` banner, so custom
-        // test stdout (`Checking ledger: ...`) is NEVER folded!
         if matches!(self.state, State::Normal | State::CompilerWarning)
+            && matches!(b0, b'C' | b'D' | b'F' | b'L' | b'U' | b'R' | b'B')
             && (is_stderr
                 || line.starts_with("   ")
                 || trimmed.starts_with("Doc-tests ")
                 || trimmed.starts_with("Running unittests ")
                 || trimmed.starts_with("Running tests/")
+                || trimmed.starts_with("Running tests\\")
                 || trimmed.starts_with("Running `"))
             && is_cargo_progress_line(trimmed)
         {
@@ -96,9 +112,7 @@ impl LanguageParser for RustParser {
                 acc.flush_stack();
                 self.state = State::Normal;
             }
-            // Reset per-binary libtest counters when starting a new test/doctest binary so a
-            // previous binary that crashed mid-run without printing `test result:` cannot skew deltas!
-            if matches!(trimmed.as_bytes().first(), Some(b'R' | b'D'))
+            if matches!(b0, b'R' | b'D')
                 && (trimmed.starts_with("Running ") || trimmed.starts_with("Doc-tests "))
             {
                 self.cur_bin_passed = 0;
@@ -110,106 +124,106 @@ impl LanguageParser for RustParser {
             return;
         }
 
-        // `cargo nextest` structured lines (including `TRY n PASS` / `FLAKY` retries!)
-        if let Some((status_kw, after_kw)) = strip_nextest_status_prefix(trimmed) {
-            match status_kw {
-                NextestStatus::Pass | NextestStatus::Flaky => {
-                    if self.state == State::NextestFailure {
-                        acc.flush_stack();
-                        self.state = State::Normal;
+        // `cargo nextest` structured lines (gated on `P|F|L|S|T|A`)
+        if matches!(b0, b'P' | b'F' | b'L' | b'S' | b'T' | b'A') {
+            if let Some((status_kw, after_kw)) = strip_nextest_status_prefix(trimmed) {
+                match status_kw {
+                    NextestStatus::Pass | NextestStatus::Flaky => {
+                        if self.state == State::NextestFailure {
+                            acc.flush_stack();
+                            self.state = State::Normal;
+                        }
+                        if status_kw == NextestStatus::Flaky || trimmed.starts_with("TRY ") {
+                            if let Some(tname) = extract_nextest_target_after_bracket(after_kw) {
+                                acc.remove_failed_target(&tname);
+                            }
+                            if !self.saw_nextest_summary && acc.failed > 0 {
+                                acc.failed -= 1;
+                            }
+                        }
+                        if !self.saw_nextest_summary {
+                            acc.passed += 1;
+                        }
+                        acc.folded_lines += 1;
+                        acc.saw_structured_summary = true;
+                        return;
                     }
-                    if status_kw == NextestStatus::Flaky
-                        || trimmed.starts_with("TRY ")
-                    {
-                        // A retried test eventually passed! Remove its provisional failure target
-                        // and decrement provisional failed count so flaky retries never poison `ztest failed`!
+                    NextestStatus::Leak => {
+                        if self.state == State::NextestFailure {
+                            acc.flush_stack();
+                            self.state = State::Normal;
+                        }
+                        if !self.saw_nextest_summary {
+                            acc.passed += 1;
+                        }
+                        acc.note_non_passing_tail(line);
+                        acc.folded_lines += 1;
+                        acc.saw_structured_summary = true;
+                        return;
+                    }
+                    NextestStatus::Skip => {
+                        if self.state == State::NextestFailure {
+                            acc.flush_stack();
+                            self.state = State::Normal;
+                        }
+                        if !self.saw_nextest_summary {
+                            acc.skipped += 1;
+                        }
+                        acc.folded_lines += 1;
+                        acc.saw_structured_summary = true;
+                        return;
+                    }
+                    NextestStatus::Fail => {
+                        acc.flush_stack();
+                        self.state = State::NextestFailure;
+                        if !self.saw_nextest_summary {
+                            acc.failed += 1;
+                        }
+                        acc.saw_structured_summary = true;
                         if let Some(tname) = extract_nextest_target_after_bracket(after_kw) {
-                            acc.remove_failed_target(&tname);
+                            acc.record_failed_target(&tname);
                         }
-                        if !self.saw_nextest_summary && acc.failed > 0 {
-                            acc.failed -= 1;
-                        }
+                        acc.push_diag(line);
+                        return;
                     }
-                    if !self.saw_nextest_summary {
-                        acc.passed += 1;
-                    }
-                    acc.folded_lines += 1;
-                    acc.saw_structured_summary = true;
-                    return;
-                }
-                NextestStatus::Leak => {
-                    if self.state == State::NextestFailure {
-                        acc.flush_stack();
-                        self.state = State::Normal;
-                    }
-                    if !self.saw_nextest_summary {
-                        acc.passed += 1;
-                    }
-                    acc.note_non_passing_tail(line);
-                    acc.folded_lines += 1;
-                    acc.saw_structured_summary = true;
-                    return;
-                }
-                NextestStatus::Skip => {
-                    if self.state == State::NextestFailure {
-                        acc.flush_stack();
-                        self.state = State::Normal;
-                    }
-                    if !self.saw_nextest_summary {
-                        acc.skipped += 1;
-                    }
-                    acc.folded_lines += 1;
-                    acc.saw_structured_summary = true;
-                    return;
-                }
-                NextestStatus::Fail => {
-                    acc.flush_stack();
-                    self.state = State::NextestFailure;
-                    if !self.saw_nextest_summary {
-                        acc.failed += 1;
-                    }
-                    acc.saw_structured_summary = true;
-                    if let Some(tname) = extract_nextest_target_after_bracket(after_kw) {
-                        acc.record_failed_target(&tname);
-                    }
-                    acc.push_diag(line);
-                    return;
                 }
             }
-        }
 
-        if let Some(rest) = trimmed.strip_prefix("Summary [") {
-            if self.state == State::NextestFailure {
-                acc.flush_stack();
-                self.state = State::Normal;
+            if b0 == b'S'
+                && let Some(rest) = trimmed.strip_prefix("Summary [")
+            {
+                if self.state == State::NextestFailure {
+                    acc.flush_stack();
+                    self.state = State::Normal;
+                }
+                self.saw_nextest_summary = true;
+                parse_nextest_summary(rest, acc);
+                acc.folded_lines += 1;
+                return;
             }
-            self.saw_nextest_summary = true;
-            parse_nextest_summary(rest, acc);
-            acc.folded_lines += 1;
-            return;
         }
 
         // Remaining `libtest` (`cargo test`) banners & footers
         if self.state != State::NextestFailure {
-            if (trimmed.starts_with("running ") && trimmed.ends_with(" tests"))
-                || trimmed.starts_with("running 1 test")
+            if b0 == b'r'
+                && ((trimmed.starts_with("running ") && trimmed.ends_with(" tests"))
+                    || trimmed.starts_with("running 1 test"))
             {
                 acc.saw_structured_summary = true;
                 acc.folded_lines += 1;
                 return;
             }
 
-            // Quiet `cargo test -q` dot progress line (`........` or `...i...`)
             if self.state == State::Normal
+                && matches!(b0, b'.' | b'i')
                 && trimmed.len() >= 2
-                && matches!(trimmed.as_bytes()[0], b'.' | b'i')
                 && trimmed.bytes().all(|b| matches!(b, b'.' | b'i'))
             {
                 acc.folded_lines += 1;
                 return;
             }
 
-            if line == "failures:" {
+            if b0 == b'f' && line == "failures:" {
                 acc.flush_stack();
                 self.state = State::LibtestFailures;
                 self.saw_libtest_failures_banner = true;
@@ -217,7 +231,8 @@ impl LanguageParser for RustParser {
                 return;
             }
 
-            if let Some(rest) = line.strip_prefix("test result: ")
+            if line.as_bytes().first() == Some(&b't')
+                && let Some(rest) = line.strip_prefix("test result: ")
                 && (rest.starts_with("ok.") || rest.starts_with("FAILED."))
                 && rest.contains(" passed;")
                 && rest.contains(" failed;")
@@ -254,7 +269,7 @@ impl LanguageParser for RustParser {
         }
 
         // `build.rs` custom build command failure
-        if trimmed.starts_with("error: failed to run custom build command for ") {
+        if b0 == b'e' && trimmed.starts_with("error: failed to run custom build command for ") {
             acc.flush_stack();
             self.state = State::CustomBuildFailure;
             acc.push_diag(line);
@@ -263,6 +278,7 @@ impl LanguageParser for RustParser {
 
         // Preserve Cargo `Caused by:` process crash / signal lines (`SIGABRT`, `SIGSEGV`, `SIGILL`)
         if is_stderr
+            && matches!(b0, b'C' | b'p')
             && (trimmed.starts_with("Caused by:")
                 || trimmed.starts_with("process didn't exit successfully:"))
         {
@@ -270,11 +286,9 @@ impl LanguageParser for RustParser {
             return;
         }
 
-        // `rustc` / `clippy` / `cargo` error headers — ONLY transition outside active test/build
-        // failure blocks so captured `error:` lines inside a test or `build.rs` never hijack state!
+        // `rustc` / `clippy` / `cargo` error headers
         if matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
-            && (trimmed.starts_with("error[")
-                || trimmed.starts_with("error:")
+            && ((b0 == b'e' && (trimmed.starts_with("error[") || trimmed.starts_with("error:")))
                 || is_short_rustc_error(trimmed))
         {
             if trimmed.starts_with("error: could not compile ") && acc.has_diag() {
@@ -292,7 +306,8 @@ impl LanguageParser for RustParser {
             acc.push_diag(line);
             return;
         }
-        if matches!(self.state, State::LibtestFailures | State::NextestFailure)
+        if b0 == b'e'
+            && matches!(self.state, State::LibtestFailures | State::NextestFailure)
             && trimmed.starts_with("error: test failed, to rerun pass ")
             && acc.has_diag()
         {
@@ -301,14 +316,17 @@ impl LanguageParser for RustParser {
             return;
         }
 
-        // `rustc` / `clippy` warning headers — ONLY outside test/build failure blocks
-        if matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError) {
+        // `rustc` / `clippy` warning headers — gated on `b0 == b'w'`!
+        if b0 == b'w'
+            && matches!(self.state, State::Normal | State::CompilerWarning | State::CompilerError)
+        {
             if let Some(wbody) = trimmed.strip_prefix("warning:") {
                 acc.flush_stack();
-                let wtrim = wbody.trim();
+                let wtrim = wbody.trim_ascii();
                 if wtrim.ends_with("warnings emitted")
                     || wtrim.ends_with("warning emitted")
-                    || (wtrim.contains("generated ") && wtrim.contains(" warning"))
+                    || ((wtrim.ends_with("warning") || wtrim.ends_with("warnings"))
+                        && wtrim.contains("generated "))
                 {
                     self.state = State::Normal;
                     acc.folded_lines += 1;
@@ -328,15 +346,15 @@ impl LanguageParser for RustParser {
             }
         }
 
-        // Linker & stack-overflow errors (`ld:`, `lld:`, `undefined reference to`, `has overflowed its stack`)
+        // Linker & stack-overflow errors
         if is_linker_or_fatal_line(trimmed) {
             self.state = State::CompilerError;
             acc.push_diag(line);
             return;
         }
 
-        // Direct panic on Rust <=1.88 (`thread 'x' panicked at `) AND Rust 1.89+ (`thread 'x' (123) panicked at `)
-        if trimmed.starts_with("thread '") && trimmed.contains(" panicked at ") {
+        // Direct panic on Rust <=1.88 & Rust 1.89+
+        if b0 == b't' && trimmed.starts_with("thread '") && trimmed.contains(" panicked at ") {
             if self.state == State::Normal || self.state == State::CompilerWarning {
                 self.state = State::LibtestFailures;
             }
@@ -455,7 +473,10 @@ fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<Stri
 
 #[inline]
 fn is_short_rustc_error(trimmed: &str) -> bool {
-    trimmed.contains(".rs:") && (trimmed.contains(": error[") || trimmed.contains(": error:"))
+    trimmed.len() >= 14
+        && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some()
+        && trimmed.contains(".rs:")
+        && (trimmed.contains(": error[") || trimmed.contains(": error:"))
 }
 
 #[inline]
@@ -466,9 +487,10 @@ fn is_linker_or_fatal_line(trimmed: &str) -> bool {
         b'c' if trimmed.starts_with("collect2: error:") => true,
         b'f' if trimmed.starts_with("fatal runtime error:") => true,
         _ => {
-            trimmed.contains("undefined reference to ")
-                || trimmed.contains(" undefined symbol:")
-                || trimmed.contains("has overflowed its stack")
+            trimmed.len() >= 20
+                && (trimmed.contains("undefined reference to ")
+                    || trimmed.contains(" undefined symbol:")
+                    || trimmed.contains("has overflowed its stack"))
         }
     }
 }
@@ -495,6 +517,7 @@ fn is_cargo_progress_line(trimmed: &str) -> bool {
         b'R' => {
             trimmed.starts_with("Running unittests ")
                 || trimmed.starts_with("Running tests/")
+                || trimmed.starts_with("Running tests\\")
                 || trimmed.starts_with("Running `")
         }
         b'B' => trimmed.starts_with("Blocking waiting for file lock"),
@@ -516,22 +539,22 @@ fn is_numbered_rustc_gutter(t: &str) -> bool {
 }
 
 #[inline(always)]
-fn is_unambiguous_rustc_gutter(line: &str, t: &str) -> bool {
-    line.is_empty()
-        || match t.as_bytes().first().copied().unwrap_or(0) {
-            b'|' | b'=' => true,
-            b'-' => t.starts_with("-->"),
-            b'n' => t.starts_with("note:"),
-            b'h' => t.starts_with("help:"),
-            b'0'..=b'9' => is_numbered_rustc_gutter(t),
-            _ => false,
-        }
+fn is_unambiguous_rustc_gutter_nonempty(t: &str) -> bool {
+    match t.as_bytes().first().copied().unwrap_or(0) {
+        b'|' | b'=' => true,
+        b'-' => t.starts_with("-->"),
+        b'n' => t.starts_with("note:"),
+        b'h' => t.starts_with("help:"),
+        b'0'..=b'9' => is_numbered_rustc_gutter(t),
+        _ => false,
+    }
 }
 
 #[inline]
 fn is_rustc_snippet_continuation(line: &str) -> bool {
-    let t = line.trim_start();
-    is_unambiguous_rustc_gutter(line, t) || line.starts_with(' ')
+    line.is_empty()
+        || line.starts_with(' ')
+        || is_unambiguous_rustc_gutter_nonempty(line.trim_ascii_start())
 }
 
 fn parse_libtest_counts(rest: &str) -> (usize, usize, usize) {

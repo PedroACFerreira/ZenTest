@@ -152,8 +152,9 @@ else
     Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-musl" ;;
     Darwin-arm64|Darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
     Darwin-x86_64)  TARGET="x86_64-apple-darwin" ;;
+    FreeBSD-amd64|FreeBSD-x86_64) TARGET="x86_64-unknown-freebsd" ;;
     *)
-      echo "install.sh: unsupported prebuilt platform $OS-$ARCH; pass --from-source" >&2
+      echo "install.sh: unsupported prebuilt platform $OS-$ARCH; pass --from-source <checkout> to build natively with cargo" >&2
       exit 1
       ;;
   esac

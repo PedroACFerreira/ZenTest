@@ -50,7 +50,7 @@ impl LanguageParser for PythonParser {
             return;
         }
 
-        let trimmed = line.trim();
+        let trimmed = line.trim_ascii();
 
         // Track `--- Captured stdout/stderr/log ... ---` and nested `pytester` sessions inside `FAILURES`/`ERRORS`
         if self.section == PySection::FailuresOrErrors {

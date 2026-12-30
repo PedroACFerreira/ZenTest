@@ -25,8 +25,16 @@ impl TestScratchDir {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && !p.starts_with("/tmp") && !p.starts_with("/var/tmp"))
             .unwrap_or_else(|| {
-                let home = env::var_os("HOME").expect("HOME set");
-                PathBuf::from(home).join(".cache/scratch")
+                if let Some(local) = env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+                    PathBuf::from(local).join("ztest").join("scratch")
+                } else if let Some(home) = env::var_os("HOME")
+                    .or_else(|| env::var_os("USERPROFILE"))
+                    .filter(|s| !s.is_empty())
+                {
+                    PathBuf::from(home).join(".cache").join("scratch")
+                } else {
+                    env::current_dir().unwrap().join("target").join("scratch")
+                }
             });
         fs::create_dir_all(&base).expect("create scratch base");
         let pid = std::process::id();
@@ -91,8 +99,11 @@ pub fn write_executable(path: &Path, content: &str) {
 }
 
 pub fn prepend_path(bin_dir: &Path) -> String {
-    let cur = env::var("PATH").unwrap_or_default();
-    format!("{}:{cur}", bin_dir.display())
+    let mut parts = vec![bin_dir.to_path_buf()];
+    if let Some(cur) = env::var_os("PATH") {
+        parts.extend(env::split_paths(&cur));
+    }
+    env::join_paths(parts).expect("join PATH").to_string_lossy().into_owned()
 }
 
 pub fn init_git_repo(dir: &Path) {

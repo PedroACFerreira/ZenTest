@@ -1,3 +1,4 @@
+#![cfg(unix)]
 mod common;
 
 use common::{TestScratchDir, git_commit_all, init_git_repo, prepend_path, write_executable};

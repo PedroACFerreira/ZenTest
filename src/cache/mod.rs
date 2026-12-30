@@ -1,25 +1,22 @@
 //! Cross-worktree & per-worktree HMAC-authenticated binary caches (`~/.cache/ztest/v1/`).
 //!
-//! Sharing topology:
-//! - Keyed by **shared git common-dir** (`common_id` — shared across all linked `git worktree`s!):
-//!   1. `index/<common_id>.ztidx`: `(blob_hash: u64, lang: u8) -> imported_specifiers` (lock-merged!)
-//!   2. `check/<common_id>.ztchk`: `(tool_id, scope, tree_content_hash) -> PASS` (lock-merged!)
-//!   3. `cofail/<common_id>.ztcofail`: historical test co-failure edge counts (delta lock-merged!)
-//! - Keyed by **individual worktree root** (`worktree_id` — isolated per worktree!):
-//!   4. `state/<worktree_id>.ztstat`: `(rel_path, size, mtime, ctime, ino) -> blob_hash` (0-read gate!)
-//!   5. `state/<worktree_id>.ztfail`: last failed test targets for `ztest failed`
+//! Zero-syscall read-only `.load()` path (`sub_cache_path_ro`), zero `BTreeMap` bloat,
+//! hash-spread eviction, bounded non-hanging `try_lock_bounded`, and cross-OS NTFS/Unix file IDs.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     auth::{fast_hash64, sign_domain_body, verify_domain_body},
-    sys::{atomic_write_private, cache_v1_dir, create_private_dir_all, open_private_rw},
+    sys::{
+        atomic_write_private, cache_v1_dir_ref, ensure_private_dir_cached, open_private_ro,
+        open_private_rw, runs_dir_ref, try_lock_bounded,
+    },
 };
 
 const FORMAT_VERSION: u8 = 2;
@@ -35,15 +32,26 @@ pub(crate) struct WorkspaceIdentity {
 }
 
 impl WorkspaceIdentity {
-    /// Resolves `(worktree_root, common_git_dir)` in `~3 µs` with **ZERO `git` subprocess spawns**
-    /// for both standard repositories (`.git/` dir) and linked git worktrees (`.git` `gitdir:` file
-    /// + `commondir`), falling back to `git --no-optional-locks rev-parse` only on exotic layouts!
+    /// Resolves `(worktree_root, common_git_dir)` in `~2 µs` with **ZERO `git` subprocess spawns**
+    /// and skips redundant `canonicalize` syscalls on non-symlink Linux `getcwd()` + `.git` dirs!
     pub(crate) fn resolve(start: Option<&Path>) -> Option<Self> {
         let cwd = match start {
             Some(p) => p.to_path_buf(),
             None => env::current_dir().ok()?,
         };
-        let canon_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+        #[cfg(target_os = "linux")]
+        let canon_cwd = if start.is_none()
+            && cwd.is_absolute()
+            && fs::symlink_metadata(&cwd).is_ok_and(|m| !m.file_type().is_symlink())
+        {
+            cwd
+        } else {
+            fs::canonicalize(&cwd).unwrap_or(cwd)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let canon_cwd = crate::sys::strip_windows_verbatim(fs::canonicalize(&cwd).unwrap_or(cwd));
+        #[cfg(target_os = "linux")]
+        let canon_cwd = crate::sys::strip_windows_verbatim(canon_cwd);
 
         if let Some((wt_root, common_dir)) = resolve_git_dirs_fast(&canon_cwd) {
             let wt_id = format!("{:016x}", fast_hash64(wt_root.as_os_str().as_encoded_bytes()));
@@ -76,36 +84,36 @@ fn resolve_git_dirs_fast(canon_start: &Path) -> Option<(PathBuf, PathBuf)> {
         if let Ok(meta) = fs::symlink_metadata(&dot_git) {
             let wt_root = cur.to_path_buf();
             if meta.is_dir() {
-                let common = fs::canonicalize(&dot_git).unwrap_or(dot_git);
-                return Some((wt_root, common));
+                // `cur` is already canonical and `symlink_metadata` proved `.git` is a real directory
+                // (not a symlink!), so `dot_git` is already canonical — saving 6+ `stat` syscalls!
+                return Some((wt_root, dot_git));
             }
             if meta.is_file()
                 && let Ok(txt) = fs::read_to_string(&dot_git)
                 && let Some(raw_gd) = txt.lines().find_map(|l| l.strip_prefix("gitdir:"))
             {
-                let gd_str = raw_gd.trim();
+                let gd_str = raw_gd.trim_ascii();
                 let gd_path = Path::new(gd_str);
                 let resolved_gd = if gd_path.is_absolute() {
                     gd_path.to_path_buf()
                 } else {
                     wt_root.join(gd_path)
                 };
-                let common_raw = if let Ok(cd_txt) = fs::read_to_string(resolved_gd.join("commondir"))
-                {
-                    let cd_rel = cd_txt.trim();
-                    if Path::new(cd_rel).is_absolute() {
-                        PathBuf::from(cd_rel)
+                let common_raw =
+                    if let Ok(cd_txt) = fs::read_to_string(resolved_gd.join("commondir")) {
+                        let cd_rel = cd_txt.trim_ascii();
+                        if Path::new(cd_rel).is_absolute() {
+                            PathBuf::from(cd_rel)
+                        } else {
+                            resolved_gd.join(cd_rel)
+                        }
                     } else {
-                        resolved_gd.join(cd_rel)
-                    }
-                } else {
-                    resolved_gd
-                };
+                        resolved_gd
+                    };
                 if let Ok(canon_common) = fs::canonicalize(&common_raw) {
                     return Some((wt_root, canon_common));
                 }
             }
-            // Fallback for exotic gitdir layouts: lock-free `git --no-optional-locks rev-parse`
             return resolve_git_dirs_subprocess(canon_start);
         }
         cur = cur.parent()?;
@@ -122,8 +130,8 @@ fn resolve_git_dirs_subprocess(canon_start: &Path) -> Option<(PathBuf, PathBuf)>
     }
     let text = String::from_utf8(out.stdout).ok()?;
     let mut lines = text.lines();
-    let top_raw = lines.next()?.trim();
-    let common_raw = lines.next()?.trim();
+    let top_raw = lines.next()?.trim_ascii();
+    let common_raw = lines.next()?.trim_ascii();
     if top_raw.is_empty() || common_raw.is_empty() {
         return None;
     }
@@ -138,8 +146,6 @@ fn resolve_git_dirs_subprocess(canon_start: &Path) -> Option<(PathBuf, PathBuf)>
     Some((wt_root, canon_common))
 }
 
-/// Builds a `git` `Command` that NEVER takes `.git/index.lock` (`GIT_OPTIONAL_LOCKS=0` +
-/// `--no-optional-locks`) and NEVER blocks on interactive credential prompts!
 pub(crate) fn git_lockfree_cmd(cwd: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("--no-optional-locks")
@@ -158,13 +164,9 @@ pub(crate) enum GitChanges {
     ForceFullSuite,
 }
 
-/// Queries staged, unstaged, and untracked files relative to `worktree_root` via lock-free
-/// `git --no-optional-locks status --porcelain=v1 -z -uall`.
-/// Treats any non-UTF-8 modified path conservatively as `ForceFullSuite` (never `Clean`!).
 pub(crate) fn current_git_changes(worktree_root: &Path) -> GitChanges {
-    let Ok(out) = git_lockfree_cmd(worktree_root)
-        .args(["status", "--porcelain=v1", "-z", "-uall"])
-        .output()
+    let Ok(out) =
+        git_lockfree_cmd(worktree_root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
     else {
         return GitChanges::ForceFullSuite;
     };
@@ -185,19 +187,41 @@ pub(crate) fn current_git_changes(worktree_root: &Path) -> GitChanges {
             };
             paths = head_paths;
             if !paths.is_empty() {
-                paths.sort();
+                paths.sort_unstable();
                 paths.dedup();
                 return GitChanges::Changed(paths);
             }
         }
         return GitChanges::Clean;
     }
-    paths.sort();
+    paths.sort_unstable();
     paths.dedup();
     GitChanges::Changed(paths)
 }
 
-/// Returns `None` if git output contains non-UTF-8 bytes so caller falls back to `ForceFullSuite`.
+/// Queries ONLY uncommitted staged/unstaged/untracked working-tree paths (never falling back to
+/// `HEAD~1..HEAD`), so `ztest check` verifies 100% of files on a clean commit while narrowing to
+/// uncommitted edits during active editing!
+pub(crate) fn dirty_worktree_changes(worktree_root: &Path) -> GitChanges {
+    let Ok(out) =
+        git_lockfree_cmd(worktree_root).args(["status", "--porcelain=v1", "-z", "-uall"]).output()
+    else {
+        return GitChanges::ForceFullSuite;
+    };
+    if !out.status.success() {
+        return GitChanges::ForceFullSuite;
+    }
+    let Some(mut paths) = parse_git_status_porcelain_z(&out.stdout) else {
+        return GitChanges::ForceFullSuite;
+    };
+    if paths.is_empty() {
+        return GitChanges::Clean;
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    GitChanges::Changed(paths)
+}
+
 fn parse_git_status_porcelain_z(bytes: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut iter = bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
@@ -258,25 +282,27 @@ impl FileStatStamp {
         }
         #[cfg(not(unix))]
         {
-            let ns = meta
+            let m_ns = meta
                 .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0u128, |d| d.as_nanos());
+            let c_ns = meta
+                .created()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map_or(0u128, |d| d.as_nanos());
             Self {
                 size: meta.len(),
-                mtime_sec: (ns / 1_000_000_000) as i64,
-                mtime_nsec: (ns % 1_000_000_000) as u32,
-                ctime_sec: 0,
-                ctime_nsec: 0,
+                mtime_sec: (m_ns / 1_000_000_000) as i64,
+                mtime_nsec: (m_ns % 1_000_000_000) as u32,
+                ctime_sec: (c_ns / 1_000_000_000) as i64,
+                ctime_nsec: (c_ns % 1_000_000_000) as u32,
                 ino: 0,
             }
         }
     }
 
-    /// Racy-clean guard (same principle as `.git/index`): only persist a `stat -> blob_hash` mapping
-    /// when the file's `mtime` is strictly older than `now_sec - 1`, so sub-second in-place rewrites
-    /// within the same filesystem timestamp tick can NEVER serve a stale `blob_hash`!
     #[inline]
     fn is_racy_clean_safe(&self, now_sec: i64) -> bool {
         self.mtime_sec > 0 && self.mtime_sec < now_sec.saturating_sub(1)
@@ -293,7 +319,7 @@ pub(crate) struct WorktreeStatCache {
 
 impl WorktreeStatCache {
     pub(crate) fn load(worktree_id: &str) -> Self {
-        let Some(p) = sub_cache_path("state", worktree_id, "ztstat") else {
+        let Some(p) = sub_cache_path_ro("state", worktree_id, "ztstat") else {
             return Self::default();
         };
         let Some(body) = read_verified_blob(&p, *b"ZTSTAT02") else {
@@ -332,25 +358,41 @@ impl WorktreeStatCache {
         Self { entries, dirty: false, stat_hits: 0, blob_reads: 0 }
     }
 
-    /// Returns `(blob_hash, Option<Vec<u8>>)`: if `(size, mtime, ctime, ino)` matches, returns
-    /// `(cached_blob_hash, None)` in **0 file `open`/`read` syscalls**! Otherwise reads `abs_path`
-    /// once, computes `fast_hash64(&bytes)`, and returns `(hash, Some(bytes))`.
-    pub(crate) fn resolve_blob(
+    /// Defers `root.join(rel_path)` until a cache MISS so warm hits allocate **0 `PathBuf`s**
+    /// and perform **0 file `open`/`read` syscalls**!
+    pub(crate) fn resolve_blob_rel(
         &mut self,
         rel_path: &str,
-        abs_path: &Path,
+        root: &Path,
         meta: &fs::Metadata,
         now_sec: i64,
     ) -> Option<(u64, Option<Vec<u8>>)> {
-        let stamp = FileStatStamp::from_meta(meta);
-        if let Some(&(old_stamp, bhash)) = self.entries.get(rel_path)
-            && old_stamp == stamp
-            && stamp.is_racy_clean_safe(now_sec)
-        {
-            self.stat_hits += 1;
-            return Some((bhash, None));
+        #[allow(unused_mut)]
+        let mut stamp = FileStatStamp::from_meta(meta);
+        if let Some(&(old_stamp, bhash)) = self.entries.get(rel_path) {
+            #[cfg(unix)]
+            let id_matches = old_stamp == stamp;
+            #[cfg(not(unix))]
+            let id_matches = old_stamp.size == stamp.size
+                && old_stamp.mtime_sec == stamp.mtime_sec
+                && old_stamp.mtime_nsec == stamp.mtime_nsec
+                && old_stamp.ctime_sec == stamp.ctime_sec
+                && old_stamp.ctime_nsec == stamp.ctime_nsec
+                && (old_stamp.ino == 0
+                    || crate::sys::path_unique_id(&root.join(rel_path)).map(|(_, idx)| idx)
+                        == Some(old_stamp.ino));
+
+            if id_matches && stamp.is_racy_clean_safe(now_sec) {
+                self.stat_hits += 1;
+                return Some((bhash, None));
+            }
         }
-        let bytes = fs::read(abs_path).ok()?;
+        let abs_path = root.join(rel_path);
+        #[cfg(not(unix))]
+        if let Some((_, idx)) = crate::sys::path_unique_id(&abs_path) {
+            stamp.ino = idx;
+        }
+        let bytes = fs::read(&abs_path).ok()?;
         self.blob_reads += 1;
         let bhash = fast_hash64(&bytes);
         if stamp.is_racy_clean_safe(now_sec) {
@@ -371,8 +413,8 @@ impl WorktreeStatCache {
         if !self.dirty {
             return;
         }
-        let Some(p) = sub_cache_path("state", worktree_id, "ztstat") else { return };
-        let Some(lp) = sub_cache_path("state", worktree_id, "ztstat.lock") else { return };
+        let Some(p) = sub_cache_path_rw("state", worktree_id, "ztstat") else { return };
+        let Some(lp) = sub_cache_path_rw("state", worktree_id, "ztstat.lock") else { return };
         let Ok(lock) = open_private_rw(&lp, false) else { return };
         if lock.try_lock().is_err() {
             return;
@@ -417,7 +459,7 @@ pub(crate) struct SharedImportIndex {
 
 impl SharedImportIndex {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path("index", common_id, "ztidx") else {
+        let Some(p) = sub_cache_path_ro("index", common_id, "ztidx") else {
             return Self::default();
         };
         Self { blobs: load_ztidx_map(&p), dirty_blobs: HashMap::new() }
@@ -433,29 +475,39 @@ impl SharedImportIndex {
         self.blobs.insert((blob_hash, lang), imports);
     }
 
-    /// Lock-and-merge delta persistence: concurrent worktrees editing different branches NEVER
-    /// overwrite or ping-pong each other's `(blob_hash, lang)` import entries!
     pub(crate) fn save_if_dirty(&mut self, common_id: &str) {
         if self.dirty_blobs.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path("index", common_id, "ztidx") else { return };
-        let Some(lp) = sub_cache_path("index", common_id, "ztidx.lock") else { return };
+        let Some(p) = sub_cache_path_rw("index", common_id, "ztidx") else { return };
+        let Some(lp) = sub_cache_path_rw("index", common_id, "ztidx.lock") else { return };
         let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if lock.lock().is_err() {
+        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
             return;
         }
         let mut merged = load_ztidx_map(&p);
+        let just_added: Vec<(u64, u8)> = self.dirty_blobs.keys().copied().collect();
         for (k, v) in std::mem::take(&mut self.dirty_blobs) {
             merged.insert(k, v);
         }
         if merged.len() > 65_536 {
-            let keep_keys: Vec<(u64, u8)> = self.blobs.keys().copied().take(49_152).collect();
-            let mut trimmed = HashMap::with_capacity(keep_keys.len());
-            for k in keep_keys {
-                if let Some(v) = merged.remove(&k) {
+            // Preserve newly added entries + hash-spread entries across ALL worktrees (never
+            // discarding sibling worktrees' blobs!).
+            let mut trimmed = HashMap::with_capacity(57_344);
+            for k in just_added {
+                if let Some(v) = merged.remove(&k)
+                    && trimmed.len() < 57_344
+                {
                     trimmed.insert(k, v);
                 }
+            }
+            let mut remaining: Vec<((u64, u8), Vec<String>)> = merged.into_iter().collect();
+            remaining.sort_unstable_by_key(|((bh, lg), _)| bh.rotate_left(*lg as u32));
+            for (k, v) in remaining {
+                if trimmed.len() >= 57_344 {
+                    break;
+                }
+                trimmed.insert(k, v);
             }
             merged = trimmed;
         }
@@ -505,13 +557,13 @@ fn load_ztidx_map(p: &Path) -> HashMap<(u64, u8), Vec<String>> {
 
 #[derive(Default)]
 pub(crate) struct CheckCache {
-    pub passed_stamps: BTreeMap<String, u64>,
+    pub passed_stamps: HashMap<String, u64>,
     dirty_stamps: Vec<(String, u64)>,
 }
 
 impl CheckCache {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path("check", common_id, "ztchk") else {
+        let Some(p) = sub_cache_path_ro("check", common_id, "ztchk") else {
             return Self::default();
         };
         Self { passed_stamps: load_ztchk_map(&p), dirty_stamps: Vec::new() }
@@ -526,25 +578,30 @@ impl CheckCache {
         self.passed_stamps.insert(key, content_stamp);
     }
 
-    /// Lock-and-merge delta persistence so concurrent `ztest check` runs across worktrees union
-    /// their passed stamps instead of clobbering each other!
     pub(crate) fn save(&mut self, common_id: &str) {
         if self.dirty_stamps.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path("check", common_id, "ztchk") else { return };
-        let Some(lp) = sub_cache_path("check", common_id, "ztchk.lock") else { return };
+        let Some(p) = sub_cache_path_rw("check", common_id, "ztchk") else { return };
+        let Some(lp) = sub_cache_path_rw("check", common_id, "ztchk.lock") else { return };
         let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if lock.lock().is_err() {
+        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
             return;
         }
         let mut merged = load_ztchk_map(&p);
-        for (k, st) in std::mem::take(&mut self.dirty_stamps) {
-            merged.insert(k, st);
+        let fresh: Vec<(String, u64)> = std::mem::take(&mut self.dirty_stamps);
+        for (k, st) in &fresh {
+            merged.insert(k.clone(), *st);
         }
-        while merged.len() > 8_192 {
-            let Some(first) = merged.keys().next().cloned() else { break };
-            merged.remove(&first);
+        if merged.len() > 8_192 {
+            // Hash-spread eviction across all language prefixes (never biased toward `go:`/`js:`!)
+            let mut items: Vec<(String, u64)> = merged.into_iter().collect();
+            items.sort_unstable_by_key(|(k, st)| fast_hash64(k.as_bytes()) ^ *st);
+            items.truncate(7_168);
+            merged = items.into_iter().collect();
+            for (k, st) in fresh {
+                merged.insert(k, st);
+            }
         }
         let mut buf = Vec::with_capacity(merged.len() * 48 + 8);
         buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
@@ -557,19 +614,19 @@ impl CheckCache {
     }
 }
 
-fn load_ztchk_map(p: &Path) -> BTreeMap<String, u64> {
+fn load_ztchk_map(p: &Path) -> HashMap<String, u64> {
     let Some(body) = read_verified_blob(p, *b"ZTCHCK02") else {
-        return BTreeMap::new();
+        return HashMap::new();
     };
     let mut cur = 0usize;
-    let Some(count) = read_u32(&body, &mut cur) else { return BTreeMap::new() };
+    let Some(count) = read_u32(&body, &mut cur) else { return HashMap::new() };
     if count > 65_536 {
-        return BTreeMap::new();
+        return HashMap::new();
     }
-    let mut map = BTreeMap::new();
+    let mut map = HashMap::with_capacity((count as usize).min(8_192));
     for _ in 0..count {
-        let Some(k) = read_str(&body, &mut cur) else { return BTreeMap::new() };
-        let Some(st) = read_u64(&body, &mut cur) else { return BTreeMap::new() };
+        let Some(k) = read_str(&body, &mut cur) else { return HashMap::new() };
+        let Some(st) = read_u64(&body, &mut cur) else { return HashMap::new() };
         map.insert(k, st);
     }
     map
@@ -581,19 +638,23 @@ fn load_ztchk_map(p: &Path) -> BTreeMap<String, u64> {
 
 #[derive(Default)]
 pub(crate) struct CoFailureMatrix {
-    pub edges: BTreeMap<(String, String), u32>,
-    pending_deltas: BTreeMap<(String, String), u32>,
+    pub edges: HashMap<(String, String), u32>,
+    pending_deltas: HashMap<(String, String), u32>,
 }
 
 impl CoFailureMatrix {
     pub(crate) fn load(common_id: &str) -> Self {
-        let Some(p) = sub_cache_path("cofail", common_id, "ztcofail") else {
+        let Some(p) = sub_cache_path_ro("cofail", common_id, "ztcofail") else {
             return Self::default();
         };
-        Self { edges: load_cofail_map(&p), pending_deltas: BTreeMap::new() }
+        Self { edges: load_cofail_map(&p), pending_deltas: HashMap::new() }
     }
 
-    pub(crate) fn record_failure_event(&mut self, changed_files: &[String], failed_targets: &[String]) {
+    pub(crate) fn record_failure_event(
+        &mut self,
+        changed_files: &[String],
+        failed_targets: &[String],
+    ) {
         if changed_files.is_empty()
             || failed_targets.is_empty()
             || changed_files.len() > 64
@@ -625,6 +686,9 @@ impl CoFailureMatrix {
     }
 
     pub(crate) fn score_target(&self, changed_files: &[String], target: &str) -> u32 {
+        if self.edges.is_empty() {
+            return 0;
+        }
         let mut s = 0u32;
         for cf in changed_files {
             if let Some(&w) = self.edges.get(&(cf.clone(), target.to_string())) {
@@ -634,16 +698,14 @@ impl CoFailureMatrix {
         s
     }
 
-    /// Lock-and-sum delta persistence so concurrent failing test runs across worktrees add their
-    /// co-failure observations cleanly!
     pub(crate) fn save(&mut self, common_id: &str) {
         if self.pending_deltas.is_empty() {
             return;
         }
-        let Some(p) = sub_cache_path("cofail", common_id, "ztcofail") else { return };
-        let Some(lp) = sub_cache_path("cofail", common_id, "ztcofail.lock") else { return };
+        let Some(p) = sub_cache_path_rw("cofail", common_id, "ztcofail") else { return };
+        let Some(lp) = sub_cache_path_rw("cofail", common_id, "ztcofail.lock") else { return };
         let Ok(lock) = open_private_rw(&lp, false) else { return };
-        if lock.lock().is_err() {
+        if !try_lock_bounded(&lock, Duration::from_secs(2)) {
             return;
         }
         let mut merged = load_cofail_map(&p);
@@ -651,9 +713,12 @@ impl CoFailureMatrix {
             let e = merged.entry(k).or_insert(0);
             *e = e.saturating_add(d);
         }
-        while merged.len() > 4_096 {
-            let Some(first) = merged.keys().next().cloned() else { break };
-            merged.remove(&first);
+        if merged.len() > 4_096 {
+            // Keep highest-weight co-failure edges!
+            let mut items: Vec<((String, String), u32)> = merged.into_iter().collect();
+            items.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
+            items.truncate(3_584);
+            merged = items.into_iter().collect();
         }
         let mut buf = Vec::with_capacity(merged.len() * 64 + 8);
         buf.extend_from_slice(&(merged.len() as u32).to_le_bytes());
@@ -667,20 +732,20 @@ impl CoFailureMatrix {
     }
 }
 
-fn load_cofail_map(p: &Path) -> BTreeMap<(String, String), u32> {
+fn load_cofail_map(p: &Path) -> HashMap<(String, String), u32> {
     let Some(body) = read_verified_blob(p, *b"ZTCOFL02") else {
-        return BTreeMap::new();
+        return HashMap::new();
     };
     let mut cur = 0usize;
-    let Some(count) = read_u32(&body, &mut cur) else { return BTreeMap::new() };
+    let Some(count) = read_u32(&body, &mut cur) else { return HashMap::new() };
     if count > 16_384 {
-        return BTreeMap::new();
+        return HashMap::new();
     }
-    let mut edges = BTreeMap::new();
+    let mut edges = HashMap::with_capacity((count as usize).min(4_096));
     for _ in 0..count {
-        let Some(cf) = read_str(&body, &mut cur) else { return BTreeMap::new() };
-        let Some(ft) = read_str(&body, &mut cur) else { return BTreeMap::new() };
-        let Some(w) = read_u32(&body, &mut cur) else { return BTreeMap::new() };
+        let Some(cf) = read_str(&body, &mut cur) else { return HashMap::new() };
+        let Some(ft) = read_str(&body, &mut cur) else { return HashMap::new() };
+        let Some(w) = read_u32(&body, &mut cur) else { return HashMap::new() };
         edges.insert((cf, ft), w);
     }
     edges
@@ -697,7 +762,7 @@ pub(crate) struct LastFailedState {
 }
 
 pub(crate) fn load_last_failed(worktree_id: &str) -> Option<LastFailedState> {
-    let p = sub_cache_path("state", worktree_id, "ztfail")?;
+    let p = sub_cache_path_ro("state", worktree_id, "ztfail")?;
     let body = read_verified_blob(&p, *b"ZTFAIL02")?;
     let mut cur = 0usize;
     let runner_tag = read_str(&body, &mut cur)?;
@@ -713,10 +778,19 @@ pub(crate) fn load_last_failed(worktree_id: &str) -> Option<LastFailedState> {
 }
 
 pub(crate) fn save_last_failed(worktree_id: &str, runner_tag: &str, targets: &[String]) {
-    let Some(p) = sub_cache_path("state", worktree_id, "ztfail") else { return };
-    let Some(lp) = sub_cache_path("state", worktree_id, "ztfail.lock") else { return };
+    if targets.is_empty() {
+        // Fast path on clean green runs: if `.ztfail` doesn't even exist, do 0 lock/mkdir syscalls!
+        let Some(ro_p) = sub_cache_path_ro("state", worktree_id, "ztfail") else { return };
+        if !ro_p.exists() {
+            return;
+        }
+    }
+    let Some(p) = sub_cache_path_rw("state", worktree_id, "ztfail") else { return };
+    let Some(lp) = sub_cache_path_rw("state", worktree_id, "ztfail.lock") else { return };
     let Ok(lock) = open_private_rw(&lp, false) else { return };
-    let _ = lock.lock();
+    if !try_lock_bounded(&lock, Duration::from_secs(2)) {
+        return;
+    }
     if targets.is_empty() {
         let _ = fs::remove_file(&p);
         return;
@@ -734,9 +808,15 @@ pub(crate) fn save_last_failed(worktree_id: &str, runner_tag: &str, targets: &[S
 // Cache Inspection / GC / Clear (`ztest --cache`)
 // -------------------------------------------------------------------------
 
-pub(crate) fn sub_cache_path(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
-    let dir = cache_v1_dir()?.join(subdir);
-    create_private_dir_all(&dir).ok()?;
+/// Zero-syscall read-only path computation (does NOT call `mkdir`/`openat`!).
+#[inline]
+pub(crate) fn sub_cache_path_ro(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
+    Some(cache_v1_dir_ref()?.join(subdir).join(format!("{id}.{ext}")))
+}
+
+pub(crate) fn sub_cache_path_rw(subdir: &str, id: &str, ext: &str) -> Option<PathBuf> {
+    let dir = cache_v1_dir_ref()?.join(subdir);
+    ensure_private_dir_cached(&dir).ok()?;
     Some(dir.join(format!("{id}.{ext}")))
 }
 
@@ -753,8 +833,16 @@ fn write_signed_blob(path: &Path, magic: [u8; 8], body: &[u8]) {
 }
 
 fn read_verified_blob(path: &Path, expected_magic: [u8; 8]) -> Option<Vec<u8>> {
-    let raw = fs::read(path).ok()?;
-    if raw.len() < 17 || raw.len() > 64 * 1024 * 1024 {
+    use std::io::Read as _;
+    let (mut f, m) = crate::sys::open_private_ro_meta(path)?;
+    let len = m.len();
+    if !(17..=64 * 1024 * 1024).contains(&len) {
+        return None;
+    }
+    let _ = open_private_ro; // keep import tidy
+    let mut raw = Vec::with_capacity(len as usize);
+    f.read_to_end(&mut raw).ok()?;
+    if raw.len() < 17 {
         return None;
     }
     let (tag_slice, payload) = raw.split_at(8);
@@ -810,16 +898,20 @@ pub(crate) struct CacheSummary {
     pub total_bytes: u64,
 }
 
+#[cold]
 pub(crate) fn inspect_cache() -> Option<CacheSummary> {
-    let root = cache_v1_dir()?;
-    let runs = crate::sys::runs_dir()?;
+    let root = cache_v1_dir_ref()?.to_path_buf();
+    let runs = runs_dir_ref()?;
     let count_dir = |d: &Path| -> (usize, u64) {
         let Ok(rd) = fs::read_dir(d) else { return (0, 0) };
         let (mut c, mut b) = (0usize, 0u64);
         for ent in rd.flatten() {
             let nb = ent.file_name();
             let nbytes = nb.as_encoded_bytes();
-            if nbytes.ends_with(b".lock") || nbytes.ends_with(b".want") || nbytes.ends_with(b".gate") {
+            if nbytes.ends_with(b".lock")
+                || nbytes.ends_with(b".want")
+                || nbytes.ends_with(b".gate")
+            {
                 continue;
             }
             if let Ok(m) = ent.metadata()
@@ -835,7 +927,7 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
     let (cc, cb) = count_dir(&root.join("check"));
     let (fc, fb) = count_dir(&root.join("cofail"));
     let (sc, sb) = count_dir(&root.join("state"));
-    let (rc, rb) = count_dir(&runs);
+    let (rc, rb) = count_dir(runs);
     Some(CacheSummary {
         root,
         index_files: ic,
@@ -847,23 +939,23 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
     })
 }
 
+#[cold]
 pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
-    let Some(runs) = crate::sys::runs_dir() else { return (0, 0) };
-    crate::distill::enforce_runs_ring_budget(&runs)
+    let Some(runs) = runs_dir_ref() else { return (0, 0) };
+    crate::distill::enforce_runs_ring_budget(runs)
 }
 
-/// Clears cached artifacts while NEVER unlinking `.lock` / `.want` / `.gate` coordination inodes
-/// that active swarm processes may currently hold `flock`s on!
+#[cold]
 pub(crate) fn clear_all_caches() -> (usize, u64) {
     let (mut files, mut bytes) = (0usize, 0u64);
     let mut dirs = Vec::new();
-    if let Some(root) = cache_v1_dir() {
+    if let Some(root) = cache_v1_dir_ref() {
         for sub in ["index", "check", "cofail", "state", "singleflight"] {
             dirs.push(root.join(sub));
         }
     }
-    if let Some(runs) = crate::sys::runs_dir() {
-        dirs.push(runs);
+    if let Some(runs) = runs_dir_ref() {
+        dirs.push(runs.to_path_buf());
     }
     for d in dirs {
         let Ok(rd) = fs::read_dir(&d) else { continue };

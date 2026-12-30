@@ -1,12 +1,18 @@
-//! Smart Affected-Test Selection (`ztest quick`), Failed-First Re-Runner (`ztest failed`), and
-//! Co-Failure-Prioritized Suite Runner (`ztest test`), backed by the zero-read metadata-gated
-//! cross-worktree import index (`state/<worktree_id>.ztstat` + `index/<common_id>.ztidx`).
+//! Affected-test dependency selection (`ztest quick`), co-failure prioritized suite runner
+//! (`ztest test`), and surgical last-failed re-runner (`ztest failed`).
+//!
+//! Zero `BTreeSet` bloat, cross-OS Unix+Windows junction/symlink cycle guard, zero `PathBuf`
+//! allocation on warm stat-cache hits, APFS/NTFS case-insensitive import fallback, sound Cargo
+//! workspace crate-name mapping, and Windows `.cmd`/`.exe`-safe argv batching.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
 };
 
 use crate::{
@@ -14,34 +20,15 @@ use crate::{
         CoFailureMatrix, GitChanges, SharedImportIndex, WorkspaceIdentity, WorktreeStatCache,
         current_git_changes, load_last_failed, now_unix_secs, save_last_failed,
     },
-    cli::RunnerKind,
-    distill::{DistillOutcome, run_distilled_command},
-    wrapper::resolve_real_tool,
+    cli::{
+        Lang, RunnerKind, detect_runner, is_python_exe, prepare_distilled_args,
+        unwrap_polyglot_launcher,
+    },
+    distill::{DistillOutcome, run_distilled_command, run_distilled_command_with_header},
+    sys::{path_unique_id, write_fixed_1dp},
+    wrapper::{ResolvedTool, resolve_real_tool},
 };
 
-const WILDCARD_FAILED_SENTINEL: &str = "*";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lang {
-    Rust,
-    Python,
-    JsTs,
-    Go,
-}
-
-impl Lang {
-    #[inline]
-    pub(crate) fn as_u8(self) -> u8 {
-        match self {
-            Self::Rust => 1,
-            Self::Python => 2,
-            Self::JsTs => 3,
-            Self::Go => 4,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
 struct PrimarySuite {
     lang: Lang,
     tool_name: String,
@@ -50,79 +37,118 @@ struct PrimarySuite {
     base_args: Vec<OsString>,
 }
 
-pub(crate) fn run_smart_quick(passthrough_args: &[OsString]) -> i32 {
+const WILDCARD_FAILED_SENTINEL: &str = "*";
+
+/// OS-safe maximum command-line byte budget per batch (`cmd.exe` = 8,191 chars,
+/// Win32 `CreateProcessW` = 32,767 UTF-16 code units, POSIX = 128 KiB+).
+pub(crate) fn platform_max_argv_bytes(bin: &Path) -> usize {
+    #[cfg(windows)]
+    {
+        if let Some(ext) = bin.extension().and_then(|e| e.to_str())
+            && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            return 7_000;
+        }
+        28_000
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bin;
+        64 * 1024
+    }
+}
+
+/// Prevents path strings starting with `-` from being parsed as CLI flags by child tools.
+#[inline]
+pub(crate) fn safe_rel_arg(rel: &str) -> OsString {
+    if rel.starts_with('-') { OsString::from(format!("./{rel}")) } else { OsString::from(rel) }
+}
+
+/// `ztest quick [CMD ARGS...]`: runs ONLY affected tests (plus co-failure boosted targets).
+pub(crate) fn run_smart_quick(explicit_cmd: &[OsString]) -> i32 {
+    let t0 = Instant::now();
     let Some(ws) = WorkspaceIdentity::resolve(None) else {
-        eprintln!("ztest quick: unable to resolve working directory");
-        return 1;
+        return fallback_explicit_or_err(explicit_cmd, "ztest quick: workspace not found");
     };
+    if !explicit_cmd.is_empty() {
+        return run_explicit_distilled(&ws, explicit_cmd, None);
+    }
     let Some(suite) = detect_primary_suite(&ws.worktree_root) else {
-        eprintln!("ztest quick: no supported test suite (Cargo/pytest/vitest/jest/go) detected");
+        eprintln!("ztest quick: no test suite detected in {}", ws.worktree_root.display());
         return 1;
     };
 
     if !ws.is_git {
-        return execute_full_suite(&ws, &suite, passthrough_args, &[]);
+        return execute_suite(&ws, &suite, Vec::new(), None, &[], true, &[]);
     }
 
-    // ULTRA-FAST SHORT-CIRCUIT: check `git status` BEFORE walking files or loading `.ztidx`!
-    match current_git_changes(&ws.worktree_root) {
+    let changed = match current_git_changes(&ws.worktree_root) {
         GitChanges::Clean => {
-            crate::stats::record_quick_selection(1);
-            println!("PASS ztest quick: working tree clean (0 changed files; 0 tests needed)");
-            0
+            if let Some(lf) = load_last_failed(&ws.worktree_id)
+                && !lf.targets.is_empty()
+            {
+                return run_last_failed(&[]);
+            }
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            let mut ms_str = String::with_capacity(12);
+            write_fixed_1dp(&mut ms_str, (elapsed_us + 50) / 100);
+            let msg = format!(
+                "ztest quick: clean worktree & 0 prior failures -> 0 tests needed ({ms_str}ms)\n"
+            );
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(msg.as_bytes());
+            crate::stats::record_quick_selection(0);
+            crate::stats::record_distilled_run(4096, msg.len() as u64, true, elapsed_us);
+            return 0;
         }
         GitChanges::ForceFullSuite => {
-            crate::stats::record_quick_selection(0);
-            execute_full_suite(&ws, &suite, passthrough_args, &[])
+            return execute_suite(&ws, &suite, Vec::new(), None, &[], true, &[]);
         }
-        GitChanges::Changed(changed) => {
-            let graph = build_or_load_repo_graph(&ws);
-            match select_affected_tests(&ws.worktree_root, &suite, &graph, &changed) {
-                SelectionPlan::RunNothing => {
-                    let total_tests = graph
-                        .files
-                        .iter()
-                        .filter(|f| is_test_file(suite.lang, f))
-                        .count()
-                        .max(1);
-                    crate::stats::record_quick_selection(total_tests as u64);
-                    println!(
-                        "PASS ztest quick: {} non-code file{} changed (0 affected tests)",
-                        changed.len(),
-                        if changed.len() == 1 { "" } else { "s" }
-                    );
-                    0
-                }
-                SelectionPlan::FullSuite => {
-                    crate::stats::record_quick_selection(0);
-                    execute_full_suite(&ws, &suite, passthrough_args, &changed)
-                }
-                SelectionPlan::Narrowed { extra_args, skipped_count } => {
-                    crate::stats::record_quick_selection(skipped_count as u64);
-                    execute_narrowed_suite(
-                        &ws,
-                        &suite,
-                        &extra_args,
-                        passthrough_args,
-                        &changed,
-                        skipped_count,
-                    )
-                }
+        GitChanges::Changed(c) => c,
+    };
+
+    let graph = build_or_load_repo_graph(&ws, None);
+    let plan = select_affected_tests(&ws, &suite, &graph, &changed);
+
+    match plan {
+        SelectionPlan::RunNothing => {
+            if let Some(lf) = load_last_failed(&ws.worktree_id)
+                && !lf.targets.is_empty()
+            {
+                return run_last_failed(&[]);
             }
+            let elapsed_us = t0.elapsed().as_micros() as u64;
+            let mut ms_str = String::with_capacity(12);
+            write_fixed_1dp(&mut ms_str, (elapsed_us + 50) / 100);
+            let msg = format!(
+                "ztest quick: {} changed non-code file(s) affect 0 tests ({ms_str}ms)\n",
+                changed.len()
+            );
+            let mut stdout = io::stdout().lock();
+            let _ = stdout.write_all(msg.as_bytes());
+            crate::stats::record_quick_selection(0);
+            crate::stats::record_distilled_run(4096, msg.len() as u64, true, elapsed_us);
+            0
+        }
+        SelectionPlan::FullSuite => {
+            execute_suite(&ws, &suite, Vec::new(), None, &changed, true, &[])
+        }
+        SelectionPlan::Narrowed { extra_args, skipped_count } => {
+            crate::stats::record_quick_selection(skipped_count as u64);
+            let scope_strs: Vec<String> =
+                extra_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let note = format!("{skipped_count} unaffected skipped");
+            execute_suite(&ws, &suite, extra_args, Some(&note), &changed, false, &scope_strs)
         }
     }
 }
 
-pub(crate) fn run_smart_test(passthrough_args: &[OsString]) -> i32 {
+/// `ztest test [CMD ARGS...]`: runs the FULL suite with fail-fast prioritization (`last_failed`
+/// -> `affected` -> `co_failure` -> rest), batched safely within OS argv limits!
+pub(crate) fn run_smart_test(explicit_cmd: &[OsString]) -> i32 {
     let Some(ws) = WorkspaceIdentity::resolve(None) else {
-        eprintln!("ztest test: unable to resolve working directory");
-        return 1;
+        return fallback_explicit_or_err(explicit_cmd, "ztest test: workspace not found");
     };
-    let Some(suite) = detect_primary_suite(&ws.worktree_root) else {
-        eprintln!("ztest test: no supported test suite detected");
-        return 1;
-    };
-
     let changed = if ws.is_git {
         match current_git_changes(&ws.worktree_root) {
             GitChanges::Changed(c) => c,
@@ -131,204 +157,258 @@ pub(crate) fn run_smart_test(passthrough_args: &[OsString]) -> i32 {
     } else {
         Vec::new()
     };
-
-    // File-ordered runners (`pytest`, `vitest`, `jest`) run previously-failed + highest co-failure +
-    // directly-affected test files FIRST while still running 100% of the suite!
-    if passthrough_args.is_empty()
-        && matches!(suite.lang, Lang::Python | Lang::JsTs)
-        && let Some(ordered_files) = prioritize_all_test_files(&ws, &suite, &changed)
-    {
-        let mut args = suite.base_args.clone();
-        for f in ordered_files {
-            args.push(safe_rel_arg(&f));
-        }
-        return run_and_record(&ws, &suite, &args, &changed);
-    }
-
-    execute_full_suite(&ws, &suite, passthrough_args, &changed)
-}
-
-pub(crate) fn run_last_failed(passthrough_args: &[OsString]) -> i32 {
-    let Some(ws) = WorkspaceIdentity::resolve(None) else {
-        eprintln!("ztest failed: unable to resolve working directory");
-        return 1;
-    };
-    let Some(last) = load_last_failed(&ws.worktree_id) else {
-        println!("PASS ztest failed: no failed tests recorded for this worktree");
-        return 0;
-    };
-    if last.targets.is_empty() {
-        println!("PASS ztest failed: no failed tests recorded for this worktree");
-        return 0;
+    if !explicit_cmd.is_empty() {
+        return run_explicit_distilled(&ws, explicit_cmd, Some(&changed));
     }
     let Some(suite) = detect_primary_suite(&ws.worktree_root) else {
-        eprintln!("ztest failed: no supported test suite detected");
+        eprintln!("ztest test: no test suite detected in {}", ws.worktree_root.display());
         return 1;
     };
 
-    // If the previous run failed at compile/collection time (`"*"` sentinel) or runner changed,
-    // re-run the full suite so `ztest failed` NEVER falsely reports PASS!
-    if last.runner_tag != suite.runner_tag
-        || last.targets.iter().any(|t| t == WILDCARD_FAILED_SENTINEL)
+    if matches!(suite.kind, RunnerKind::Pytest | RunnerKind::Vitest | RunnerKind::Jest)
+        && let Some(ordered_files) = prioritize_all_test_files(&ws, &suite, &changed)
     {
-        return execute_full_suite(&ws, &suite, passthrough_args, &[]);
+        let extra: Vec<OsString> = ordered_files.into_iter().map(|p| safe_rel_arg(&p)).collect();
+        return execute_suite(&ws, &suite, extra, Some("fail-fast ordered"), &changed, true, &[]);
     }
 
-    let mut args = suite.base_args.clone();
-    match suite.kind {
+    execute_suite(&ws, &suite, Vec::new(), None, &changed, true, &[])
+}
+
+/// `ztest failed [CMD ARGS...]`: re-runs ONLY targets that failed in the previous run.
+pub(crate) fn run_last_failed(explicit_cmd: &[OsString]) -> i32 {
+    let Some(ws) = WorkspaceIdentity::resolve(None) else {
+        return fallback_explicit_or_err(explicit_cmd, "ztest failed: workspace not found");
+    };
+    let Some(lf) = load_last_failed(&ws.worktree_id) else {
+        let msg = b"ztest failed: no failed tests recorded in this worktree\n";
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(msg);
+        return 0;
+    };
+    if lf.targets.is_empty() {
+        let msg = b"ztest failed: no failed tests recorded in this worktree\n";
+        let mut stdout = io::stdout().lock();
+        let _ = stdout.write_all(msg);
+        return 0;
+    }
+
+    let is_wildcard = lf.targets.iter().any(|t| t == WILDCARD_FAILED_SENTINEL);
+
+    if !explicit_cmd.is_empty() {
+        let (head, tail) = explicit_cmd.split_first().unwrap();
+        let head_s = head.to_string_lossy();
+        let (eff_tool, eff_tail) = unwrap_polyglot_launcher(&head_s, tail);
+        let kind = detect_runner(eff_tool, eff_tail);
+        let mut augmented = explicit_cmd.to_vec();
+        if !is_wildcard {
+            append_failed_target_args(kind, &lf.targets, &mut augmented);
+        }
+        return run_explicit_distilled_scoped(&ws, &augmented, None, true, &lf.targets);
+    }
+
+    if let Some(suite) = suite_for_runner_tag(&ws.worktree_root, &lf.runner_tag)
+        .or_else(|| detect_primary_suite(&ws.worktree_root))
+    {
+        if is_wildcard || lf.runner_tag != suite.runner_tag {
+            return execute_suite(
+                &ws,
+                &suite,
+                Vec::new(),
+                Some("re-running after build/collection failure"),
+                &[],
+                true,
+                &[],
+            );
+        }
+        if suite.kind == RunnerKind::GoTest {
+            return run_chunked_go_failed(&ws, &suite, &lf.targets);
+        }
+        let mut extra = Vec::new();
+        append_failed_target_args(suite.kind, &lf.targets, &mut extra);
+        let note = format!("re-running {} failed target(s)", lf.targets.len());
+        return execute_suite(&ws, &suite, extra, Some(&note), &[], false, &lf.targets);
+    }
+
+    eprintln!("ztest failed: unable to resolve test runner for worktree");
+    1
+}
+
+fn run_chunked_go_failed(ws: &WorkspaceIdentity, suite: &PrimarySuite, targets: &[String]) -> i32 {
+    let Ok(resolved) = resolve_real_tool(&suite.tool_name) else {
+        eprintln!("ztest failed: `go` binary not found");
+        return 127;
+    };
+    let max_bytes = platform_max_argv_bytes(&resolved.path);
+    let mut batches: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_targets = Vec::new();
+    for t in targets {
+        let piece = format!("^{}$", regex_escape(t));
+        if !cur.is_empty() && cur.len() + piece.len() + 1 > max_bytes {
+            batches.push((std::mem::take(&mut cur), std::mem::take(&mut cur_targets)));
+        }
+        if !cur.is_empty() {
+            cur.push('|');
+        }
+        cur.push_str(&piece);
+        cur_targets.push(t.clone());
+    }
+    if !cur.is_empty() {
+        batches.push((cur, cur_targets));
+    }
+    let total_batches = batches.len();
+    let mut first_fail = 0i32;
+    for (batch_re, batch_targets) in batches {
+        let extra = vec!["./...".into(), "-run".into(), OsString::from(batch_re)];
+        let rc = execute_suite(ws, suite, extra, None, &[], total_batches == 1, &batch_targets);
+        if rc != 0 && first_fail == 0 {
+            first_fail = rc;
+        }
+    }
+    first_fail
+}
+
+fn suite_for_runner_tag(root: &Path, runner_tag: &str) -> Option<PrimarySuite> {
+    match runner_tag {
+        "pytest" if resolve_real_tool("pytest").is_ok() => Some(PrimarySuite {
+            lang: Lang::Python,
+            tool_name: "pytest".into(),
+            runner_tag: "pytest".into(),
+            kind: RunnerKind::Pytest,
+            base_args: Vec::new(),
+        }),
+        "unittest" => resolve_python_tool().map(|py| PrimarySuite {
+            lang: Lang::Python,
+            tool_name: py,
+            runner_tag: "unittest".into(),
+            kind: RunnerKind::Unittest,
+            base_args: vec!["-m".into(), "unittest".into()],
+        }),
+        "vitest" if resolve_real_tool("vitest").is_ok() => Some(PrimarySuite {
+            lang: Lang::JsTs,
+            tool_name: "vitest".into(),
+            runner_tag: "vitest".into(),
+            kind: RunnerKind::Vitest,
+            base_args: vec!["run".into()],
+        }),
+        "jest" if resolve_real_tool("jest").is_ok() => Some(PrimarySuite {
+            lang: Lang::JsTs,
+            tool_name: "jest".into(),
+            runner_tag: "jest".into(),
+            kind: RunnerKind::Jest,
+            base_args: vec!["--watchAll=false".into()],
+        }),
+        "go-test" if resolve_real_tool("go").is_ok() => Some(PrimarySuite {
+            lang: Lang::Go,
+            tool_name: "go".into(),
+            runner_tag: "go-test".into(),
+            kind: RunnerKind::GoTest,
+            base_args: vec!["test".into()],
+        }),
+        "cargo-nextest"
+            if root.join("Cargo.toml").is_file() && resolve_real_tool("cargo-nextest").is_ok() =>
+        {
+            Some(PrimarySuite {
+                lang: Lang::Rust,
+                tool_name: "cargo".into(),
+                runner_tag: "cargo-nextest".into(),
+                kind: RunnerKind::CargoNextest,
+                base_args: vec!["nextest".into(), "run".into()],
+            })
+        }
+        "cargo-test" if root.join("Cargo.toml").is_file() && resolve_real_tool("cargo").is_ok() => {
+            Some(PrimarySuite {
+                lang: Lang::Rust,
+                tool_name: "cargo".into(),
+                runner_tag: "cargo-test".into(),
+                kind: RunnerKind::CargoTest,
+                base_args: vec!["test".into()],
+            })
+        }
+        _ => None,
+    }
+}
+
+fn append_failed_target_args(kind: RunnerKind, targets: &[String], out: &mut Vec<OsString>) {
+    match kind {
         RunnerKind::Pytest => {
-            for t in &last.targets {
-                args.push(safe_rel_arg(t));
+            for t in targets {
+                out.push(safe_rel_arg(t));
             }
         }
         RunnerKind::Unittest => {
-            for t in &last.targets {
-                args.push(OsString::from(t));
+            for t in targets {
+                out.push(OsString::from(t));
             }
-        }
-        RunnerKind::Vitest | RunnerKind::Jest => {
-            for t in &last.targets {
-                args.push(safe_rel_arg(t));
-            }
-        }
-        RunnerKind::GoTest => {
-            // Chunk `-run` regex into <= 64 KiB batches so thousands of failed table-driven
-            // subtests NEVER hit Linux `MAX_ARG_STRLEN` (`E2BIG` at 128 KiB)!
-            let mut batches: Vec<(String, Vec<String>)> = Vec::new();
-            let mut cur = String::new();
-            let mut cur_targets = Vec::new();
-            for t in &last.targets {
-                let piece = format!("^{}$", regex_escape(t));
-                if !cur.is_empty() && cur.len() + piece.len() + 1 > 64 * 1024 {
-                    batches.push((std::mem::take(&mut cur), std::mem::take(&mut cur_targets)));
-                }
-                if !cur.is_empty() {
-                    cur.push('|');
-                }
-                cur.push_str(&piece);
-                cur_targets.push(t.clone());
-            }
-            if !cur.is_empty() {
-                batches.push((cur, cur_targets));
-            }
-            let total_batches = batches.len();
-            let mut first_fail = 0i32;
-            for (batch_re, batch_targets) in batches {
-                let mut b_args = suite.base_args.clone();
-                b_args.push("./...".into());
-                b_args.push("-run".into());
-                b_args.push(OsString::from(batch_re));
-                b_args.extend_from_slice(passthrough_args);
-                let rc = run_and_record_scoped(
-                    &ws,
-                    &suite,
-                    &b_args,
-                    &[],
-                    total_batches == 1,
-                    &batch_targets,
-                );
-                if rc != 0 && first_fail == 0 {
-                    first_fail = rc;
-                }
-            }
-            return first_fail;
         }
         RunnerKind::CargoNextest => {
-            for t in &last.targets {
-                args.push("-E".into());
-                args.push(OsString::from(format!("test(={t})")));
+            let expr = targets
+                .iter()
+                .map(|t| format!("test(={})", t.replace(')', "\\)")))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if !expr.is_empty() {
+                out.push("-E".into());
+                out.push(OsString::from(expr));
             }
         }
         RunnerKind::CargoTest => {
-            // `cargo test` accepts at most 1 positional filter (`cargo test a b` fails clap!).
-            if last.targets.len() == 1 {
-                args.push(OsString::from(&last.targets[0]));
-            } else if last.targets.len() <= 8 {
-                let mut first_fail = 0i32;
-                for t in &last.targets {
-                    let mut t_args = suite.base_args.clone();
-                    t_args.push(OsString::from(t));
-                    t_args.extend_from_slice(passthrough_args);
-                    let scope = std::slice::from_ref(t);
-                    let rc = run_and_record_scoped(&ws, &suite, &t_args, &[], false, scope);
-                    if rc != 0 && first_fail == 0 {
-                        first_fail = rc;
-                    }
-                }
-                return first_fail;
-            } else {
-                return execute_full_suite(&ws, &suite, passthrough_args, &[]);
+            if targets.len() == 1 {
+                out.push(OsString::from(&targets[0]));
             }
         }
-        _ => {}
+        RunnerKind::GoTest => {
+            let joined = targets
+                .iter()
+                .map(|t| format!("^{}$", regex_escape(t)))
+                .collect::<Vec<_>>()
+                .join("|");
+            out.push("./...".into());
+            out.push("-run".into());
+            out.push(OsString::from(joined));
+        }
+        RunnerKind::Vitest | RunnerKind::Jest => {
+            let mut files = Vec::new();
+            let mut names = Vec::new();
+            for t in targets {
+                if let Some((f, n)) = t.split_once("::") {
+                    if !f.is_empty() && !files.iter().any(|x| x == f) {
+                        files.push(f.to_string());
+                    }
+                    if !n.is_empty() {
+                        names.push(regex_escape(n));
+                    }
+                } else if t.contains('.') || t.contains('/') {
+                    if !files.iter().any(|x| x == t) {
+                        files.push(t.clone());
+                    }
+                } else {
+                    names.push(regex_escape(t));
+                }
+            }
+            for f in files {
+                out.push(safe_rel_arg(&f));
+            }
+            if !names.is_empty() {
+                out.push("-t".into());
+                out.push(OsString::from(names.join("|")));
+            }
+        }
+        RunnerKind::CargoCheck
+        | RunnerKind::PythonCheck
+        | RunnerKind::JsCheck
+        | RunnerKind::GoCheck
+        | RunnerKind::Generic => {}
     }
-    args.extend_from_slice(passthrough_args);
-    run_and_record_scoped(&ws, &suite, &args, &[], true, &[])
 }
 
-#[inline]
-fn safe_rel_arg(rel: &str) -> OsString {
-    if rel.starts_with('-') {
-        OsString::from(format!("./{rel}"))
-    } else {
-        OsString::from(rel)
-    }
-}
-
-fn execute_full_suite(
+#[allow(clippy::too_many_arguments)]
+fn execute_suite(
     ws: &WorkspaceIdentity,
     suite: &PrimarySuite,
-    passthrough_args: &[OsString],
-    changed: &[String],
-) -> i32 {
-    let mut args = suite.base_args.clone();
-    if suite.kind == RunnerKind::GoTest && passthrough_args.is_empty() {
-        args.push("./...".into());
-    }
-    args.extend_from_slice(passthrough_args);
-    run_and_record_scoped(ws, suite, &args, changed, true, &[])
-}
-
-fn execute_narrowed_suite(
-    ws: &WorkspaceIdentity,
-    suite: &PrimarySuite,
-    extra_args: &[OsString],
-    passthrough_args: &[OsString],
-    changed: &[String],
-    skipped_count: usize,
-) -> i32 {
-    let mut args = suite.base_args.clone();
-    args.extend_from_slice(extra_args);
-    args.extend_from_slice(passthrough_args);
-    let executed_scope: Vec<String> =
-        extra_args.iter().filter_map(|a| a.to_str().map(str::to_string)).collect();
-    let code = run_and_record_scoped(
-        ws,
-        suite,
-        &args,
-        changed,
-        skipped_count == 0,
-        &executed_scope,
-    );
-    if code == 0 && skipped_count > 0 {
-        println!("[ztest quick: {skipped_count} unaffected test file(s)/crate(s) skipped]");
-    }
-    code
-}
-
-fn run_and_record(
-    ws: &WorkspaceIdentity,
-    suite: &PrimarySuite,
-    args: &[OsString],
-    changed_files: &[String],
-) -> i32 {
-    run_and_record_scoped(ws, suite, args, changed_files, true, &[])
-}
-
-fn run_and_record_scoped(
-    ws: &WorkspaceIdentity,
-    suite: &PrimarySuite,
-    args: &[OsString],
+    extra_args: Vec<OsString>,
+    header_note: Option<&str>,
     changed_files: &[String],
     full_scope: bool,
     executed_scope: &[String],
@@ -340,29 +420,273 @@ fn run_and_record_scoped(
             return 127;
         }
     };
-    let out: DistillOutcome = run_distilled_command(
+    let is_file_list =
+        matches!(suite.kind, RunnerKind::Pytest | RunnerKind::Vitest | RunnerKind::Jest)
+            && !extra_args.is_empty()
+            && !extra_args.iter().any(|a| a == "-t");
+
+    let max_bytes = platform_max_argv_bytes(&resolved.path);
+    let total_extra_bytes: usize = extra_args.iter().map(|a| a.as_encoded_bytes().len() + 8).sum();
+
+    if !is_file_list || total_extra_bytes <= max_bytes {
+        let mut raw_args = suite.base_args.clone();
+        raw_args.extend(extra_args);
+        let final_args = prepare_distilled_args(&suite.tool_name, &raw_args, suite.kind);
+        let out = run_distilled_command_with_header(
+            &resolved.path,
+            &suite.tool_name,
+            &final_args,
+            Some(&ws.worktree_root),
+            &resolved.next_seen,
+            suite.kind,
+            header_note,
+        );
+        if !out.coalesced {
+            persist_run_learnings(
+                ws,
+                &suite.runner_tag,
+                &out,
+                changed_files,
+                full_scope,
+                executed_scope,
+            );
+        } else if out.exit_code != 0
+            && !out.failed_targets.is_empty()
+            && load_last_failed(&ws.worktree_id).is_none_or(|lf| lf.targets.is_empty())
+        {
+            save_last_failed(&ws.worktree_id, &suite.runner_tag, &out.failed_targets);
+        }
+        return out.exit_code;
+    }
+
+    // Multi-batch execution when file list exceeds OS argv limits (`cmd.exe` 7 KiB / Win32 28 KiB / Unix 64 KiB)
+    execute_batched_file_suite(
+        ws,
+        suite,
+        &resolved,
+        &extra_args,
+        header_note,
+        changed_files,
+        max_bytes,
+        full_scope,
+        executed_scope,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_batched_file_suite(
+    ws: &WorkspaceIdentity,
+    suite: &PrimarySuite,
+    resolved: &ResolvedTool,
+    extra_args: &[OsString],
+    header_note: Option<&str>,
+    changed_files: &[String],
+    max_bytes: usize,
+    full_scope: bool,
+    executed_scope: &[String],
+) -> i32 {
+    let mut overall_exit = 0;
+    let mut all_failed_targets: Vec<String> = Vec::new();
+    let mut had_unnamed_failure = false;
+    let mut idx = 0usize;
+    let mut first = true;
+
+    while idx < extra_args.len() {
+        let mut raw_args = suite.base_args.clone();
+        let mut batch_bytes = 0usize;
+        while idx < extra_args.len() {
+            let added = extra_args[idx].as_encoded_bytes().len() + 8;
+            if batch_bytes > 0 && batch_bytes + added > max_bytes {
+                break;
+            }
+            raw_args.push(extra_args[idx].clone());
+            batch_bytes += added;
+            idx += 1;
+        }
+        let final_args = prepare_distilled_args(&suite.tool_name, &raw_args, suite.kind);
+        let out = run_distilled_command_with_header(
+            &resolved.path,
+            &suite.tool_name,
+            &final_args,
+            Some(&ws.worktree_root),
+            &resolved.next_seen,
+            suite.kind,
+            if first { header_note } else { None },
+        );
+        first = false;
+        if out.exit_code != 0 {
+            if overall_exit == 0 {
+                overall_exit = out.exit_code;
+            }
+            if out.failed_targets.is_empty() {
+                had_unnamed_failure = true;
+            } else {
+                for ft in out.failed_targets {
+                    if !all_failed_targets.contains(&ft) {
+                        all_failed_targets.push(ft);
+                    }
+                }
+            }
+        }
+    }
+
+    let synth = DistillOutcome {
+        exit_code: overall_exit,
+        failed_targets: all_failed_targets,
+        raw_bytes: 0,
+        distilled_bytes: 0,
+        run_id: None,
+        coalesced: false,
+    };
+    if had_unnamed_failure && synth.failed_targets.is_empty() {
+        let wildcard = [WILDCARD_FAILED_SENTINEL.to_string()];
+        save_last_failed(&ws.worktree_id, &suite.runner_tag, &wildcard);
+    } else {
+        persist_run_learnings(
+            ws,
+            &suite.runner_tag,
+            &synth,
+            changed_files,
+            full_scope,
+            executed_scope,
+        );
+    }
+    overall_exit
+}
+
+fn run_explicit_distilled(
+    ws: &WorkspaceIdentity,
+    cmd_and_args: &[OsString],
+    changed_opt: Option<&[String]>,
+) -> i32 {
+    run_explicit_distilled_scoped(ws, cmd_and_args, changed_opt, false, &[])
+}
+
+fn run_explicit_distilled_scoped(
+    ws: &WorkspaceIdentity,
+    cmd_and_args: &[OsString],
+    changed_opt: Option<&[String]>,
+    force_full_scope: bool,
+    explicit_scope: &[String],
+) -> i32 {
+    let Some((head, tail)) = cmd_and_args.split_first() else {
+        return 1;
+    };
+    let tool_name = head.to_string_lossy();
+    let resolved = match resolve_real_tool(&tool_name) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            return 127;
+        }
+    };
+    let (eff_tool, eff_args) = unwrap_polyglot_launcher(&tool_name, tail);
+    let kind = detect_runner(eff_tool, eff_args);
+    let final_args = prepare_distilled_args(&tool_name, tail, kind);
+    let out = run_distilled_command(
         &resolved.path,
-        &suite.tool_name,
-        args,
-        Some(&ws.worktree_root),
+        &tool_name,
+        &final_args,
+        None,
         &resolved.next_seen,
-        suite.kind,
+        kind,
     );
+    let runner_tag = match kind {
+        RunnerKind::Pytest => "pytest",
+        RunnerKind::Unittest => "unittest",
+        RunnerKind::Vitest => "vitest",
+        RunnerKind::Jest => "jest",
+        RunnerKind::GoTest => "go-test",
+        RunnerKind::CargoNextest => "cargo-nextest",
+        RunnerKind::CargoTest => "cargo-test",
+        _ => eff_tool,
+    };
     if !out.coalesced {
-        persist_run_outcomes(ws, &suite.runner_tag, &out, changed_files, full_scope, executed_scope);
+        let full = force_full_scope || !has_narrowing_args(eff_args);
+        let derived_scope: Vec<String>;
+        let scope_ref: &[String] = if !explicit_scope.is_empty() || full {
+            explicit_scope
+        } else {
+            derived_scope = eff_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            &derived_scope
+        };
+        persist_run_learnings(ws, runner_tag, &out, changed_opt.unwrap_or(&[]), full, scope_ref);
     }
     out.exit_code
 }
 
-pub(crate) fn persist_run_outcomes_from_wrapper(
-    cwd: Option<&Path>,
-    runner_tag: &str,
+fn has_narrowing_args(args: &[OsString]) -> bool {
+    args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        !matches!(
+            s.as_ref(),
+            "test"
+                | "nextest"
+                | "run"
+                | "--"
+                | "-q"
+                | "--quiet"
+                | "--tb=short"
+                | "--no-header"
+                | "--color=never"
+                | "--no-color"
+                | "--watchAll=false"
+                | "./..."
+        )
+    })
+}
+
+fn fallback_explicit_or_err(explicit_cmd: &[OsString], err_msg: &str) -> i32 {
+    if let Some((head, tail)) = explicit_cmd.split_first() {
+        let tool_name = head.to_string_lossy();
+        if let Ok(resolved) = resolve_real_tool(&tool_name) {
+            let kind = detect_runner(&tool_name, tail);
+            let final_args = prepare_distilled_args(&tool_name, tail, kind);
+            return run_distilled_command(
+                &resolved.path,
+                &tool_name,
+                &final_args,
+                None,
+                &resolved.next_seen,
+                kind,
+            )
+            .exit_code;
+        }
+    }
+    eprintln!("{err_msg}");
+    1
+}
+
+pub(crate) fn persist_wrapper_run_learnings(
+    tool_name: &str,
+    args: &[OsString],
+    kind: RunnerKind,
     out: &DistillOutcome,
 ) {
-    if out.coalesced {
+    if out.coalesced
+        || matches!(
+            kind,
+            RunnerKind::CargoCheck
+                | RunnerKind::PythonCheck
+                | RunnerKind::JsCheck
+                | RunnerKind::GoCheck
+                | RunnerKind::Generic
+        )
+    {
         return;
     }
-    let Some(ws) = WorkspaceIdentity::resolve(cwd) else { return };
+    let Some(ws) = WorkspaceIdentity::resolve(None) else { return };
+    let (eff_tool, eff_args) = unwrap_polyglot_launcher(tool_name, args);
+    let runner_tag = match kind {
+        RunnerKind::Pytest => "pytest",
+        RunnerKind::Unittest => "unittest",
+        RunnerKind::Vitest => "vitest",
+        RunnerKind::Jest => "jest",
+        RunnerKind::GoTest => "go-test",
+        RunnerKind::CargoNextest => "cargo-nextest",
+        RunnerKind::CargoTest => "cargo-test",
+        _ => eff_tool,
+    };
     let changed = if ws.is_git && out.exit_code != 0 {
         match current_git_changes(&ws.worktree_root) {
             GitChanges::Changed(c) => c,
@@ -371,10 +695,18 @@ pub(crate) fn persist_run_outcomes_from_wrapper(
     } else {
         Vec::new()
     };
-    persist_run_outcomes(&ws, runner_tag, out, &changed, true, &[]);
+    let full = !has_narrowing_args(eff_args);
+    let derived_scope: Vec<String>;
+    let scope_ref: &[String] = if full {
+        &[]
+    } else {
+        derived_scope = eff_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        &derived_scope
+    };
+    persist_run_learnings(&ws, runner_tag, out, &changed, full, scope_ref);
 }
 
-fn persist_run_outcomes(
+fn persist_run_learnings(
     ws: &WorkspaceIdentity,
     runner_tag: &str,
     out: &DistillOutcome,
@@ -403,21 +735,23 @@ fn persist_run_outcomes(
                 .collect();
             save_last_failed(&ws.worktree_id, runner_tag, &remaining);
         }
-    } else if !out.failed_targets.is_empty() {
+        return;
+    }
+    if !out.failed_targets.is_empty() {
         let merged_targets = if full_scope {
             out.failed_targets.clone()
         } else if let Some(prev) = load_last_failed(&ws.worktree_id)
             && prev.runner_tag == runner_tag
         {
             let mut combined = out.failed_targets.clone();
-            for t in prev.targets {
-                let t_file = t.split("::").next().unwrap_or(t.as_str());
+            for old in prev.targets {
+                let t_file = old.split("::").next().unwrap_or(old.as_str());
                 let was_in_scope = executed_scope.iter().any(|ex| {
                     let ex_norm = ex.strip_prefix("./").unwrap_or(ex.as_str());
-                    ex_norm == t_file || ex_norm == t
+                    ex_norm == t_file || ex_norm == old
                 });
-                if !was_in_scope && !combined.contains(&t) {
-                    combined.push(t);
+                if old != WILDCARD_FAILED_SENTINEL && !was_in_scope && !combined.contains(&old) {
+                    combined.push(old);
                 }
             }
             combined
@@ -431,11 +765,18 @@ fn persist_run_outcomes(
             cofail.save(&ws.common_id);
         }
     } else {
-        // Build error / collection error / crash before individual test summary: record wildcard
-        // sentinel `"*"` so `ztest failed` re-runs the full suite instead of falsely passing!
         let wildcard = [WILDCARD_FAILED_SENTINEL.to_string()];
         save_last_failed(&ws.worktree_id, runner_tag, &wildcard);
     }
+}
+
+fn resolve_python_tool() -> Option<String> {
+    for cand in ["python3", "python", "py"] {
+        if is_python_exe(cand) && resolve_real_tool(cand).is_ok() {
+            return Some(cand.to_string());
+        }
+    }
+    None
 }
 
 fn detect_primary_suite(root: &Path) -> Option<PrimarySuite> {
@@ -480,10 +821,10 @@ fn detect_primary_suite(root: &Path) -> Option<PrimarySuite> {
                 base_args: Vec::new(),
             });
         }
-        if resolve_real_tool("python3").is_ok() {
+        if let Some(py) = resolve_python_tool() {
             return Some(PrimarySuite {
                 lang: Lang::Python,
-                tool_name: "python3".into(),
+                tool_name: py,
                 runner_tag: "unittest".into(),
                 kind: RunnerKind::Unittest,
                 base_args: vec!["-m".into(), "unittest".into()],
@@ -517,13 +858,12 @@ fn detect_primary_suite(root: &Path) -> Option<PrimarySuite> {
 }
 
 // -------------------------------------------------------------------------
-// Reverse-Dependency Graph + SoundConservative Fallbacks
+// Reverse-Dependency Graph + Sound Conservative Fallbacks
 // -------------------------------------------------------------------------
 
 struct RepoGraph {
     files: Vec<String>,
     reverse_deps: HashMap<String, Vec<String>>,
-    /// Cargo package ownership sorted longest-dir-first: `(manifest_rel_dir, pkg_name)`
     cargo_packages: Vec<(String, String)>,
     cargo_excludes: Vec<String>,
 }
@@ -534,13 +874,24 @@ enum SelectionPlan {
     Narrowed { extra_args: Vec<OsString>, skipped_count: usize },
 }
 
-fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
+fn build_or_load_repo_graph(
+    ws: &WorkspaceIdentity,
+    prewalked: Option<&[(String, fs::Metadata)]>,
+) -> RepoGraph {
     let root = &ws.worktree_root;
     let mut stat_cache = WorktreeStatCache::load(&ws.worktree_id);
     let mut index = SharedImportIndex::load(&ws.common_id);
     let now_sec = now_unix_secs();
 
-    let walked = walk_source_files_with_meta(root);
+    let owned_walk;
+    let walked: &[(String, fs::Metadata)] = match prewalked {
+        Some(w) => w,
+        None => {
+            owned_walk = walk_source_files_with_meta(root);
+            &owned_walk
+        }
+    };
+
     let mut file_entries: Vec<(String, Lang, Vec<String>)> = Vec::with_capacity(walked.len());
     let mut all_files_set: HashSet<String> = HashSet::with_capacity(walked.len());
     let mut py_src_roots: HashSet<String> = HashSet::new();
@@ -548,9 +899,8 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
     py_src_roots.insert("src".to_string());
 
     for (rel, meta) in walked {
-        let Some(lang) = detect_file_lang(&rel) else { continue };
-        let abs_path = root.join(&rel);
-        let Some((bhash, maybe_bytes)) = stat_cache.resolve_blob(&rel, &abs_path, &meta, now_sec)
+        let Some(lang) = detect_file_lang(rel) else { continue };
+        let Some((bhash, maybe_bytes)) = stat_cache.resolve_blob_rel(rel, root, meta, now_sec)
         else {
             continue;
         };
@@ -559,7 +909,7 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
         } else {
             let bytes = match maybe_bytes {
                 Some(b) => b,
-                None => match fs::read(&abs_path) {
+                None => match fs::read(root.join(rel)) {
                     Ok(b) => b,
                     Err(_) => continue,
                 },
@@ -569,7 +919,6 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
             parsed
         };
 
-        // Auto-discover nested Python `src/` package roots (`services/api/src/pkg/__init__.py` -> `services/api/src`)
         if lang == Lang::Python
             && rel.ends_with("/__init__.py")
             && let Some((parent, _)) = rel.rsplit_once('/')
@@ -580,7 +929,7 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
         }
 
         all_files_set.insert(rel.clone());
-        file_entries.push((rel, lang, imports));
+        file_entries.push((rel.clone(), lang, imports));
     }
 
     stat_cache.save_if_dirty(&ws.worktree_id);
@@ -588,15 +937,21 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
 
     let py_roots_vec: Vec<String> = py_src_roots.into_iter().collect();
 
-    // O(1) Go directory -> Go source files index (eliminates O(N^2) inner scan!)
     let mut go_dir_files: HashMap<String, Vec<String>> = HashMap::new();
     for (rel, lang, _) in &file_entries {
         if *lang == Lang::Go {
-            go_dir_files.entry(parent_dir_str(rel).to_string()).or_default().push(rel.clone());
+            go_dir_files.entry(parent_dir_str(rel).to_string()).or_default().push(rel.to_string());
         }
     }
 
-    let (cargo_packages, cargo_excludes) = discover_cargo_packages(root);
+    let (cargo_packages, cargo_excludes) = if root.join("Cargo.toml").is_file() {
+        discover_cargo_packages(root)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // Lazy case-insensitive fallback map for macOS APFS / Windows NTFS mixed-case imports!
+    let lower_file_map: OnceLock<HashMap<String, String>> = OnceLock::new();
 
     let mut reverse_deps: HashMap<String, Vec<String>> = HashMap::with_capacity(file_entries.len());
     let mut files = Vec::with_capacity(file_entries.len());
@@ -604,7 +959,6 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
     for (importer, lang, raw_specs) in &file_entries {
         files.push(importer.clone());
 
-        // Python implicit package parent dependency: importing/running `a/b/c.py` executes `a/__init__.py` & `a/b/__init__.py`!
         if *lang == Lang::Python {
             let mut pdir = parent_dir_str(importer);
             while !pdir.is_empty() {
@@ -622,8 +976,10 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
                 importer,
                 spec,
                 &all_files_set,
+                &lower_file_map,
                 &py_roots_vec,
                 &go_dir_files,
+                &cargo_packages,
             ) {
                 reverse_deps.entry(target).or_default().push(importer.clone());
             }
@@ -634,19 +990,18 @@ fn build_or_load_repo_graph(ws: &WorkspaceIdentity) -> RepoGraph {
 }
 
 fn select_affected_tests(
-    root: &Path,
+    ws: &WorkspaceIdentity,
     suite: &PrimarySuite,
     graph: &RepoGraph,
     changed: &[String],
 ) -> SelectionPlan {
+    let root = &ws.worktree_root;
     for c in changed {
         if is_global_config_or_fixture(c) {
             return SelectionPlan::FullSuite;
         }
     }
 
-    // Scoped `conftest.py` invalidation (`tests/api/conftest.py` invalidates all tests under `tests/api/`,
-    // BOTH when directly edited AND when transitively reached via `bfs_reverse_reachability`!)
     let mut conftest_prefixes: Vec<String> = Vec::new();
     let mut code_changed = Vec::new();
     for c in changed {
@@ -668,12 +1023,8 @@ fn select_affected_tests(
         Lang::Rust => select_rust_crates(root, graph, &code_changed),
         Lang::Go => select_go_packages(root, graph, &code_changed),
         Lang::Python | Lang::JsTs => {
-            let all_tests: Vec<String> = graph
-                .files
-                .iter()
-                .filter(|f| is_test_file(suite.lang, f))
-                .cloned()
-                .collect();
+            let all_tests: Vec<String> =
+                graph.files.iter().filter(|f| is_test_file(suite.lang, f)).cloned().collect();
             if all_tests.is_empty() {
                 return SelectionPlan::FullSuite;
             }
@@ -690,19 +1041,15 @@ fn select_affected_tests(
                     }
                 }
             }
-            let mut cofail_boost = BTreeSet::new();
-            let cofail = CoFailureMatrix::load(
-                &WorkspaceIdentity::resolve(Some(root))
-                    .map(|w| w.common_id)
-                    .unwrap_or_default(),
-            );
+            let mut cofail_boost = Vec::new();
+            let cofail = CoFailureMatrix::load(&ws.common_id);
             let mut affected: Vec<String> = all_tests
                 .iter()
                 .filter(|t| {
                     let hit = reachable.contains(*t)
                         || conftest_prefixes.iter().any(|pref| t.starts_with(pref));
                     if !hit && cofail.score_target(&code_changed, t) >= 2 {
-                        cofail_boost.insert((*t).clone());
+                        cofail_boost.push((*t).clone());
                     }
                     hit
                 })
@@ -739,13 +1086,9 @@ fn prioritize_all_test_files(
     suite: &PrimarySuite,
     changed: &[String],
 ) -> Option<Vec<String>> {
-    let graph = build_or_load_repo_graph(ws);
-    let mut all_tests: Vec<String> = graph
-        .files
-        .iter()
-        .filter(|f| is_test_file(suite.lang, f))
-        .cloned()
-        .collect();
+    let graph = build_or_load_repo_graph(ws, None);
+    let mut all_tests: Vec<String> =
+        graph.files.iter().filter(|f| is_test_file(suite.lang, f)).cloned().collect();
     if all_tests.len() <= 1 {
         return None;
     }
@@ -758,11 +1101,8 @@ fn prioritize_all_test_files(
                 .collect()
         })
         .unwrap_or_default();
-    let reachable = if changed.is_empty() {
-        HashSet::new()
-    } else {
-        bfs_reverse_reachability(&graph, changed)
-    };
+    let reachable =
+        if changed.is_empty() { HashSet::new() } else { bfs_reverse_reachability(&graph, changed) };
     let cofail = CoFailureMatrix::load(&ws.common_id);
 
     if last_failed_files.is_empty() && reachable.is_empty() && cofail.edges.is_empty() {
@@ -776,10 +1116,7 @@ fn prioritize_all_test_files(
         let rb = u8::from(reachable.contains(b));
         let ca = cofail.score_target(changed, a);
         let cb = cofail.score_target(changed, b);
-        fb.cmp(&fa)
-            .then_with(|| rb.cmp(&ra))
-            .then_with(|| cb.cmp(&ca))
-            .then_with(|| a.cmp(b))
+        fb.cmp(&fa).then_with(|| rb.cmp(&ra)).then_with(|| cb.cmp(&ca)).then_with(|| a.cmp(b))
     });
     Some(all_tests)
 }
@@ -809,15 +1146,11 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
         return SelectionPlan::FullSuite;
     }
     if graph.cargo_packages.len() <= 1 {
-        // Single-crate fast path: if ONLY top-level integration test targets (`tests/<stem>.rs`,
-        // not `tests/common/...` shared helpers or `src/...` library code) were modified, run
-        // ONLY `--test <stem>` (supported identically by both `cargo test` and `cargo nextest run`),
-        // skipping all unaffected integration test binaries and `--lib`/`--bins`!
-        let has_custom_test_targets = fs::read_to_string(root.join("Cargo.toml"))
-            .is_ok_and(|t| t.contains("[[test]]"));
+        let has_custom_test_targets =
+            fs::read_to_string(root.join("Cargo.toml")).is_ok_and(|t| t.contains("[[test]]"));
         if !has_custom_test_targets && !changed.is_empty() {
             let reachable = bfs_reverse_reachability(graph, changed);
-            let mut stems = BTreeSet::new();
+            let mut stems = Vec::new();
             let mut all_top_integ = true;
             for c in reachable.iter().chain(changed.iter()) {
                 if let Some(rest) = c.strip_prefix("tests/")
@@ -827,12 +1160,14 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
                     && stem != "mod"
                     && root.join(c).is_file()
                 {
-                    stems.insert(stem.to_string());
+                    stems.push(stem.to_string());
                 } else {
                     all_top_integ = false;
                     break;
                 }
             }
+            stems.sort_unstable();
+            stems.dedup();
             if all_top_integ && !stems.is_empty() {
                 let total_integ = graph
                     .files
@@ -846,7 +1181,6 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
                         })
                     })
                     .count();
-                // +1 accounts for unit tests (`src/`) also skipped when only `tests/<stem>.rs` changed!
                 let skipped = (total_integ + 1).saturating_sub(stems.len());
                 if skipped > 0 {
                     let mut extra_args = Vec::with_capacity(stems.len() * 2);
@@ -861,22 +1195,19 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
         return SelectionPlan::FullSuite;
     }
     let reachable = bfs_reverse_reachability(graph, changed);
-    let mut affected_pkgs = BTreeSet::new();
+    let mut affected_pkgs = Vec::new();
     for path in reachable.iter().chain(changed.iter()) {
-        // Skip paths explicitly excluded by `[workspace] exclude`!
-        if graph
-            .cargo_excludes
-            .iter()
-            .any(|ex| path == ex || path.starts_with(&format!("{ex}/")))
-        {
+        if graph.cargo_excludes.iter().any(|ex| path == ex || path.starts_with(&format!("{ex}/"))) {
             continue;
         }
         if let Some(pkg) = lookup_cargo_package(&graph.cargo_packages, path) {
-            affected_pkgs.insert(pkg.to_string());
+            affected_pkgs.push(pkg.to_string());
         } else {
             return SelectionPlan::FullSuite;
         }
     }
+    affected_pkgs.sort_unstable();
+    affected_pkgs.dedup();
     if affected_pkgs.is_empty() || affected_pkgs.len() >= graph.cargo_packages.len() {
         let _ = root;
         return SelectionPlan::FullSuite;
@@ -890,7 +1221,6 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
     SelectionPlan::Narrowed { extra_args, skipped_count: skipped }
 }
 
-/// Discovers Cargo workspace/member packages in a single pass, sorted longest-directory-first!
 fn discover_cargo_packages(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
     let mut pkgs: Vec<(String, String)> = Vec::new();
     let mut excludes: Vec<String> = Vec::new();
@@ -899,15 +1229,23 @@ fn discover_cargo_packages(root: &Path) -> (Vec<(String, String)>, Vec<String>) 
     }
 
     let mut stack = vec![root.to_path_buf()];
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    if let Some(id) = path_unique_id(root) {
+        visited_dirs.insert(id);
+    }
+
     while let Some(dir) = stack.pop() {
         let manifest = dir.join("Cargo.toml");
         if manifest.is_file()
             && let Ok(rel_dir_p) = dir.strip_prefix(root)
         {
-            let rel_dir = rel_dir_p.to_string_lossy().replace('\\', "/");
-            let is_excluded = excludes
-                .iter()
-                .any(|ex| rel_dir == *ex || rel_dir.starts_with(&format!("{ex}/")));
+            let rel_s = rel_dir_p.to_string_lossy();
+            #[cfg(windows)]
+            let rel_dir = rel_s.replace('\\', "/");
+            #[cfg(not(windows))]
+            let rel_dir = rel_s.into_owned();
+            let is_excluded =
+                excludes.iter().any(|ex| rel_dir == *ex || rel_dir.starts_with(&format!("{ex}/")));
             if !is_excluded
                 && let Ok(txt) = fs::read_to_string(&manifest)
                 && let Some(name) = parse_cargo_pkg_name(&txt)
@@ -924,12 +1262,19 @@ fn discover_cargo_packages(root: &Path) -> (Vec<(String, String)>, Vec<String>) 
             {
                 continue;
             }
-            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_dir() {
                 stack.push(ent.path());
+            } else if ft.is_symlink() {
+                let p = ent.path();
+                if fs::metadata(&p).is_ok_and(|m| m.is_dir())
+                    && path_unique_id(&p).is_none_or(|id| visited_dirs.insert(id))
+                {
+                    stack.push(p);
+                }
             }
         }
     }
-    // Sort longest directory prefix first so nested crates match before root crate!
     pkgs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
     (pkgs, excludes)
 }
@@ -1014,7 +1359,7 @@ fn select_go_packages(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
     if changed.iter().any(|c| c == "go.mod" || c == "go.sum") {
         return SelectionPlan::FullSuite;
     }
-    let mut all_go_dirs = BTreeSet::new();
+    let mut all_go_dirs: HashSet<String> = HashSet::new();
     for f in &graph.files {
         if f.ends_with(".go") {
             all_go_dirs.insert(parent_dir_str(f).to_string());
@@ -1024,14 +1369,16 @@ fn select_go_packages(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
         return SelectionPlan::FullSuite;
     }
     let reachable = bfs_reverse_reachability(graph, changed);
-    let mut affected_dirs = BTreeSet::new();
+    let mut affected_dirs = Vec::new();
     for f in reachable.iter().chain(changed.iter()) {
         if f.ends_with(".go") {
-            affected_dirs.insert(parent_dir_str(f).to_string());
+            affected_dirs.push(parent_dir_str(f).to_string());
         } else {
             return SelectionPlan::FullSuite;
         }
     }
+    affected_dirs.sort_unstable();
+    affected_dirs.dedup();
     let _ = root;
     if affected_dirs.is_empty() || affected_dirs.len() >= all_go_dirs.len() {
         return SelectionPlan::FullSuite;
@@ -1107,7 +1454,6 @@ fn is_global_config_or_fixture(rel: &str) -> bool {
 }
 
 fn is_pure_doc_or_asset(rel: &str) -> bool {
-    // Never treat anything inside test/fixture/snapshot/golden directories as inert docs!
     if rel.starts_with("tests/")
         || rel.contains("/tests/")
         || rel.starts_with("test/")
@@ -1126,10 +1472,17 @@ fn is_pure_doc_or_asset(rel: &str) -> bool {
         return true;
     }
     let Some((_, ext)) = base.rsplit_once('.') else { return false };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "md" | "mdx" | "rst" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" | "pdf"
-    )
+    ext.eq_ignore_ascii_case("md")
+        || ext.eq_ignore_ascii_case("mdx")
+        || ext.eq_ignore_ascii_case("rst")
+        || ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("gif")
+        || ext.eq_ignore_ascii_case("svg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("ico")
+        || ext.eq_ignore_ascii_case("pdf")
 }
 
 fn extract_imports_for_lang(lang: Lang, bytes: &[u8]) -> Vec<String> {
@@ -1141,21 +1494,21 @@ fn extract_imports_for_lang(lang: Lang, bytes: &[u8]) -> Vec<String> {
         Lang::Rust => extract_rust_imports(&text, &mut out),
         Lang::Go => extract_go_imports(&text, &mut out),
     }
-    out.sort();
+    out.sort_unstable();
     out.dedup();
     out
 }
 
-pub(crate) fn compute_reverse_reachable(
+pub(crate) fn compute_reverse_reachable_with_files(
     ws: &WorkspaceIdentity,
+    prewalked: Option<&[(String, fs::Metadata)]>,
     seeds: &[String],
 ) -> HashSet<String> {
-    let graph = build_or_load_repo_graph(ws);
+    let graph = build_or_load_repo_graph(ws, prewalked);
     bfs_reverse_reachability(&graph, seeds)
 }
 
 fn extract_python_imports(text: &str, out: &mut Vec<String>) {
-    // Join both `\` line continuations AND multi-line `(` ... `)` parenthesized imports!
     let mut joined = String::new();
     let mut paren_depth = 0usize;
     for raw_line in text.lines() {
@@ -1198,13 +1551,26 @@ fn extract_python_imports(text: &str, out: &mut Vec<String>) {
 
 fn parse_single_python_import_stmt(t: &str, out: &mut Vec<String>) {
     if let Some(rest) = t.strip_prefix("from ") {
-        let split_imp = rest
-            .split_once(" import ")
-            .or_else(|| rest.split_once(" import("));
+        let split_imp =
+            rest.split_once(" import ").or_else(|| rest.split_once(" import(")).or_else(|| {
+                // Support `from .import foo` / `from ..import bar` without whitespace after dots!
+                let dots = rest.bytes().take_while(|&b| b == b'.').count();
+                if dots > 0 {
+                    rest[dots..]
+                        .strip_prefix("import ")
+                        .or_else(|| rest[dots..].strip_prefix("import("))
+                        .map(|imp| (&rest[..dots], imp))
+                } else {
+                    None
+                }
+            });
         if let Some((mod_part, imp_part)) = split_imp {
             let m = mod_part.trim();
             if !m.is_empty() {
                 if !m.chars().all(|c| c == '.') {
+                    out.push(m.to_string());
+                } else {
+                    // `from . import a` also depends on package `__init__.py` (`"."` / `".."`)
                     out.push(m.to_string());
                 }
                 let clean_imp = imp_part.trim().trim_matches(['(', ')']);
@@ -1230,7 +1596,6 @@ fn parse_single_python_import_stmt(t: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Multi-line aware JS/TS `import ... from '...'`, `export ... from '...'`, `import('...')`, and `require('...')` scanner!
 fn extract_jsts_imports(text: &str, out: &mut Vec<String>) {
     let mut pending_stmt = String::new();
     for line in text.lines() {
@@ -1238,7 +1603,6 @@ fn extract_jsts_imports(text: &str, out: &mut Vec<String>) {
         if t.starts_with("//") || t.starts_with("/*") || t.starts_with('*') {
             continue;
         }
-        // Inline `require('...')` and dynamic `import('...')` on any line
         for marker in ["require(", "import("] {
             let mut rem = t;
             while let Some(idx) = rem.find(marker) {
@@ -1285,12 +1649,19 @@ fn extract_jsts_imports(text: &str, out: &mut Vec<String>) {
 fn extract_rust_imports(text: &str, out: &mut Vec<String>) {
     for line in text.lines() {
         let t = line.trim();
-        if let Some(rest) = t.strip_prefix("mod ").or_else(|| t.strip_prefix("pub mod "))
+        if let Some(rest) = t
+            .strip_prefix("mod ")
+            .or_else(|| t.strip_prefix("pub mod "))
+            .or_else(|| t.strip_prefix("pub(crate) mod "))
             && let Some(name) = rest.strip_suffix(';').map(str::trim)
             && !name.contains(' ')
         {
             out.push(format!("mod:{name}"));
-        } else if let Some(rest) = t.strip_prefix("use ").or_else(|| t.strip_prefix("pub use ")) {
+        } else if let Some(rest) = t
+            .strip_prefix("use ")
+            .or_else(|| t.strip_prefix("pub use "))
+            .or_else(|| t.strip_prefix("pub(crate) use "))
+        {
             let clean = rest.trim_end_matches(';').trim();
             let root_seg = clean.split("::").next().unwrap_or("");
             if !root_seg.is_empty() && !matches!(root_seg, "std" | "core" | "alloc") {
@@ -1333,13 +1704,43 @@ fn extract_quoted_literal(s: &str) -> Option<String> {
     (!val.is_empty()).then(|| val.to_string())
 }
 
+#[inline]
+fn lookup_file_exact_or_ci(
+    cand: &str,
+    all_files: &HashSet<String>,
+    lower_map: &OnceLock<HashMap<String, String>>,
+) -> Option<String> {
+    if all_files.contains(cand) {
+        return Some(cand.to_string());
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", windows))]
+    {
+        let map = lower_map.get_or_init(|| {
+            let mut m = HashMap::with_capacity(all_files.len());
+            for f in all_files {
+                m.insert(f.to_ascii_lowercase(), f.clone());
+            }
+            m
+        });
+        map.get(&cand.to_ascii_lowercase()).cloned()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
+    {
+        let _ = lower_map;
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_import_spec(
     lang: Lang,
     importer: &str,
     spec: &str,
     all_files: &HashSet<String>,
+    lower_map: &OnceLock<HashMap<String, String>>,
     py_src_roots: &[String],
     go_dir_files: &HashMap<String, Vec<String>>,
+    cargo_packages: &[(String, String)],
 ) -> Vec<String> {
     let mut hits = Vec::new();
     let imp_dir = parent_dir_str(importer);
@@ -1352,7 +1753,11 @@ fn resolve_import_spec(
                 for _ in 1..dots {
                     base.pop();
                 }
-                let prefix = base.to_string_lossy().replace('\\', "/");
+                let prefix_s = base.to_string_lossy();
+                #[cfg(windows)]
+                let prefix = prefix_s.replace('\\', "/");
+                #[cfg(not(windows))]
+                let prefix = prefix_s.into_owned();
                 let stem = if prefix.is_empty() {
                     rem
                 } else if rem.is_empty() {
@@ -1360,7 +1765,7 @@ fn resolve_import_spec(
                 } else {
                     format!("{prefix}/{rem}")
                 };
-                push_py_candidates(&stem, all_files, &mut hits);
+                push_py_candidates(&stem, all_files, lower_map, &mut hits);
             } else {
                 let slash = spec.replace('.', "/");
                 for root_pref in py_src_roots {
@@ -1369,51 +1774,113 @@ fn resolve_import_spec(
                     } else {
                         format!("{root_pref}/{slash}")
                     };
-                    push_py_candidates(&stem, all_files, &mut hits);
+                    push_py_candidates(&stem, all_files, lower_map, &mut hits);
                 }
             }
         }
         Lang::JsTs => {
             if spec.starts_with('.') {
                 let joined = normalize_rel_join(imp_dir, spec);
-                push_js_candidates(&joined, all_files, &mut hits);
+                push_js_candidates(&joined, all_files, lower_map, &mut hits);
             } else if let Some(rest) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
-                push_js_candidates(&format!("src/{rest}"), all_files, &mut hits);
-                push_js_candidates(rest, all_files, &mut hits);
+                push_js_candidates(&format!("src/{rest}"), all_files, lower_map, &mut hits);
+                push_js_candidates(rest, all_files, lower_map, &mut hits);
             }
         }
         Lang::Rust => {
             if let Some(m) = spec.strip_prefix("mod:") {
-                let c1 = if imp_dir.is_empty() { format!("{m}.rs") } else { format!("{imp_dir}/{m}.rs") };
-                let c2 = if imp_dir.is_empty() {
+                let base_dir = if importer.ends_with("/mod.rs")
+                    || importer.ends_with("/lib.rs")
+                    || importer.ends_with("/main.rs")
+                    || importer == "lib.rs"
+                    || importer == "main.rs"
+                {
+                    imp_dir.to_string()
+                } else {
+                    importer.strip_suffix(".rs").unwrap_or(imp_dir).to_string()
+                };
+                let c1 = if base_dir.is_empty() {
+                    format!("{m}.rs")
+                } else {
+                    format!("{base_dir}/{m}.rs")
+                };
+                let c2 = if base_dir.is_empty() {
                     format!("{m}/mod.rs")
                 } else {
-                    format!("{imp_dir}/{m}/mod.rs")
+                    format!("{base_dir}/{m}/mod.rs")
                 };
-                if all_files.contains(&c1) {
-                    hits.push(c1);
-                }
-                if all_files.contains(&c2) {
-                    hits.push(c2);
+                for cand in [c1, c2] {
+                    if let Some(hit) = lookup_file_exact_or_ci(&cand, all_files, lower_map) {
+                        hits.push(hit);
+                    }
                 }
             } else if let Some(u) = spec.strip_prefix("use:crate::") {
-                let seg = u.split("::").next().unwrap_or("");
-                for cand in [format!("src/{seg}.rs"), format!("src/{seg}/mod.rs")] {
-                    if all_files.contains(&cand) {
-                        hits.push(cand);
+                let crate_dir = cargo_packages
+                    .iter()
+                    .find(|(dir, _)| {
+                        dir.is_empty()
+                            || importer == dir
+                            || importer.starts_with(&format!("{dir}/"))
+                    })
+                    .map_or("", |(dir, _)| dir.as_str());
+                let src_prefix = if crate_dir.is_empty() {
+                    "src".to_string()
+                } else {
+                    format!("{crate_dir}/src")
+                };
+                let seg = u.split("::").next().unwrap_or("").trim_matches(['{', '}', ' ']);
+                for cand in [
+                    format!("{src_prefix}/{seg}.rs"),
+                    format!("{src_prefix}/{seg}/mod.rs"),
+                    format!("{src_prefix}/lib.rs"),
+                ] {
+                    if let Some(hit) = lookup_file_exact_or_ci(&cand, all_files, lower_map) {
+                        hits.push(hit);
+                    }
+                }
+            } else if let Some(u) = spec.strip_prefix("use:super::") {
+                let parent = parent_dir_str(imp_dir);
+                let seg = u.split("::").next().unwrap_or("").trim_matches(['{', '}', ' ']);
+                let mut cands = Vec::with_capacity(4);
+                if !imp_dir.is_empty() {
+                    cands.push(format!("{imp_dir}.rs"));
+                    cands.push(format!("{imp_dir}/mod.rs"));
+                }
+                if parent.is_empty() {
+                    cands.push(format!("{seg}.rs"));
+                } else {
+                    cands.push(format!("{parent}/{seg}.rs"));
+                    cands.push(format!("{parent}/{seg}/mod.rs"));
+                }
+                for cand in cands {
+                    if let Some(hit) = lookup_file_exact_or_ci(&cand, all_files, lower_map) {
+                        hits.push(hit);
                     }
                 }
             } else if let Some(u) = spec.strip_prefix("use:") {
-                let crate_seg = u.split("::").next().unwrap_or("").replace('_', "-");
-                for cand in ["src/lib.rs".to_string(), format!("crates/{crate_seg}/src/lib.rs")] {
-                    if all_files.contains(&cand) {
-                        hits.push(cand);
+                // Sound Cargo workspace lookup: ONLY link `use <crate>::...` if `<crate>` is an
+                // actual Cargo package in this workspace (`serde` / `tokio` NEVER pollute `src/lib.rs`!).
+                let raw_seg = u.split("::").next().unwrap_or("");
+                if !raw_seg.is_empty() && raw_seg != "self" {
+                    let norm_dash = raw_seg.replace('_', "-");
+                    for (pkg_dir, pkg_name) in cargo_packages {
+                        if pkg_name == raw_seg || pkg_name.replace('_', "-") == norm_dash {
+                            let lib_cand = if pkg_dir.is_empty() {
+                                "src/lib.rs".to_string()
+                            } else {
+                                format!("{pkg_dir}/src/lib.rs")
+                            };
+                            if let Some(hit) =
+                                lookup_file_exact_or_ci(&lib_cand, all_files, lower_map)
+                            {
+                                hits.push(hit);
+                            }
+                        }
                     }
                 }
             }
         }
         Lang::Go => {
-            // O(1) lookup via `go_dir_files` suffix probing!
             let mut sub = spec;
             loop {
                 if let Some(dir_files) = go_dir_files.get(sub) {
@@ -1428,18 +1895,29 @@ fn resolve_import_spec(
     hits
 }
 
-fn push_py_candidates(stem: &str, all: &HashSet<String>, hits: &mut Vec<String>) {
+fn push_py_candidates(
+    stem: &str,
+    all: &HashSet<String>,
+    lower_map: &OnceLock<HashMap<String, String>>,
+    hits: &mut Vec<String>,
+) {
+    if stem.is_empty() {
+        if let Some(hit) = lookup_file_exact_or_ci("__init__.py", all, lower_map) {
+            hits.push(hit);
+        }
+        return;
+    }
     let mut cur = stem;
     loop {
         let c_py = format!("{cur}.py");
         let c_init = format!("{cur}/__init__.py");
         let mut matched = false;
-        if all.contains(&c_py) {
-            hits.push(c_py);
+        if let Some(hit) = lookup_file_exact_or_ci(&c_py, all, lower_map) {
+            hits.push(hit);
             matched = true;
         }
-        if all.contains(&c_init) {
-            hits.push(c_init);
+        if let Some(hit) = lookup_file_exact_or_ci(&c_init, all, lower_map) {
+            hits.push(hit);
             matched = true;
         }
         if matched {
@@ -1450,52 +1928,53 @@ fn push_py_candidates(stem: &str, all: &HashSet<String>, hits: &mut Vec<String>)
     }
 }
 
-fn push_js_candidates(stem: &str, all: &HashSet<String>, hits: &mut Vec<String>) {
-    if all.contains(stem) {
-        hits.push(stem.to_string());
+fn push_js_candidates(
+    stem: &str,
+    all: &HashSet<String>,
+    lower_map: &OnceLock<HashMap<String, String>>,
+    hits: &mut Vec<String>,
+) {
+    if let Some(hit) = lookup_file_exact_or_ci(stem, all, lower_map) {
+        hits.push(hit);
     }
     if let Some(base_no_js) = stem.strip_suffix(".js").or_else(|| stem.strip_suffix(".mjs")) {
         for ext in ["ts", "tsx", "mts"] {
             let c = format!("{base_no_js}.{ext}");
-            if all.contains(&c) {
-                hits.push(c);
+            if let Some(hit) = lookup_file_exact_or_ci(&c, all, lower_map) {
+                hits.push(hit);
             }
         }
     }
     for ext in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
         let c1 = format!("{stem}.{ext}");
         let c2 = format!("{stem}/index.{ext}");
-        if all.contains(&c1) {
-            hits.push(c1);
+        if let Some(hit) = lookup_file_exact_or_ci(&c1, all, lower_map) {
+            hits.push(hit);
         }
-        if all.contains(&c2) {
-            hits.push(c2);
+        if let Some(hit) = lookup_file_exact_or_ci(&c2, all, lower_map) {
+            hits.push(hit);
         }
     }
 }
 
-/// Cycle-safe source tree walker returning `(rel_path, fs::Metadata)` in a single pass!
+/// Cross-OS cycle-safe source tree walker returning `(rel_path, fs::Metadata)` in a single pass!
+/// Uses `d_type` (`ent.file_type()`) first so normal subdirectories incur **0 `stat` syscalls**,
+/// and guards symlink / Windows NTFS junction cycles via `path_unique_id` on BOTH Unix and Windows!
 pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metadata)> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
-    #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+    if let Some(root_id) = path_unique_id(root) {
+        visited_dirs.insert(root_id);
+    }
 
     while let Some(dir) = stack.pop() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if let Ok(dm) = fs::metadata(&dir)
-                && !visited_dirs.insert((dm.dev(), dm.ino()))
-            {
-                continue;
-            }
-        }
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             let name = ent.file_name();
             let nb = name.as_encoded_bytes();
-            if nb.starts_with(b".")
+            if (nb.starts_with(b".")
+                && !matches!(nb, b".clippy.toml" | b".ruff.toml" | b".oxlintrc.json" | b".sqruff"))
                 || matches!(
                     nb,
                     b"target"
@@ -1510,19 +1989,41 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
             {
                 continue;
             }
+            let Ok(ft) = ent.file_type() else { continue };
             let p = ent.path();
-            let Ok(meta) = fs::metadata(&p) else { continue };
-            if meta.is_dir() {
+            if ft.is_dir() {
                 stack.push(p);
-            } else if meta.is_file()
-                && let Ok(rel) = p.strip_prefix(root)
-                && let Some(s) = rel.to_str()
-            {
-                out.push((s.replace('\\', "/"), meta));
+            } else if ft.is_file() {
+                if let Ok(meta) = ent.metadata()
+                    && let Ok(rel) = p.strip_prefix(root)
+                    && let Some(s) = rel.to_str()
+                {
+                    #[cfg(windows)]
+                    let rel_s = s.replace('\\', "/");
+                    #[cfg(not(windows))]
+                    let rel_s = s.to_string();
+                    out.push((rel_s, meta));
+                }
+            } else if ft.is_symlink() {
+                let Ok(meta) = fs::metadata(&p) else { continue };
+                if meta.is_dir() {
+                    if path_unique_id(&p).is_none_or(|id| visited_dirs.insert(id)) {
+                        stack.push(p);
+                    }
+                } else if meta.is_file()
+                    && let Ok(rel) = p.strip_prefix(root)
+                    && let Some(s) = rel.to_str()
+                {
+                    #[cfg(windows)]
+                    let rel_s = s.replace('\\', "/");
+                    #[cfg(not(windows))]
+                    let rel_s = s.to_string();
+                    out.push((rel_s, meta));
+                }
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -1548,7 +2049,10 @@ fn normalize_rel_join(base_dir: &str, rel_spec: &str) -> String {
 fn regex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
-        if matches!(ch, '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\') {
+        if matches!(
+            ch,
+            '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\'
+        ) {
             out.push('\\');
         }
         out.push(ch);

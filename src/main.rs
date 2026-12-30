@@ -1,6 +1,11 @@
 //! `ztest` — Single-binary Rust CLI & transparent polyglot test/build output distiller,
 //! smart affected-test selector, incremental content-hashed checker, and swarm process guard.
 
+#[cfg(target_arch = "wasm32")]
+compile_error!(
+    "ZenTest supervises native OS child processes and requires a Unix or Windows target."
+);
+
 mod agents;
 mod auth;
 mod cache;
@@ -18,7 +23,7 @@ mod wrapper;
 use std::{
     env,
     ffi::OsString,
-    io::IsTerminal,
+    io::{IsTerminal, Write},
     path::Path,
     process::ExitCode,
 };
@@ -30,6 +35,11 @@ use cli::{
 use distill::run_distilled_command;
 use guard::direct_exec_tool;
 use wrapper::{install_wrappers, resolve_real_tool_os, uninstall_wrappers};
+
+/// Binary identity marker inspected by `scripts/install.sh` and `scripts/install.ps1`
+/// when safely identifying copied `ztest` / `ztest.exe` shims during `--uninstall`.
+#[used]
+static ZTEST_SELF_MARKER: [u8; 16] = *b"ZTEST_SELF7C3E9A";
 
 fn main() -> ExitCode {
     // Restore default `SIGPIPE` disposition at startup so pure query subcommands (`--doctor | head`,
@@ -43,23 +53,77 @@ fn main() -> ExitCode {
 
     let mut os_args = env::args_os();
     let argv0 = os_args.next().unwrap_or_else(|| OsString::from("ztest"));
-    let rest: Vec<OsString> = os_args.collect();
-
     let invoked_name = argv0.to_string_lossy();
     let base = tool_basename(&invoked_name);
+    let is_ztest = is_ztest_binary_name(base);
 
-    let code = if is_ztest_binary_name(base) {
-        dispatch_ztest_cli(&rest)
-    } else {
-        let base_os = Path::new(&argv0).file_name().unwrap_or(argv0.as_os_str());
-        dispatch_wrapped_tool(base_os, base, &rest, false)
-    };
+    // Zero-allocation fast path for `ztest --version` / `-V` and `ztest --help` / `-h` / bare `ztest`.
+    if is_ztest {
+        let first = os_args.next();
+        match first {
+            None => {
+                print_help();
+                return ExitCode::SUCCESS;
+            }
+            Some(a1) => {
+                let second = os_args.next();
+                if second.is_none() {
+                    if a1 == "--version" || a1 == "-V" {
+                        core::hint::black_box(&ZTEST_SELF_MARKER);
+                        let _ = std::io::stdout().write_all(
+                            concat!("ztest ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+                        );
+                        return ExitCode::SUCCESS;
+                    }
+                    if a1 == "--help" || a1 == "-h" || a1 == "help" {
+                        print_help();
+                        return ExitCode::SUCCESS;
+                    }
+                }
+                let mut rest = Vec::with_capacity(8);
+                rest.push(a1);
+                if let Some(a2) = second {
+                    rest.push(a2);
+                    rest.extend(os_args);
+                }
+                let code = dispatch_ztest_cli(&rest);
+                stats::flush_pending_stats();
+                return exit_with_platform_code(code);
+            }
+        }
+    }
 
-    ExitCode::from((code & 0xff) as u8)
+    let rest: Vec<OsString> = os_args.collect();
+    let base_os = Path::new(&argv0).file_name().unwrap_or(argv0.as_os_str());
+    let code = dispatch_wrapped_tool(base_os, base, &rest, false);
+    stats::flush_pending_stats();
+    exit_with_platform_code(code)
 }
 
+#[inline]
+fn exit_with_platform_code(code: i32) -> ExitCode {
+    if code == 0 {
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(windows)]
+    {
+        // Preserve full 32-bit Windows exit codes (`256`, `0xC0000005` STATUS_ACCESS_VIOLATION, etc.)
+        // instead of truncating to 8 bits (which would turn `256` into `0`!).
+        std::process::exit(code);
+    }
+    #[cfg(not(windows))]
+    {
+        // Never wrap a non-zero `code` whose low 8 bits are zero (e.g. `256`) into `0` (SUCCESS)!
+        let low = (code & 0xff) as u8;
+        ExitCode::from(if low == 0 { 1 } else { low })
+    }
+}
+
+#[inline]
 fn is_ztest_binary_name(base: &str) -> bool {
-    matches!(base, "ztest" | "zentest") || base.starts_with("ztest-")
+    base.eq_ignore_ascii_case("ztest")
+        || base.eq_ignore_ascii_case("zentest")
+        || (base.len() > 6 && base[..6].eq_ignore_ascii_case("ztest-"))
 }
 
 fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
@@ -84,7 +148,8 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
             0
         }
         Action::Version => {
-            println!("ztest {}", env!("CARGO_PKG_VERSION"));
+            let _ = std::io::stdout()
+                .write_all(concat!("ztest ", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
             0
         }
         Action::Quick { passthrough_args } => select::run_smart_quick(&passthrough_args),
@@ -109,12 +174,13 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
         }
         Action::InstallWrappers { dir, tools } => match install_wrappers(dir.as_deref(), &tools) {
             Ok((d, installed, skipped)) => {
-                println!("ztest wrappers in {}:", d.display());
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(out, "ztest wrappers in {}:", d.display());
                 for i in installed {
-                    println!("  linked:  {i}");
+                    let _ = writeln!(out, "  linked:  {i}");
                 }
                 for (name, why) in skipped {
-                    println!("  skipped: {name} ({why})");
+                    let _ = writeln!(out, "  skipped: {name} ({why})");
                 }
                 0
             }
@@ -125,9 +191,15 @@ fn dispatch_ztest_cli(args: &[OsString]) -> i32 {
         },
         Action::UninstallWrappers { dir } => match uninstall_wrappers(dir.as_deref()) {
             Ok((d, removed)) => {
-                println!("removed {} ztest wrapper(s) from {}", removed.len(), d.display());
+                let mut out = std::io::stdout().lock();
+                let _ = writeln!(
+                    out,
+                    "removed {} ztest wrapper(s) from {}",
+                    removed.len(),
+                    d.display()
+                );
                 for r in removed {
-                    println!("  unlinked: {r}");
+                    let _ = writeln!(out, "  unlinked: {r}");
                 }
                 0
             }
@@ -161,8 +233,8 @@ fn dispatch_wrapped_tool(
     let stdout_tty = std::io::stdout().is_terminal();
     let stdin_tty = std::io::stdin().is_terminal();
 
-    let force_distill = std::env::var_os("ZTEST_FORCE_DISTILL")
-        .is_some_and(|v| v == "1" || v == "true");
+    let force_distill =
+        std::env::var_os("ZTEST_FORCE_DISTILL").is_some_and(|v| v == "1" || v == "true");
     if !explicit_run
         && ((resolved.nested_reentry && !force_distill)
             || should_passthrough(tool_name, raw_args, stdout_tty, stdin_tty))
@@ -186,28 +258,7 @@ fn dispatch_wrapped_tool(
         kind,
     );
 
-    if matches!(
-        kind,
-        cli::RunnerKind::CargoTest
-            | cli::RunnerKind::CargoNextest
-            | cli::RunnerKind::Pytest
-            | cli::RunnerKind::Unittest
-            | cli::RunnerKind::Vitest
-            | cli::RunnerKind::Jest
-            | cli::RunnerKind::GoTest
-    ) {
-        let tag = match kind {
-            cli::RunnerKind::CargoNextest => "cargo-nextest",
-            cli::RunnerKind::CargoTest => "cargo-test",
-            cli::RunnerKind::Pytest => "pytest",
-            cli::RunnerKind::Unittest => "unittest",
-            cli::RunnerKind::Vitest => "vitest",
-            cli::RunnerKind::Jest => "jest",
-            cli::RunnerKind::GoTest => "go-test",
-            _ => tool_name,
-        };
-        select::persist_run_outcomes_from_wrapper(None, tag, &out);
-    }
+    select::persist_wrapper_run_learnings(tool_name, raw_args, kind, &out);
 
     out.exit_code
 }

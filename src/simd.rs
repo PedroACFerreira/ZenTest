@@ -1,33 +1,74 @@
-//! Architecture-tuned SIMD (`x86_64` AVX2/SSE2, `aarch64` NEON, SWAR/scalar fallback) byte
-//! scanner and strictly \(O(N)\) span-copy streaming ANSI CSI/OSC + carriage-return stripper.
+//! Architecture-tuned SIMD (`x86_64` AVX-512BW 64B / AVX2 32B / SSE2 16B, `aarch64` NEON 16B,
+//! scalar fallback) leaf batch line classifier and zero-rescan \(O(N)\) ANSI/CR stripper.
+//!
+//! Why leaf-batched `scan_lines_batch` instead of a generic per-line closure?
+//! A `#[target_feature(enable = "avx2")]` or `avx512bw` function that invokes a non-SIMD closure
+//! on every `\n` forces LLVM to emit `vzeroupper` + spill/reload 5 vector registers on *every* line
+//! (~2.17 million `vzeroupper` transitions per 96 MiB!). Returning 128 compact 8-byte `LineDesc`
+//! records per leaf call keeps all vector masks pinned in registers across 8–16 KiB at a time,
+//! records exact `first_ctl` + `has_cr_bs_bel` so `sanitize_line_at` never rescans clean prefixes,
+//! and unlocks a zero-copy fast path for Windows `\r\n` (CRLF) streams!
 
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::{AtomicU8, Ordering};
 
+pub(crate) const LINE_BATCH_CAP: usize = 128;
+pub(crate) const SCAN_WINDOW_MAX: usize = 32_768;
+pub(crate) const NO_CTL: u16 = u16::MAX;
+pub(crate) const FLAG_HAS_HI: u16 = 1 << 0;
+pub(crate) const FLAG_HAS_CR_BS_BEL: u16 = 1 << 1;
+
+/// Compact 8-byte descriptor for a `\n`-terminated line within a `<= 32 KiB` window.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub(crate) struct LineDesc {
+    pub start: u16,
+    pub end: u16,
+    /// Offset relative to `start` of the first `0x1b | \r | 0x08 | 0x07` byte, or `NO_CTL` (`u16::MAX`).
+    pub first_ctl: u16,
+    /// Bit 0 (`FLAG_HAS_HI`): any byte `>= 0x80`; Bit 1 (`FLAG_HAS_CR_BS_BEL`): any `\r | 0x08 | 0x07`.
+    pub flags: u16,
+}
+
+// 0 = unknown, 1 = SSE2 baseline, 2 = AVX2, 3 = AVX-512BW (64 B/iter!)
 #[cfg(target_arch = "x86_64")]
-static AVX2_STATE: AtomicU8 = AtomicU8::new(0); // 0 = unknown, 1 = no, 2 = yes
+static X86_LEVEL: AtomicU8 = AtomicU8::new(0);
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn has_avx2() -> bool {
-    let s = AVX2_STATE.load(Ordering::Relaxed);
-    if s != 0 {
-        return s == 2;
+fn x86_simd_level() -> u8 {
+    let lv = X86_LEVEL.load(Ordering::Relaxed);
+    if lv != 0 {
+        return lv;
     }
-    let ok = std::arch::is_x86_feature_detected!("avx2");
-    AVX2_STATE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
-    ok
+    let detected = if std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+    {
+        3
+    } else if std::arch::is_x86_feature_detected!("avx2") {
+        2
+    } else {
+        1
+    };
+    X86_LEVEL.store(detected, Ordering::Relaxed);
+    detected
 }
 
-/// Finds the first occurrence of `needle` in `buf`: scans the first 128 bytes via fully inlined
-/// baseline SSE2 (`16 B/inst`, zero call overhead and zero `vzeroupper` transitions on `< 128 B`
-/// terminal lines!), escalating to 32-byte AVX2 only when `buf` spans past 128 bytes!
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_nibble_mask(eq: core::arch::aarch64::uint8x16_t) -> u64 {
+    use core::arch::aarch64::*;
+    // Narrow 16 bytes (`0xFF`/`0x00`) into 16 4-bit nibbles (`0xF`/`0x0`) in a single `u64`!
+    // Byte `k` (`0..16`) maps to nibble `k` (`bits 4*k .. 4*k+4`), so `trailing_zeros() >> 2 == k`!
+    unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq)))) }
+}
+
+/// Finds the first occurrence of `needle` in `buf`.
 #[inline(always)]
 pub(crate) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         if buf.len() >= 256 {
-            // Check the first 128 bytes inline via SSE2 (resolves >99% of `\n` / `]` searches in 3-5 instructions!).
             use core::arch::x86_64::*;
             let vn = unsafe { _mm_set1_epi8(needle as i8) };
             let ptr = buf.as_ptr();
@@ -40,18 +81,19 @@ pub(crate) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
                 }
                 off += 16;
             }
-            if has_avx2() {
-                // SAFETY: AVX2 verified once via `has_avx2()`.
+            let lv = x86_simd_level();
+            if lv >= 3 {
+                return unsafe { find_byte_avx512bw(&buf[128..], needle) }.map(|r| 128 + r);
+            }
+            if lv >= 2 {
                 return unsafe { find_byte_avx2(&buf[128..], needle) }.map(|r| 128 + r);
             }
             return unsafe { find_byte_sse2(&buf[128..], needle) }.map(|r| 128 + r);
         }
-        // SAFETY: SSE2 is baseline on all x86_64 CPUs.
         unsafe { find_byte_sse2(buf, needle) }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is baseline on all aarch64 CPUs.
         unsafe { find_byte_neon(buf, needle) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -60,16 +102,42 @@ pub(crate) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
     }
 }
 
-/// Finds the next `\n` byte index in `buf`.
 #[inline(always)]
 pub(crate) fn find_newline(buf: &[u8]) -> Option<usize> {
     find_byte(buf, b'\n')
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn find_byte_avx512bw(buf: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::x86_64::*;
+    debug_assert!(buf.len() >= 64);
+    let vn = _mm512_set1_epi8(needle as i8);
+    let mut off = 0usize;
+    while off + 64 <= buf.len() {
+        let chunk = unsafe { _mm512_loadu_si512(buf.as_ptr().add(off).cast()) };
+        let mask: u64 = _mm512_cmpeq_epi8_mask(chunk, vn);
+        if mask != 0 {
+            return Some(off + mask.trailing_zeros() as usize);
+        }
+        off += 64;
+    }
+    if off < buf.len() {
+        let tail_off = buf.len() - 64;
+        let chunk = unsafe { _mm512_loadu_si512(buf.as_ptr().add(tail_off).cast()) };
+        let mask: u64 = _mm512_cmpeq_epi8_mask(chunk, vn);
+        if mask != 0 {
+            return Some(tail_off + mask.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_byte_avx2(buf: &[u8], needle: u8) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(buf.len() >= 32);
     let vn = _mm256_set1_epi8(needle as i8);
     let mut off = 0usize;
     while off + 32 <= buf.len() {
@@ -125,18 +193,24 @@ unsafe fn find_byte_neon(buf: &[u8], needle: u8) -> Option<usize> {
     let mut off = 0usize;
     while off + 16 <= buf.len() {
         let v = unsafe { vld1q_u8(buf.as_ptr().add(off)) };
-        let hit = unsafe { vmaxvq_u8(vceqq_u8(v, vn)) };
-        if hit != 0 {
-            return buf[off..off + 16].iter().position(|&b| b == needle).map(|r| off + r);
+        let m = unsafe { neon_nibble_mask(vceqq_u8(v, vn)) };
+        if m != 0 {
+            return Some(off + ((m.trailing_zeros() >> 2) as usize));
         }
         off += 16;
+    }
+    if buf.len() >= 16 && off < buf.len() {
+        let tail_off = buf.len() - 16;
+        let v = unsafe { vld1q_u8(buf.as_ptr().add(tail_off)) };
+        let m = unsafe { neon_nibble_mask(vceqq_u8(v, vn)) };
+        if m != 0 {
+            return Some(tail_off + ((m.trailing_zeros() >> 2) as usize));
+        }
+        return None;
     }
     buf[off..].iter().position(|&b| b == needle).map(|r| off + r)
 }
 
-/// Returns the index of the first `\x1b` (`0x1b`), `\r` (`0x0d`), `\x08` (`0x08`), or `\x07` (`0x07`) in `line`,
-/// using fully inlined SSE2 (`16 B/inst`, zero call overhead!) on normal `< 256 B` lines and AVX2 (`32 B/inst`)
-/// on large lines!
 #[inline(always)]
 pub(crate) fn first_control_byte(line: &[u8]) -> Option<usize> {
     if line.first() == Some(&0x1b) {
@@ -144,16 +218,19 @@ pub(crate) fn first_control_byte(line: &[u8]) -> Option<usize> {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if line.len() >= 256 && has_avx2() {
-            // SAFETY: AVX2 support verified once via `has_avx2()`.
-            return unsafe { first_control_avx2(line) };
+        if line.len() >= 256 {
+            let lv = x86_simd_level();
+            if lv >= 3 {
+                return unsafe { first_control_avx512bw(line) };
+            }
+            if lv >= 2 {
+                return unsafe { first_control_avx2(line) };
+            }
         }
-        // SAFETY: SSE2 is baseline on all x86_64 targets and inlines directly with zero call overhead!
         unsafe { first_control_sse2(line) }
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is baseline on all aarch64 targets.
         unsafe { first_control_neon(line) }
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -163,9 +240,45 @@ pub(crate) fn first_control_byte(line: &[u8]) -> Option<usize> {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn first_control_avx512bw(line: &[u8]) -> Option<usize> {
+    use core::arch::x86_64::*;
+    debug_assert!(line.len() >= 64);
+    let vesc = _mm512_set1_epi8(0x1b);
+    let vcr = _mm512_set1_epi8(0x0d);
+    let vbs = _mm512_set1_epi8(0x08);
+    let vbel = _mm512_set1_epi8(0x07);
+    let mut off = 0usize;
+    while off + 64 <= line.len() {
+        let v = unsafe { _mm512_loadu_si512(line.as_ptr().add(off).cast()) };
+        let m = _mm512_cmpeq_epi8_mask(v, vesc)
+            | _mm512_cmpeq_epi8_mask(v, vcr)
+            | _mm512_cmpeq_epi8_mask(v, vbs)
+            | _mm512_cmpeq_epi8_mask(v, vbel);
+        if m != 0 {
+            return Some(off + m.trailing_zeros() as usize);
+        }
+        off += 64;
+    }
+    if off < line.len() {
+        let tail_off = line.len() - 64;
+        let v = unsafe { _mm512_loadu_si512(line.as_ptr().add(tail_off).cast()) };
+        let m = _mm512_cmpeq_epi8_mask(v, vesc)
+            | _mm512_cmpeq_epi8_mask(v, vcr)
+            | _mm512_cmpeq_epi8_mask(v, vbs)
+            | _mm512_cmpeq_epi8_mask(v, vbel);
+        if m != 0 {
+            return Some(tail_off + m.trailing_zeros() as usize);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn first_control_avx2(line: &[u8]) -> Option<usize> {
     use core::arch::x86_64::*;
+    debug_assert!(line.len() >= 32);
     let vesc = _mm256_set1_epi8(0x1b);
     let vcr = _mm256_set1_epi8(0x0d);
     let vbs = _mm256_set1_epi8(0x08);
@@ -239,13 +352,13 @@ unsafe fn first_control_neon(line: &[u8]) -> Option<usize> {
     let mut off = 0usize;
     while off + 16 <= line.len() {
         let v = unsafe { vld1q_u8(line.as_ptr().add(off)) };
-        let hit = unsafe {
+        let m = unsafe {
             let a = vorrq_u8(vceqq_u8(v, vesc), vceqq_u8(v, vcr));
             let b = vorrq_u8(vceqq_u8(v, vbs), vceqq_u8(v, vbel));
-            vmaxvq_u8(vorrq_u8(a, b))
+            neon_nibble_mask(vorrq_u8(a, b))
         };
-        if hit != 0 {
-            return first_control_scalar(&line[off..off + 16]).map(|r| off + r);
+        if m != 0 {
+            return Some(off + ((m.trailing_zeros() >> 2) as usize));
         }
         off += 16;
     }
@@ -258,13 +371,11 @@ fn first_control_scalar(s: &[u8]) -> Option<usize> {
 }
 
 /// Single-pass \(O(N)\) forward scan returning `Some(after_last_effective_cr)` so lines or
-/// partial buffers with thousands of `\r` progress-bar updates skip straight to the final visible
-/// frame in strictly linear time without quadratic rescans!
+/// partial buffers with thousands of `\r` progress-bar updates skip straight to the final visible frame!
 pub(crate) fn find_effective_cr_start(line: &[u8], start_at: usize) -> Option<usize> {
     let mut i = start_at;
     let mut pending_cr: Option<usize> = None;
     let mut effective_cr: Option<usize> = None;
-    let mut no_osc_term = false;
 
     while i < line.len() {
         match line[i] {
@@ -272,19 +383,17 @@ pub(crate) fn find_effective_cr_start(line: &[u8], start_at: usize) -> Option<us
                 pending_cr = Some(i);
                 i += 1;
             }
-            // Control & horizontal whitespace (`\t`, ` `) alone after `\r` do NOT count as a visible overwrite!
             0x00..=0x0a | 0x0b..=0x1a | 0x1c..=0x20 | 0x7f => {
                 i += 1;
             }
             0x1b => {
-                i = skip_ansi_escape(line, i, &mut no_osc_term);
+                i = skip_ansi_escape(line, i);
             }
             _ => {
                 if let Some(cr) = pending_cr {
                     effective_cr = Some(cr + 1);
                     pending_cr = None;
                 }
-                // Fast-skip to the next control byte via SIMD!
                 if let Some(next_c) = first_control_byte(&line[i..]) {
                     i += next_c;
                 } else {
@@ -297,7 +406,7 @@ pub(crate) fn find_effective_cr_start(line: &[u8], start_at: usize) -> Option<us
 }
 
 #[inline]
-fn skip_ansi_escape(line: &[u8], esc_idx: usize, no_osc_term: &mut bool) -> usize {
+fn skip_ansi_escape(line: &[u8], esc_idx: usize) -> usize {
     let mut i = esc_idx + 1;
     if i >= line.len() {
         return line.len();
@@ -317,29 +426,10 @@ fn skip_ansi_escape(line: &[u8], esc_idx: usize, no_osc_term: &mut bool) -> usiz
             }
             i
         }
-        // OSC: ESC ] ... (BEL | ESC \). If unterminated on this line, drop only the 2-byte introducer
-        // and cache `no_osc_term = true` so repeated unterminated `ESC ]` never trigger O(N^2) rescans!
-        b']' => {
-            let start = i + 1;
-            if *no_osc_term {
-                return start;
-            }
-            let mut j = start;
-            while j < line.len() {
-                if line[j] == 0x07 {
-                    return j + 1;
-                }
-                if line[j] == 0x1b && line.get(j + 1) == Some(&b'\\') {
-                    return j + 2;
-                }
-                j += 1;
-            }
-            *no_osc_term = true;
-            start
-        }
-        // DCS / APC / PM / SOS (`ESC P`, `ESC _`, `ESC ^`, `ESC X`): if unterminated on this line,
-        // drop to end-of-line so non-text control payloads cannot leak fake `PASS`/`FAIL` tokens.
-        b'P' | b'_' | b'^' | b'X' => {
+        // OSC / DCS / APC / PM / SOS (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`):
+        // terminated by BEL (`0x07`) or ST (`ESC \`); if unterminated on this line, drop to EOL
+        // so non-text control payloads never leak fake tokens!
+        b']' | b'P' | b'_' | b'^' | b'X' => {
             let mut j = i + 1;
             while j < line.len() {
                 if line[j] == 0x07 {
@@ -362,19 +452,15 @@ fn skip_ansi_escape(line: &[u8], esc_idx: usize, no_osc_term: &mut bool) -> usiz
             }
             i
         }
-        // Single-byte ASCII Fe / Fp escape (never consume UTF-8 >= 0x80!)
         0x30..=0x7e => i + 1,
         _ => i,
     }
 }
 
-/// Ultra-fast UTF-8 validation: checks 32 bytes per instruction via AVX2 `_mm256_movemask_epi8`
-/// (or 8 bytes per word via SWAR `0x8080...`) for pure 7-bit ASCII (`>99.9%` of build/test output),
-/// falling back to `core::str::from_utf8` only when multi-byte UTF-8 bytes (`>= 0x80`) are present!
+/// Ultra-fast UTF-8 validation (`AVX-512BW` 64B / `AVX2` 32B / `SSE2` 16B / `NEON` 16B).
 #[inline(always)]
 pub(crate) fn fast_validate_utf8(bytes: &[u8]) -> Option<&str> {
     if is_pure_ascii_simd(bytes) {
-        // SAFETY: Every byte in `bytes` has bit 7 == 0 (`< 0x80`), which is valid UTF-8 by definition.
         Some(unsafe { core::str::from_utf8_unchecked(bytes) })
     } else {
         core::str::from_utf8(bytes).ok()
@@ -385,11 +471,15 @@ pub(crate) fn fast_validate_utf8(bytes: &[u8]) -> Option<&str> {
 fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        if bytes.len() >= 256 && has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 runtime support.
-            return unsafe { is_pure_ascii_avx2(bytes) };
+        if bytes.len() >= 256 {
+            let lv = x86_simd_level();
+            if lv >= 3 {
+                return unsafe { is_pure_ascii_avx512bw(bytes) };
+            }
+            if lv >= 2 {
+                return unsafe { is_pure_ascii_avx2(bytes) };
+            }
         }
-        // Fully inlined baseline SSE2 (`16 B/inst`, zero non-inlined target_feature call overhead!)
         use core::arch::x86_64::*;
         let len = bytes.len();
         let ptr = bytes.as_ptr();
@@ -413,7 +503,22 @@ fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
         }
         true
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let len = bytes.len();
+        let ptr = bytes.as_ptr();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = unsafe { vld1q_u8(ptr.add(i)) };
+            if unsafe { vmaxvq_u8(v) } >= 0x80 {
+                return false;
+            }
+            i += 16;
+        }
+        bytes[i..].iter().all(|&b| b < 0x80)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let (chunks, rem) = bytes.as_chunks::<8>();
         for ch in chunks {
@@ -426,9 +531,34 @@ fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn is_pure_ascii_avx512bw(bytes: &[u8]) -> bool {
+    use core::arch::x86_64::*;
+    debug_assert!(bytes.len() >= 64);
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    let mut i = 0usize;
+    while i + 64 <= len {
+        let v = unsafe { _mm512_loadu_si512(ptr.add(i).cast()) };
+        if _mm512_movepi8_mask(v) != 0 {
+            return false;
+        }
+        i += 64;
+    }
+    if i < len {
+        let v = unsafe { _mm512_loadu_si512(ptr.add(len - 64).cast()) };
+        if _mm512_movepi8_mask(v) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn is_pure_ascii_avx2(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
+    debug_assert!(bytes.len() >= 32);
     let len = bytes.len();
     let ptr = bytes.as_ptr();
     let mut i = 0usize;
@@ -448,21 +578,17 @@ unsafe fn is_pure_ascii_avx2(bytes: &[u8]) -> bool {
     true
 }
 
-/// Register-sized span append that avoids external `libc::memcpy` (`rep movsb` on static `musl`
-/// targets) for the short `1..=64` byte printable spans between ANSI escape sequences.
+/// Register-sized span append that assumes `dst` ALREADY has sufficient capacity (`dst.capacity() >= dst.len() + src.len()`),
+/// eliminating per-span capacity branch checks on pre-reserved `scratch`!
 #[inline(always)]
-fn fast_extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
+unsafe fn fast_extend_preallocated(dst: &mut Vec<u8>, src: &[u8]) {
     let len = src.len();
     if len == 0 {
         return;
     }
     let old_len = dst.len();
-    if dst.capacity() - old_len < len {
-        dst.reserve(len);
-    }
+    debug_assert!(dst.capacity() - old_len >= len);
     let s = src.as_ptr();
-    // SAFETY: `dst` has capacity >= `old_len + len`, `src` (`&[u8]`) and `dst` (`&mut Vec<u8>`)
-    // never alias, and every overlapping pair of unaligned reads/writes stays strictly within `0..len`.
     unsafe {
         let d = dst.as_mut_ptr().add(old_len);
         match len {
@@ -510,50 +636,110 @@ fn fast_extend_bytes(dst: &mut Vec<u8>, src: &[u8]) {
     }
 }
 
-/// Strips trailing `\r` (CRLF), ANSI CSI/OSC/charset escape sequences, and (when `collapse_cr`
-/// is true) collapses bare `\r` progress-bar overwrites and `\x08` backspace spinners into `scratch`.
-/// Returns a zero-copy borrow of `raw_no_lf` whenever no control bytes are present, and uses
-/// register-sized span copying (`fast_extend_bytes`) between control bytes in strictly \(O(N)\) linear time.
-pub(crate) fn sanitize_line<'a>(
+/// Fast ANSI-only stripper when `LineDesc` proved there are ZERO `\r | \x08 | \x07` bytes on `line`!
+/// Uses single-needle `0x1b` scan + inline SGR `\x1b[...m` fast-skipper with zero capacity rechecks!
+#[inline]
+fn sanitize_ansi_only<'a>(line: &'a [u8], first_esc: usize, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    let n = line.len();
+    scratch.clear();
+    if scratch.capacity() < n {
+        scratch.reserve(n.max(4096));
+    }
+    // SAFETY: `scratch.capacity() >= n`, and total appended bytes <= `n` because we only copy disjoint slices of `line`.
+    unsafe {
+        fast_extend_preallocated(scratch, &line[..first_esc]);
+        let mut i = first_esc;
+        while i < n {
+            if line[i] == 0x1b {
+                // Inline SGR / parameterless CSI fast path (`\x1b[32m`, `\x1b[0m`, `\x1b[1;31m`, `\x1b[K`)
+                if i + 2 < n && line[i + 1] == b'[' {
+                    let mut k = i + 2;
+                    while k < n && (0x30..=0x3f).contains(&line[k]) {
+                        k += 1;
+                    }
+                    if k < n && (0x40..=0x7e).contains(&line[k]) {
+                        i = k + 1;
+                        continue;
+                    }
+                }
+                i = skip_ansi_escape(line, i);
+            } else if n - i >= 16 {
+                if let Some(rel) = find_byte(&line[i..], 0x1b) {
+                    fast_extend_preallocated(scratch, &line[i..i + rel]);
+                    i += rel;
+                } else {
+                    fast_extend_preallocated(scratch, &line[i..]);
+                    break;
+                }
+            } else {
+                let start = i;
+                i += 1;
+                while i < n && line[i] != 0x1b {
+                    i += 1;
+                }
+                fast_extend_preallocated(scratch, &line[start..i]);
+            }
+        }
+    }
+    scratch.as_slice()
+}
+
+/// Zero-rescan line sanitizer driven directly by `LineDesc` (`first_ctl` + `has_cr_bs_bel`)!
+/// - Pure CRLF lines (`first_ctl == raw_no_lf.len() - 1` and trailing `\r`): **0 copies, 0 allocations**!
+/// - ANSI-only lines (`!has_cr_bs_bel`): single-needle `0x1b` `sanitize_ansi_only`!
+#[inline]
+pub(crate) fn sanitize_line_at<'a>(
     raw_no_lf: &'a [u8],
+    first_ctl: usize,
+    has_cr_bs_bel: bool,
     collapse_cr: bool,
     scratch: &'a mut Vec<u8>,
 ) -> &'a [u8] {
+    if first_ctl >= raw_no_lf.len() {
+        return raw_no_lf;
+    }
+    // Zero-copy Windows CRLF fast path (`foo\r\n` -> `&raw_no_lf[..len-1]` in 1 instruction!)
+    if first_ctl + 1 == raw_no_lf.len() && raw_no_lf[first_ctl] == b'\r' {
+        return &raw_no_lf[..first_ctl];
+    }
+    if !has_cr_bs_bel {
+        return sanitize_ansi_only(raw_no_lf, first_ctl, scratch);
+    }
+
     let line = raw_no_lf.strip_suffix(b"\r").unwrap_or(raw_no_lf);
-    let Some(first_hit) = first_control_byte(line) else {
+    if first_ctl >= line.len() {
         return line;
-    };
+    }
 
     let n = line.len();
     scratch.clear();
-    scratch.reserve(n);
+    if scratch.capacity() < n {
+        scratch.reserve(n.max(4096));
+    }
 
-    // Copy clean prefix before `first_hit` immediately; `\r` is ONLY scanned if/when we actually
-    // hit a `b'\r'` byte (eliminates a second SIMD pass on the >95% of lines that only have `\x1b`!).
     let mut no_more_cr = false;
-    let mut i = if line[first_hit] == b'\r' {
+    let mut i = if line[first_ctl] == b'\r' {
         if collapse_cr {
-            if let Some(eff_start) = find_effective_cr_start(line, first_hit) {
+            if let Some(eff_start) = find_effective_cr_start(line, first_ctl) {
                 eff_start
             } else {
                 no_more_cr = true;
-                fast_extend_bytes(scratch, &line[..first_hit]);
-                first_hit + 1
+                unsafe { fast_extend_preallocated(scratch, &line[..first_ctl]) };
+                first_ctl + 1
             }
         } else {
-            fast_extend_bytes(scratch, &line[..first_hit]);
-            first_hit + 1
+            unsafe { fast_extend_preallocated(scratch, &line[..first_ctl]) };
+            first_ctl + 1
         }
     } else {
-        fast_extend_bytes(scratch, &line[..first_hit]);
-        first_hit
+        unsafe { fast_extend_preallocated(scratch, &line[..first_ctl]) };
+        first_ctl
     };
 
-    let mut no_osc_term = false;
     while i < n {
         match line[i] {
             0x1b => {
-                i = skip_ansi_escape(line, i, &mut no_osc_term);
+                i = skip_ansi_escape(line, i);
             }
             b'\r' => {
                 if collapse_cr && !no_more_cr {
@@ -583,14 +769,12 @@ pub(crate) fn sanitize_line<'a>(
                 i += 1;
             }
             _ => {
-                // Inline fast scan for short `< 32B` plain runs (avoids non-inlined AVX2 call!),
-                // switching to SIMD `first_control_byte` only when `>= 32` bytes remain.
                 if n - i >= 32 {
                     if let Some(span) = first_control_byte(&line[i..]) {
-                        fast_extend_bytes(scratch, &line[i..i + span]);
+                        unsafe { fast_extend_preallocated(scratch, &line[i..i + span]) };
                         i += span;
                     } else {
-                        fast_extend_bytes(scratch, &line[i..]);
+                        unsafe { fast_extend_preallocated(scratch, &line[i..]) };
                         break;
                     }
                 } else {
@@ -603,7 +787,7 @@ pub(crate) fn sanitize_line<'a>(
                         }
                         i += 1;
                     }
-                    fast_extend_bytes(scratch, &line[start..i]);
+                    unsafe { fast_extend_preallocated(scratch, &line[start..i]) };
                 }
             }
         }
@@ -611,14 +795,26 @@ pub(crate) fn sanitize_line<'a>(
     scratch.as_slice()
 }
 
+/// Convenience wrapper for partial / EOF tail lines where `LineDesc` was not precomputed.
+pub(crate) fn sanitize_line<'a>(
+    raw_no_lf: &'a [u8],
+    collapse_cr: bool,
+    scratch: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    let line = raw_no_lf.strip_suffix(b"\r").unwrap_or(raw_no_lf);
+    let Some(first_hit) = first_control_byte(line) else {
+        return line;
+    };
+    sanitize_line_at(line, first_hit, true, collapse_cr, scratch)
+}
+
 pub(crate) fn has_visible_bytes_after_escapes(rest: &[u8]) -> bool {
     let mut i = 0usize;
-    let mut no_osc_term = false;
     while i < rest.len() {
         match rest[i] {
             0x00..=0x0a | 0x0b..=0x1a | 0x1c..=0x20 | 0x7f => i += 1,
             0x1b => {
-                i = skip_ansi_escape(rest, i, &mut no_osc_term);
+                i = skip_ansi_escape(rest, i);
             }
             _ => return true,
         }
@@ -626,40 +822,130 @@ pub(crate) fn has_visible_bytes_after_escapes(rest: &[u8]) -> bool {
     false
 }
 
-/// Fused single-pass streaming line splitter + control-byte + UTF-8/ASCII classifier!
-/// Scans `chunk` at 32 bytes/instruction (`x86_64` AVX2) or 16 bytes/instruction (SSE2/NEON),
-/// calling `on_line(raw_no_lf, has_ctl, has_non_ascii)` for every `\n`-terminated line and
-/// returning the byte index where any trailing incomplete line begins (`<= chunk.len()`).
-///
-/// Eliminates TWO full memory passes over `chunk`:
-/// - Plain ASCII lines (`!has_ctl && !has_non_ascii`) skip BOTH `sanitize_line` AND UTF-8 validation!
-/// - ANSI ASCII lines (`has_ctl && !has_non_ascii`) skip UTF-8 validation after `sanitize_line`!
+/// Leaf SIMD batch line scanner (`window.len() <= 32_768`):
+/// Scans up to `128` `\n`-terminated lines into `out` WITHOUT invoking any callback (`0` `vzeroupper`
+/// transitions across 128 lines!), returning `(emitted_count, consumed_end_of_last_newline)`.
+/// When `emitted_count == 0`, `window` contains zero `\n` bytes and `consumed == 0`.
 #[inline]
-pub(crate) fn for_each_line_classified<F>(chunk: &[u8], mut on_line: F) -> usize
-where
-    F: FnMut(&[u8], bool, bool),
-{
+pub(crate) fn scan_lines_batch(
+    window: &[u8],
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
+    debug_assert!(window.len() <= SCAN_WINDOW_MAX);
     #[cfg(target_arch = "x86_64")]
     {
-        if chunk.len() >= 32 && has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 runtime support.
-            return unsafe { for_each_line_classified_avx2(chunk, &mut on_line) };
+        if window.len() >= 64 {
+            let lv = x86_simd_level();
+            if lv >= 3 {
+                return unsafe { scan_lines_batch_avx512bw(window, out) };
+            }
+            if lv >= 2 {
+                return unsafe { scan_lines_batch_avx2(window, out) };
+            }
+        } else if window.len() >= 32 && x86_simd_level() >= 2 {
+            return unsafe { scan_lines_batch_avx2(window, out) };
         }
-        // SAFETY: SSE2 is baseline on all x86_64 targets.
-        unsafe { for_each_line_classified_sse2(chunk, &mut on_line) }
+        unsafe { scan_lines_batch_sse2(window, out) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     {
-        for_each_line_classified_scalar(chunk, &mut on_line)
+        unsafe { scan_lines_batch_neon(window, out) }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        scan_lines_batch_scalar(window, out)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn scan_lines_batch_avx512bw(
+    window: &[u8],
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
+    use core::arch::x86_64::*;
+    let vnl = _mm512_set1_epi8(b'\n' as i8);
+    let vesc = _mm512_set1_epi8(0x1b);
+    let vcr = _mm512_set1_epi8(0x0d);
+    let vbs = _mm512_set1_epi8(0x08);
+    let vbel = _mm512_set1_epi8(0x07);
+
+    let ptr = window.as_ptr();
+    let len = window.len();
+    let mut off = 0usize;
+    let mut count = 0usize;
+    let mut line_start = 0u16;
+    let mut line_first_ctl = NO_CTL;
+    let mut line_flags = 0u16;
+
+    while off + 64 <= len {
+        let v = unsafe { _mm512_loadu_si512(ptr.add(off).cast()) };
+        let mut nl_mask: u64 = _mm512_cmpeq_epi8_mask(v, vnl);
+        let hi_mask: u64 = _mm512_movepi8_mask(v);
+        let cr_mask: u64 = _mm512_cmpeq_epi8_mask(v, vcr)
+            | _mm512_cmpeq_epi8_mask(v, vbs)
+            | _mm512_cmpeq_epi8_mask(v, vbel);
+        let ctl_mask: u64 = cr_mask | _mm512_cmpeq_epi8_mask(v, vesc);
+
+        if nl_mask == 0 {
+            if line_first_ctl == NO_CTL && ctl_mask != 0 {
+                line_first_ctl = (off + ctl_mask.trailing_zeros() as usize) as u16;
+            }
+            line_flags |= u16::from(hi_mask != 0) | (u16::from(cr_mask != 0) << 1);
+        } else {
+            let mut cur_bit = 0u32;
+            while nl_mask != 0 {
+                let b = nl_mask.trailing_zeros();
+                let before_b = if b == 0 { 0u64 } else { (1u64 << b) - 1 };
+                let from_cur = if cur_bit >= 64 { 0u64 } else { !0u64 << cur_bit };
+                let seg_mask = before_b & from_cur;
+                let seg_ctl = ctl_mask & seg_mask;
+
+                let first_ctl_rel = if line_first_ctl != NO_CTL {
+                    line_first_ctl - line_start
+                } else if seg_ctl != 0 {
+                    (off + seg_ctl.trailing_zeros() as usize) as u16 - line_start
+                } else {
+                    NO_CTL
+                };
+                let flags = line_flags
+                    | u16::from((hi_mask & seg_mask) != 0)
+                    | (u16::from((cr_mask & seg_mask) != 0) << 1);
+                let nl_pos = (off + b as usize) as u16;
+                out[count] =
+                    LineDesc { start: line_start, end: nl_pos, first_ctl: first_ctl_rel, flags };
+                count += 1;
+                line_start = nl_pos + 1;
+                line_first_ctl = NO_CTL;
+                line_flags = 0;
+                if count == LINE_BATCH_CAP {
+                    return (count, line_start as usize);
+                }
+                nl_mask &= nl_mask - 1;
+                cur_bit = b + 1;
+            }
+            if cur_bit < 64 {
+                let tail_mask = !0u64 << cur_bit;
+                let tail_ctl = ctl_mask & tail_mask;
+                if tail_ctl != 0 {
+                    line_first_ctl = (off + tail_ctl.trailing_zeros() as usize) as u16;
+                }
+                line_flags = u16::from((hi_mask & tail_mask) != 0)
+                    | (u16::from((cr_mask & tail_mask) != 0) << 1);
+            }
+        }
+        off += 64;
+    }
+
+    finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn for_each_line_classified_avx2<F>(chunk: &[u8], on_line: &mut F) -> usize
-where
-    F: FnMut(&[u8], bool, bool),
-{
+unsafe fn scan_lines_batch_avx2(
+    window: &[u8],
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
     use core::arch::x86_64::*;
     let vnl = _mm256_set1_epi8(b'\n' as i8);
     let vesc = _mm256_set1_epi8(0x1b);
@@ -667,57 +953,83 @@ where
     let vbs = _mm256_set1_epi8(0x08);
     let vbel = _mm256_set1_epi8(0x07);
 
-    let ptr = chunk.as_ptr();
-    let len = chunk.len();
+    let ptr = window.as_ptr();
+    let len = window.len();
     let mut off = 0usize;
-    let mut line_start = 0usize;
-    let mut line_ctl = false;
-    let mut line_hi = false;
+    let mut count = 0usize;
+    let mut line_start = 0u16;
+    let mut line_first_ctl = NO_CTL;
+    let mut line_flags = 0u16;
 
     while off + 32 <= len {
         let v = unsafe { _mm256_loadu_si256(ptr.add(off).cast()) };
         let mut nl_mask = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vnl)) as u32;
         let hi_mask = _mm256_movemask_epi8(v) as u32;
-        let c1 = _mm256_or_si256(_mm256_cmpeq_epi8(v, vesc), _mm256_cmpeq_epi8(v, vcr));
-        let c2 = _mm256_or_si256(_mm256_cmpeq_epi8(v, vbs), _mm256_cmpeq_epi8(v, vbel));
-        let ctl_mask = _mm256_movemask_epi8(_mm256_or_si256(c1, c2)) as u32;
+        let cr_vec = _mm256_or_si256(
+            _mm256_cmpeq_epi8(v, vcr),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v, vbs), _mm256_cmpeq_epi8(v, vbel)),
+        );
+        let cr_mask = _mm256_movemask_epi8(cr_vec) as u32;
+        let ctl_mask = cr_mask | (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, vesc)) as u32);
 
         if nl_mask == 0 {
-            line_ctl |= ctl_mask != 0;
-            line_hi |= hi_mask != 0;
+            if line_first_ctl == NO_CTL && ctl_mask != 0 {
+                line_first_ctl = (off + ctl_mask.trailing_zeros() as usize) as u16;
+            }
+            line_flags |= u16::from(hi_mask != 0) | (u16::from(cr_mask != 0) << 1);
         } else {
             let mut cur_bit = 0u32;
             while nl_mask != 0 {
                 let b = nl_mask.trailing_zeros();
-                let seg_mask = ((1u32 << b) - 1) & (!0u32 << cur_bit);
-                let has_ctl = line_ctl || ((ctl_mask & seg_mask) != 0);
-                let has_hi = line_hi || ((hi_mask & seg_mask) != 0);
-                let nl_pos = off + (b as usize);
-                on_line(&chunk[line_start..nl_pos], has_ctl, has_hi);
+                let before_b = (1u32 << b) - 1;
+                let from_cur = if cur_bit >= 32 { 0u32 } else { !0u32 << cur_bit };
+                let seg_mask = before_b & from_cur;
+                let seg_ctl = ctl_mask & seg_mask;
 
+                let first_ctl_rel = if line_first_ctl != NO_CTL {
+                    line_first_ctl - line_start
+                } else if seg_ctl != 0 {
+                    (off + seg_ctl.trailing_zeros() as usize) as u16 - line_start
+                } else {
+                    NO_CTL
+                };
+                let flags = line_flags
+                    | u16::from((hi_mask & seg_mask) != 0)
+                    | (u16::from((cr_mask & seg_mask) != 0) << 1);
+                let nl_pos = (off + b as usize) as u16;
+                out[count] =
+                    LineDesc { start: line_start, end: nl_pos, first_ctl: first_ctl_rel, flags };
+                count += 1;
+                line_start = nl_pos + 1;
+                line_first_ctl = NO_CTL;
+                line_flags = 0;
+                if count == LINE_BATCH_CAP {
+                    return (count, line_start as usize);
+                }
                 nl_mask &= nl_mask - 1;
                 cur_bit = b + 1;
-                line_start = nl_pos + 1;
-                line_ctl = false;
-                line_hi = false;
             }
             if cur_bit < 32 {
                 let tail_mask = !0u32 << cur_bit;
-                line_ctl = (ctl_mask & tail_mask) != 0;
-                line_hi = (hi_mask & tail_mask) != 0;
+                let tail_ctl = ctl_mask & tail_mask;
+                if tail_ctl != 0 {
+                    line_first_ctl = (off + tail_ctl.trailing_zeros() as usize) as u16;
+                }
+                line_flags = u16::from((hi_mask & tail_mask) != 0)
+                    | (u16::from((cr_mask & tail_mask) != 0) << 1);
             }
         }
         off += 32;
     }
 
-    finish_scalar_tail(chunk, off, line_start, line_ctl, line_hi, on_line)
+    finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn for_each_line_classified_sse2<F>(chunk: &[u8], on_line: &mut F) -> usize
-where
-    F: FnMut(&[u8], bool, bool),
-{
+unsafe fn scan_lines_batch_sse2(
+    window: &[u8],
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
     use core::arch::x86_64::*;
     let (vnl, vesc, vcr, vbs, vbel) = unsafe {
         (
@@ -728,92 +1040,212 @@ where
             _mm_set1_epi8(0x07),
         )
     };
-    let ptr = chunk.as_ptr();
-    let len = chunk.len();
+    let ptr = window.as_ptr();
+    let len = window.len();
     let mut off = 0usize;
-    let mut line_start = 0usize;
-    let mut line_ctl = false;
-    let mut line_hi = false;
+    let mut count = 0usize;
+    let mut line_start = 0u16;
+    let mut line_first_ctl = NO_CTL;
+    let mut line_flags = 0u16;
 
     while off + 16 <= len {
         let v = unsafe { _mm_loadu_si128(ptr.add(off).cast()) };
-        let (mut nl_mask, hi_mask, ctl_mask) = unsafe {
+        let (mut nl_mask, hi_mask, cr_mask, ctl_mask) = unsafe {
             let nl = _mm_movemask_epi8(_mm_cmpeq_epi8(v, vnl)) as u32;
             let hi = _mm_movemask_epi8(v) as u32;
-            let c1 = _mm_or_si128(_mm_cmpeq_epi8(v, vesc), _mm_cmpeq_epi8(v, vcr));
-            let c2 = _mm_or_si128(_mm_cmpeq_epi8(v, vbs), _mm_cmpeq_epi8(v, vbel));
-            let ctl = _mm_movemask_epi8(_mm_or_si128(c1, c2)) as u32;
-            (nl, hi, ctl)
+            let cr_v = _mm_or_si128(
+                _mm_cmpeq_epi8(v, vcr),
+                _mm_or_si128(_mm_cmpeq_epi8(v, vbs), _mm_cmpeq_epi8(v, vbel)),
+            );
+            let cr = _mm_movemask_epi8(cr_v) as u32;
+            let ctl = cr | (_mm_movemask_epi8(_mm_cmpeq_epi8(v, vesc)) as u32);
+            (nl, hi, cr, ctl)
         };
+
         if nl_mask == 0 {
-            line_ctl |= ctl_mask != 0;
-            line_hi |= hi_mask != 0;
+            if line_first_ctl == NO_CTL && ctl_mask != 0 {
+                line_first_ctl = (off + ctl_mask.trailing_zeros() as usize) as u16;
+            }
+            line_flags |= u16::from(hi_mask != 0) | (u16::from(cr_mask != 0) << 1);
         } else {
             let mut cur_bit = 0u32;
             while nl_mask != 0 {
                 let b = nl_mask.trailing_zeros();
                 let seg_mask = ((1u32 << b) - 1) & (!0u32 << cur_bit);
-                let has_ctl = line_ctl || ((ctl_mask & seg_mask) != 0);
-                let has_hi = line_hi || ((hi_mask & seg_mask) != 0);
-                let nl_pos = off + (b as usize);
-                on_line(&chunk[line_start..nl_pos], has_ctl, has_hi);
+                let seg_ctl = ctl_mask & seg_mask;
 
+                let first_ctl_rel = if line_first_ctl != NO_CTL {
+                    line_first_ctl - line_start
+                } else if seg_ctl != 0 {
+                    (off + seg_ctl.trailing_zeros() as usize) as u16 - line_start
+                } else {
+                    NO_CTL
+                };
+                let flags = line_flags
+                    | u16::from((hi_mask & seg_mask) != 0)
+                    | (u16::from((cr_mask & seg_mask) != 0) << 1);
+                let nl_pos = (off + b as usize) as u16;
+                out[count] =
+                    LineDesc { start: line_start, end: nl_pos, first_ctl: first_ctl_rel, flags };
+                count += 1;
+                line_start = nl_pos + 1;
+                line_first_ctl = NO_CTL;
+                line_flags = 0;
+                if count == LINE_BATCH_CAP {
+                    return (count, line_start as usize);
+                }
                 nl_mask &= nl_mask - 1;
                 cur_bit = b + 1;
-                line_start = nl_pos + 1;
-                line_ctl = false;
-                line_hi = false;
             }
             if cur_bit < 16 {
-                let tail_mask = (0xffffu32) & (!0u32 << cur_bit);
-                line_ctl = (ctl_mask & tail_mask) != 0;
-                line_hi = (hi_mask & tail_mask) != 0;
+                let tail_mask = 0xffffu32 & (!0u32 << cur_bit);
+                let tail_ctl = ctl_mask & tail_mask;
+                if tail_ctl != 0 {
+                    line_first_ctl = (off + tail_ctl.trailing_zeros() as usize) as u16;
+                }
+                line_flags = u16::from((hi_mask & tail_mask) != 0)
+                    | (u16::from((cr_mask & tail_mask) != 0) << 1);
             }
         }
         off += 16;
     }
 
-    finish_scalar_tail(chunk, off, line_start, line_ctl, line_hi, on_line)
+    finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn for_each_line_classified_scalar<F>(chunk: &[u8], on_line: &mut F) -> usize
-where
-    F: FnMut(&[u8], bool, bool),
-{
-    finish_scalar_tail(chunk, 0, 0, false, false, on_line)
+#[cfg(target_arch = "aarch64")]
+unsafe fn scan_lines_batch_neon(
+    window: &[u8],
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
+    use core::arch::aarch64::*;
+    let (vnl, vesc, vcr, vbs, vbel) = unsafe {
+        (vdupq_n_u8(b'\n'), vdupq_n_u8(0x1b), vdupq_n_u8(0x0d), vdupq_n_u8(0x08), vdupq_n_u8(0x07))
+    };
+    let ptr = window.as_ptr();
+    let len = window.len();
+    let mut off = 0usize;
+    let mut count = 0usize;
+    let mut line_start = 0u16;
+    let mut line_first_ctl = NO_CTL;
+    let mut line_flags = 0u16;
+
+    while off + 16 <= len {
+        let v = unsafe { vld1q_u8(ptr.add(off)) };
+        let (mut nl_nib, hi_nib, cr_nib, ctl_nib) = unsafe {
+            let nl = neon_nibble_mask(vceqq_u8(v, vnl));
+            let hi = neon_nibble_mask(vcltzq_s8(vreinterpretq_s8_u8(v)));
+            let cr_v = vorrq_u8(vceqq_u8(v, vcr), vorrq_u8(vceqq_u8(v, vbs), vceqq_u8(v, vbel)));
+            let cr = neon_nibble_mask(cr_v);
+            let ctl = cr | neon_nibble_mask(vceqq_u8(v, vesc));
+            (nl, hi, cr, ctl)
+        };
+
+        if nl_nib == 0 {
+            if line_first_ctl == NO_CTL && ctl_nib != 0 {
+                line_first_ctl = (off + ((ctl_nib.trailing_zeros() >> 2) as usize)) as u16;
+            }
+            line_flags |= u16::from(hi_nib != 0) | (u16::from(cr_nib != 0) << 1);
+        } else {
+            let mut cur_byte = 0u32;
+            while nl_nib != 0 {
+                let b = nl_nib.trailing_zeros() >> 2;
+                let before_b = if b == 0 { 0u64 } else { (1u64 << (4 * b)) - 1 };
+                let from_cur = if cur_byte >= 16 { 0u64 } else { !0u64 << (4 * cur_byte) };
+                let seg_mask = before_b & from_cur;
+                let seg_ctl = ctl_nib & seg_mask;
+
+                let first_ctl_rel = if line_first_ctl != NO_CTL {
+                    line_first_ctl - line_start
+                } else if seg_ctl != 0 {
+                    (off + ((seg_ctl.trailing_zeros() >> 2) as usize)) as u16 - line_start
+                } else {
+                    NO_CTL
+                };
+                let flags = line_flags
+                    | u16::from((hi_nib & seg_mask) != 0)
+                    | (u16::from((cr_nib & seg_mask) != 0) << 1);
+                let nl_pos = (off + b as usize) as u16;
+                out[count] =
+                    LineDesc { start: line_start, end: nl_pos, first_ctl: first_ctl_rel, flags };
+                count += 1;
+                line_start = nl_pos + 1;
+                line_first_ctl = NO_CTL;
+                line_flags = 0;
+                if count == LINE_BATCH_CAP {
+                    return (count, line_start as usize);
+                }
+                nl_nib &= !(0xFu64 << (4 * b));
+                cur_byte = b + 1;
+            }
+            if cur_byte < 16 {
+                let tail_mask = !0u64 << (4 * cur_byte);
+                let tail_ctl = ctl_nib & tail_mask;
+                if tail_ctl != 0 {
+                    line_first_ctl = (off + ((tail_ctl.trailing_zeros() >> 2) as usize)) as u16;
+                }
+                line_flags = u16::from((hi_nib & tail_mask) != 0)
+                    | (u16::from((cr_nib & tail_mask) != 0) << 1);
+            }
+        }
+        off += 16;
+    }
+
+    finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
+}
+
+#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), allow(dead_code))]
+fn scan_lines_batch_scalar(window: &[u8], out: &mut [LineDesc; LINE_BATCH_CAP]) -> (usize, usize) {
+    finish_batch_scalar_tail(window, 0, 0, 0, NO_CTL, 0, out)
 }
 
 #[inline]
-fn finish_scalar_tail<F>(
-    chunk: &[u8],
+fn finish_batch_scalar_tail(
+    window: &[u8],
     mut idx: usize,
-    mut line_start: usize,
-    mut line_ctl: bool,
-    mut line_hi: bool,
-    on_line: &mut F,
-) -> usize
-where
-    F: FnMut(&[u8], bool, bool),
-{
-    while idx < chunk.len() {
-        let b = chunk[idx];
+    mut count: usize,
+    mut line_start: u16,
+    mut line_first_ctl: u16,
+    mut line_flags: u16,
+    out: &mut [LineDesc; LINE_BATCH_CAP],
+) -> (usize, usize) {
+    while idx < window.len() {
+        let b = window[idx];
         if b == b'\n' {
-            on_line(&chunk[line_start..idx], line_ctl, line_hi);
-            line_start = idx + 1;
-            line_ctl = false;
-            line_hi = false;
-        } else {
-            if b == 0x1b || b == 0x0d || b == 0x08 || b == 0x07 {
-                line_ctl = true;
+            let first_ctl_rel =
+                if line_first_ctl != NO_CTL { line_first_ctl - line_start } else { NO_CTL };
+            let nl_pos = idx as u16;
+            out[count] = LineDesc {
+                start: line_start,
+                end: nl_pos,
+                first_ctl: first_ctl_rel,
+                flags: line_flags,
+            };
+            count += 1;
+            line_start = nl_pos + 1;
+            line_first_ctl = NO_CTL;
+            line_flags = 0;
+            if count == LINE_BATCH_CAP {
+                return (count, line_start as usize);
             }
-            if b >= 0x80 {
-                line_hi = true;
+        } else {
+            if b == 0x1b {
+                if line_first_ctl == NO_CTL {
+                    line_first_ctl = idx as u16;
+                }
+            } else if b == 0x0d || b == 0x08 || b == 0x07 {
+                if line_first_ctl == NO_CTL {
+                    line_first_ctl = idx as u16;
+                }
+                line_flags |= FLAG_HAS_CR_BS_BEL;
+            } else if b >= 0x80 {
+                line_flags |= FLAG_HAS_HI;
             }
         }
         idx += 1;
     }
-    line_start
+    let consumed = if count > 0 { line_start as usize } else { 0 };
+    (count, consumed)
 }
 
 #[cfg(test)]
@@ -833,41 +1265,80 @@ mod tests {
     }
 
     #[test]
-    fn fuzz_for_each_line_classified_exact_against_oracle() {
+    fn fuzz_scan_lines_batch_all_simd_tiers_against_oracle() {
         let mut rng = 0x9e37_79b9_7f4a_7c15u64;
         let alphabet: &[u8] = b"ab\n\r\x1b\x08\x07[]019mKP_^\xc3\xa9\xf0\x9f\xa6\x80\xff";
-        for iter in 0..5_000usize {
-            let len = (xorshift64(&mut rng) as usize) % (if iter < 500 { 96 } else { 1024 });
+        for iter in 0..8_000usize {
+            let len = (xorshift64(&mut rng) as usize) % (if iter < 1_000 { 160 } else { 8_192 });
             let mut buf = Vec::with_capacity(len);
             for _ in 0..len {
                 let b = alphabet[(xorshift64(&mut rng) as usize) % alphabet.len()];
                 buf.push(b);
             }
-            // Force tricky boundary newlines on bits 0, 15, 16, 31, 32!
-            for &pos in &[0usize, 15, 16, 31, 32, 63, 64] {
+            for &pos in &[0usize, 15, 16, 31, 32, 63, 64, 127, 128] {
                 if pos < buf.len() && (iter + pos).is_multiple_of(3) {
                     buf[pos] = b'\n';
                 }
             }
-
-            let mut actual = Vec::new();
-            let tail_off = for_each_line_classified(&buf, |line, ctl, hi| {
-                actual.push((line.to_vec(), ctl, hi));
-            });
 
             let mut expected = Vec::new();
             let mut start = 0usize;
             for (i, &b) in buf.iter().enumerate() {
                 if b == b'\n' {
                     let seg = &buf[start..i];
-                    let ctl = seg.iter().any(|&c| matches!(c, 0x1b | 0x0d | 0x08 | 0x07));
+                    let fctl = seg
+                        .iter()
+                        .position(|&c| matches!(c, 0x1b | 0x0d | 0x08 | 0x07))
+                        .map_or(NO_CTL, |p| p as u16);
                     let hi = seg.iter().any(|&c| c >= 0x80);
-                    expected.push((seg.to_vec(), ctl, hi));
+                    let cr = seg.iter().any(|&c| matches!(c, 0x0d | 0x08 | 0x07));
+                    let flags = u16::from(hi) | (u16::from(cr) << 1);
+                    expected.push(LineDesc {
+                        start: start as u16,
+                        end: i as u16,
+                        first_ctl: fctl,
+                        flags,
+                    });
                     start = i + 1;
                 }
             }
-            assert_eq!(tail_off, start, "iter={iter}");
+
+            // Collect via `scan_lines_batch` loop
+            let mut actual = Vec::new();
+            let mut off = 0usize;
+            let mut batch = [LineDesc::default(); LINE_BATCH_CAP];
+            while off < buf.len() {
+                let (cnt, consumed) = scan_lines_batch(&buf[off..], &mut batch);
+                if cnt == 0 {
+                    break;
+                }
+                for d in &batch[..cnt] {
+                    actual.push(LineDesc {
+                        start: (off as u16) + d.start,
+                        end: (off as u16) + d.end,
+                        first_ctl: d.first_ctl,
+                        flags: d.flags,
+                    });
+                }
+                off += consumed;
+            }
+            assert_eq!(off, if expected.is_empty() { 0 } else { start }, "iter={iter}");
             assert_eq!(actual, expected, "iter={iter}");
+
+            // On x86_64, also verify SSE2 & AVX2 explicitly alongside AVX-512BW!
+            #[cfg(target_arch = "x86_64")]
+            if expected.len() <= LINE_BATCH_CAP {
+                let mut b_sse = [LineDesc::default(); LINE_BATCH_CAP];
+                let (c_sse, u_sse) = unsafe { scan_lines_batch_sse2(&buf, &mut b_sse) };
+                assert_eq!(&b_sse[..c_sse], expected.as_slice(), "sse2 iter={iter}");
+                assert_eq!(u_sse, off);
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut b_avx2 = [LineDesc::default(); LINE_BATCH_CAP];
+                    let (c_avx2, u_avx2) = unsafe { scan_lines_batch_avx2(&buf, &mut b_avx2) };
+                    assert_eq!(&b_avx2[..c_avx2], expected.as_slice(), "avx2 iter={iter}");
+                    assert_eq!(u_avx2, off);
+                }
+            }
         }
     }
 
@@ -878,6 +1349,7 @@ mod tests {
             spin-\x08/\x08|\x08\xf0\x9f\xa6\x80\x08ok\n\
             \x1b]8;;https://example.com\x07link\x1b]8;;\x07\n\
             \x1bPunterminated_dcs_payload_PASS_fake\n\
+            \x1b]unterminated_osc_payload_PASS_fake\n\
             warning: dup\n  --> src/lib.rs:14:5\n14 | let x = 1;\n   |\n\
             invalid_utf8_\xff_\xfe_\xc3_end\n\
             FAILED tests/test_x.py::test_p[1 - 2] - AssertionError\n";
@@ -893,7 +1365,8 @@ mod tests {
         ] {
             let mut whole = StreamDistillEngine::new(kind);
             whole.feed_chunk(false, corpus);
-            let whole_out = whole.finish_and_format(1, "fuzz", Duration::from_millis(10), Some("r1"));
+            let whole_out =
+                whole.finish_and_format(1, "fuzz", Duration::from_millis(10), Some("r1"));
 
             for _ in 0..100 {
                 let mut split_eng = StreamDistillEngine::new(kind);
