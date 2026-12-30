@@ -34,17 +34,17 @@ fn swarm_128_heterogeneous_env_agents_coalesce_and_zero_lost_telemetry() {
     fs::write(&count_file, "0\n").unwrap();
     let script = format!(
         "#!/usr/bin/env bash\n\
-         (\n\
-           flock -x 9\n\
-           c=$(cat '{}')\n\
-           echo $((c + 1)) > '{}'\n\
-         ) 9>'{}.lock'\n\
+         while ! mkdir '{}.lockdir' 2>/dev/null; do sleep 0.005; done\n\
+         c=$(cat '{}')\n\
+         echo $((c + 1)) > '{}'\n\
+         rmdir '{}.lockdir'\n\
          sleep 0.18\n\
          echo 'running 3 tests'\n\
          echo 'test a ... ok'\n\
          echo 'test b ... ok'\n\
          echo 'test c ... ok'\n\
          echo 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        count_file.display(),
         count_file.display(),
         count_file.display(),
         count_file.display()

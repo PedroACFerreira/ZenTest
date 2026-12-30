@@ -26,32 +26,32 @@ fn cross_worktree_concurrency_slot_pool_caps_parallelism_rightsizes_threads_and_
     //    saturated by 2 concurrent leaders!) to prove `ZTEST_SLOT_HELD=1` prevents nested deadlock!
     // 3. Logs `ZTEST_SLOT_HELD` and right-sized `CARGO_BUILD_JOBS` / `RAYON_NUM_THREADS`.
     let zbin = ztest_bin();
+    let nested_probe = bin_dir.join("cargo-probe");
+    write_executable(
+        &nested_probe,
+        "#!/usr/bin/env bash\n\
+         echo 'running 1 test'\n\
+         echo 'test nested ... ok'\n\
+         echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+    );
     let script = format!(
         "#!/usr/bin/env bash\n\
          set -e\n\
-         if [ \"$1\" = \"--nested-probe\" ]; then\n\
-           echo 'running 1 test'\n\
-           echo 'test nested ... ok'\n\
-           echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n\
-           exit 0\n\
-         fi\n\
-         (\n\
-           flock -x 9\n\
-           cur=$(cat '{cur}')\n\
-           cur=$((cur + 1))\n\
-           echo \"$cur\" > '{cur}'\n\
-           mx=$(cat '{max}')\n\
-           if [ \"$cur\" -gt \"$mx\" ]; then echo \"$cur\" > '{max}'; fi\n\
-           echo \"held=$ZTEST_SLOT_HELD jobs=$CARGO_BUILD_JOBS rayon=$RAYON_NUM_THREADS nextest=$NEXTEST_TEST_THREADS\" >> '{env_log}'\n\
-         ) 9>'{lock}'\n\
+         while ! mkdir '{lock}' 2>/dev/null; do sleep 0.005; done\n\
+         cur=$(cat '{cur}')\n\
+         cur=$((cur + 1))\n\
+         echo \"$cur\" > '{cur}'\n\
+         mx=$(cat '{max}')\n\
+         if [ \"$cur\" -gt \"$mx\" ]; then echo \"$cur\" > '{max}'; fi\n\
+         echo \"held=$ZTEST_SLOT_HELD jobs=$CARGO_BUILD_JOBS rayon=$RAYON_NUM_THREADS nextest=$NEXTEST_TEST_THREADS\" >> '{env_log}'\n\
+         rmdir '{lock}'\n\
          # Nested ztest invocation while outer slots are saturated:\n\
-         '{zbin}' run cargo --nested-probe >/dev/null\n\
+         '{zbin}' run '{probe}' >/dev/null\n\
          sleep 0.22\n\
-         (\n\
-           flock -x 9\n\
-           cur=$(cat '{cur}')\n\
-           echo $((cur - 1)) > '{cur}'\n\
-         ) 9>'{lock}'\n\
+         while ! mkdir '{lock}' 2>/dev/null; do sleep 0.005; done\n\
+         cur=$(cat '{cur}')\n\
+         echo $((cur - 1)) > '{cur}'\n\
+         rmdir '{lock}'\n\
          echo 'running 2 tests'\n\
          echo 'test alpha ... ok'\n\
          echo 'test beta ... ok'\n\
@@ -59,8 +59,9 @@ fn cross_worktree_concurrency_slot_pool_caps_parallelism_rightsizes_threads_and_
         cur = cur_file.display(),
         max = max_file.display(),
         env_log = env_log.display(),
-        lock = state_dir.join("cnt.lock").display(),
+        lock = state_dir.join("cnt.lockdir").display(),
         zbin = zbin.display(),
+        probe = nested_probe.display(),
     );
     write_executable(&bin_dir.join("cargo"), &script);
     let path_env = prepend_path(&bin_dir);
@@ -210,24 +211,22 @@ fn parallel_polyglot_check_and_sound_rust_workspace_external_crate_imports() {
             &bin_dir.join(tool),
             &format!(
                 "#!/usr/bin/env bash\n\
-                 (\n\
-                   flock -x 9\n\
-                   c=$(cat '{cur}')\n\
-                   c=$((c + 1))\n\
-                   echo \"$c\" > '{cur}'\n\
-                   m=$(cat '{max}')\n\
-                   if [ \"$c\" -gt \"$m\" ]; then echo \"$c\" > '{max}'; fi\n\
-                 ) 9>'{lck}'\n\
+                 while ! mkdir '{lck}' 2>/dev/null; do sleep 0.005; done\n\
+                 c=$(cat '{cur}')\n\
+                 c=$((c + 1))\n\
+                 echo \"$c\" > '{cur}'\n\
+                 m=$(cat '{max}')\n\
+                 if [ \"$c\" -gt \"$m\" ]; then echo \"$c\" > '{max}'; fi\n\
+                 rmdir '{lck}'\n\
                  sleep 0.20\n\
-                 (\n\
-                   flock -x 9\n\
-                   c=$(cat '{cur}')\n\
-                   echo $((c - 1)) > '{cur}'\n\
-                 ) 9>'{lck}'\n\
+                 while ! mkdir '{lck}' 2>/dev/null; do sleep 0.005; done\n\
+                 c=$(cat '{cur}')\n\
+                 echo $((c - 1)) > '{cur}'\n\
+                 rmdir '{lck}'\n\
                  echo '0 issues'\n",
                 cur = cur_l.display(),
                 max = max_l.display(),
-                lck = overlap_dir.join("l.lock").display(),
+                lck = overlap_dir.join("l.lockdir").display(),
             ),
         );
     }
