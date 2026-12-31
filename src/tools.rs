@@ -410,12 +410,25 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         || has("--message-format=json-render-diagnostics")
     {
         RunnerKind::CargoNextest
-    } else if ["running ", "error[E", "Compiling ", "test result: ", "error: could not compile "]
-        .iter()
-        .any(|k| has(k))
-    {
+    } else if head.lines().chain(tail_str.lines()).any(|l| {
+        let lt = l.trim();
+        (lt.starts_with("running ")
+            && (lt.ends_with(" test") || lt.ends_with(" tests"))
+            && lt["running ".len()..]
+                .split_whitespace()
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+            || (lt.starts_with("Compiling ") && lt.contains(" v"))
+            || lt.starts_with("test result: ")
+            || lt.starts_with("error[E")
+            || lt.starts_with("error: could not compile ")
+    }) {
         RunnerKind::CargoTest
-    } else if has("Checking ") && (has("Finished ") || has("warning:")) {
+    } else if head.lines().chain(tail_str.lines()).any(|l| {
+        let lt = l.trim();
+        lt.starts_with("Checking ") && lt.contains(" v")
+    }) && (has("Finished ") || has("warning:"))
+    {
         RunnerKind::CargoCheck
     } else if [
         ": warning eslint(",

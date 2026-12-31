@@ -42,6 +42,10 @@ pub(crate) struct PythonParser {
     checker_warn_exemplars: Vec<String>,
     in_checker_code_frame: bool,
     cur_checker_headline: String,
+    cur_checker_rule_code: String,
+    cur_checker_is_autofix: bool,
+    last_emitted_ruff_headline: String,
+    seen_checker_rule_helps: Vec<u64>,
 }
 
 const MAX_INLINE_DUP_ONE_LINERS: usize = 9;
@@ -73,6 +77,10 @@ impl PythonParser {
             checker_warn_exemplars: Vec::new(),
             in_checker_code_frame: false,
             cur_checker_headline: String::new(),
+            cur_checker_rule_code: String::new(),
+            cur_checker_is_autofix: false,
+            last_emitted_ruff_headline: String::new(),
+            seen_checker_rule_helps: Vec::new(),
         }
     }
 
@@ -550,6 +558,7 @@ impl PythonParser {
             return;
         }
         if (t.starts_with("[*] ") && t.contains(" fixable with "))
+            || (t.starts_with("No fixes available (") && t.contains("--unsafe-fixes"))
             || (t.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 && t.contains("unsafe fix")
                 && t.contains("--unsafe-fixes"))
@@ -571,14 +580,34 @@ impl PythonParser {
         }
         if self.in_checker_code_frame {
             if is_foldable_checker_frame_line(line, t)
-                || is_redundant_ruff_remove_help(&self.cur_checker_headline, t)
+                || is_redundant_ruff_help(
+                    &self.cur_checker_headline,
+                    self.cur_checker_is_autofix,
+                    t,
+                )
             {
                 acc.folded_lines += 1;
                 return;
             }
+            if t.starts_with("help: ") && !self.cur_checker_rule_code.is_empty() {
+                let mut key = Vec::with_capacity(self.cur_checker_rule_code.len() + 1 + t.len());
+                key.extend_from_slice(self.cur_checker_rule_code.as_bytes());
+                key.push(0xff);
+                key.extend_from_slice(t.as_bytes());
+                let h = crate::auth::fast_hash64(&key);
+                if self.seen_checker_rule_helps.contains(&h) {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if self.seen_checker_rule_helps.len() < 128 {
+                    self.seen_checker_rule_helps.push(h);
+                }
+            }
             if !t.starts_with('|') && !t.starts_with("help:") && !t.starts_with("note:") {
                 self.in_checker_code_frame = false;
                 self.cur_checker_headline.clear();
+                self.cur_checker_rule_code.clear();
+                self.cur_checker_is_autofix = false;
             }
         }
         if (t.starts_with("warning:") || t.contains(": warning:")) && !t.contains(": error") {
@@ -591,8 +620,20 @@ impl PythonParser {
         }
         if !self.in_checker_code_frame {
             self.cur_checker_headline.clear();
-            if is_ruff_autofix_headline(t) {
+            self.cur_checker_rule_code.clear();
+            self.cur_checker_is_autofix = false;
+            if let Some((code, is_autofix)) = split_ruff_rule_headline(t) {
                 self.cur_checker_headline.push_str(t);
+                self.cur_checker_rule_code.push_str(code);
+                self.cur_checker_is_autofix = is_autofix;
+                if self.last_emitted_ruff_headline == t {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                self.last_emitted_ruff_headline.clear();
+                self.last_emitted_ruff_headline.push_str(t);
+            } else {
+                self.last_emitted_ruff_headline.clear();
             }
         }
         acc.push_diag(line);
@@ -710,33 +751,59 @@ fn is_full_stmt_caret_underline(prev_line: &str, caret_len: usize) -> bool {
     !code_part.is_empty() && caret_len >= code_part.len()
 }
 
-fn is_ruff_autofix_headline(t: &str) -> bool {
+fn split_ruff_rule_headline(t: &str) -> Option<(&str, bool)> {
     let up = t.bytes().take_while(u8::is_ascii_uppercase).count();
     if !(1..=6).contains(&up) {
-        return false;
+        return None;
     }
     let dig = t[up..].bytes().take_while(u8::is_ascii_digit).count();
-    (3..=4).contains(&dig) && t[up + dig..].starts_with(" [*] ")
+    if !(3..=4).contains(&dig) {
+        return None;
+    }
+    let after = t[up + dig..].strip_prefix(' ')?;
+    let (msg, is_autofix) = match after.strip_prefix("[*] ") {
+        Some(rest) => (rest, true),
+        None => (after, false),
+    };
+    msg.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_uppercase() || matches!(b, b'`' | b'\'' | b'"'))
+        .then_some((&t[..up + dig], is_autofix))
 }
 
-/// Folds Ruff `help: Remove ...` lines whose backticked target already appeared verbatim in the
-/// preceding `[*] ` auto-fixable headline (e.g. `F401 [*] \`pkg.sym\` imported but unused` followed
-/// by `help: Remove unused import: \`pkg.sym\``), while keeping `help:` lines that suggest new code.
-fn is_redundant_ruff_remove_help(headline: &str, t: &str) -> bool {
+/// Folds Ruff `help:` lines that merely restate a target or replacement already present verbatim
+/// in the preceding rule headline (e.g. `F401 [*] \`pkg.sym\` imported but unused` + `help: Remove unused import: \`pkg.sym\``,
+/// `UP045 [*] Use \`X | None\` for type annotations` + `help: Convert to \`X | None\``,
+/// `UP006 [*] Use \`dict\` instead of \`Dict\`` + `help: Replace with \`dict\``), while keeping `help:` lines
+/// that introduce any new symbol or rewrite advice.
+fn is_redundant_ruff_help(headline: &str, is_autofix: bool, t: &str) -> bool {
     if headline.is_empty() {
         return false;
     }
-    let Some(rest) = t.strip_prefix("help: Remove ") else {
-        return false;
-    };
-    if let Some((_, sym)) = rest.rsplit_once('`')
-        && sym.is_empty()
-        && let Some(open) = rest[..rest.len() - 1].rfind('`')
-    {
-        let quoted = &rest[open..];
-        return quoted.len() >= 3 && headline.contains(quoted);
+    if is_autofix && let Some(rest) = t.strip_prefix("help: Remove ") {
+        if let Some((_, sym)) = rest.rsplit_once('`')
+            && sym.is_empty()
+            && let Some(open) = rest[..rest.len() - 1].rfind('`')
+        {
+            let quoted = &rest[open..];
+            if quoted.len() >= 3 && headline.contains(quoted) {
+                return true;
+            }
+        }
+        if (rest.starts_with("unused `noqa`") && headline.contains("`noqa`"))
+            || (rest.len() >= 4 && headline.contains(rest))
+        {
+            return true;
+        }
     }
-    rest.starts_with("unused `noqa`") && headline.contains("`noqa`")
+    if let Some(rest) = t
+        .strip_prefix("help: Convert to ")
+        .or_else(|| t.strip_prefix("help: Replace with "))
+        .or_else(|| t.strip_prefix("help: Import from "))
+    {
+        return rest.len() >= 4 && headline.contains(rest);
+    }
+    false
 }
 
 /// Folds long pytest function-body setup spans (`>= 7` source lines) immediately preceding a
@@ -934,7 +1001,12 @@ fn parse_unittest_ran_line(t: &str, saw_dots: bool, acc: &mut DistillAccumulator
 }
 
 fn is_foldable_checker_frame_line(line: &str, t: &str) -> bool {
-    if t == "|" || t == "..." {
+    if t == "|"
+        || t == "..."
+        || (t.len() >= 16 && t.bytes().all(|b| b == b'-'))
+        || t == "note: This is an unsafe fix and may change runtime behavior"
+        || t.starts_with("note: This suggestion may be incorrect or produce invalid syntax.")
+    {
         return true;
     }
     if let Some(after_pipe) = t.strip_prefix('|') {

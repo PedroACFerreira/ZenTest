@@ -1364,4 +1364,158 @@ exit 0
         !legacy_blob.exists(),
         "`ztest --cache --gc` must sweep unreadable / legacy FORMAT_VERSION < 3 `.ztfail` blobs"
     );
+
+    // 8. Live 1h-loop telemetry regressions: Ruff multi-hunk `---` separator, unsafe-fix disclaimers,
+    //    verbatim-headline `Convert to`/`Replace with`/`Remove` folding, per-rule `help:` dedup,
+    //    consecutive identical Ruff headline grouping, `--verify` `"running "` source-line immunity,
+    //    and nested `<Project>/staging/<lane>` git-clone telemetry rollup!
+    let ruff_multi_log = scratch.path().join("ruff_grokbox_multi.log");
+    fs::write(
+        &ruff_multi_log,
+        r#"I001 [*] Import block is un-sorted or un-formatted
+  --> grokbox_zstd.py:15:1
+   |
+15 | / from __future__ import annotations
+16 | | from collections import deque
+   | |___________________________^
+   |
+help: Organize imports
+   |
+   - from collections import deque
+17 | import ctypes
+--------------------------------------------------------------------------------
+26 | import time
+27 + from collections import deque
+28 | # worker is running background sync
+   |
+
+UP045 [*] Use `X | None` for type annotations
+  --> staging/g112-staged/server.py:120:19
+   |
+120 | x: Optional[int] = None
+    |    ^^^^^^^^^^^^^
+    |
+help: Convert to `X | None`
+
+UP045 [*] Use `X | None` for type annotations
+  --> staging/g112-staged/server.py:145:19
+   |
+145 | y: Optional[str] = None
+    |    ^^^^^^^^^^^^^
+    |
+help: Convert to `X | None`
+
+PLW1510 `subprocess.run` without explicit `check` argument
+  --> scripts/a.py:10:5
+   |
+10 |     subprocess.run(["echo", "running check"])
+   |     ^^^^^^^^^^^^^^
+   |
+help: Add explicit `check=False`
+note: This suggestion may be incorrect or produce invalid syntax. It requires manual review and cannot be applied automatically
+
+PLW1510 `subprocess.run` without explicit `check` argument
+  --> scripts/a.py:20:5
+   |
+20 |     subprocess.run(["echo", "running next"])
+   |     ^^^^^^^^^^^^^^
+   |
+help: Add explicit `check=False`
+note: This is an unsafe fix and may change runtime behavior
+
+Found 5 errors.
+[*] 3 fixable with `--fix` (1 unsafe fix available with `--fix --unsafe-fixes`).
+"#,
+    )
+    .unwrap();
+
+    let ver_multi = Command::new(ztest_bin())
+        .args(["--verify", ruff_multi_log.to_str().unwrap()])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let ver_s = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ver_multi.stdout),
+        String::from_utf8_lossy(&ver_multi.stderr)
+    );
+    assert!(
+        ver_multi.status.success() && ver_s.contains("5/5 critical failure lines preserved"),
+        "`--verify` must classify Ruff logs containing `\"running \"` in source snippets as PythonCheck (5/5 critical lines), got:\n{ver_s}"
+    );
+
+    write_executable(
+        &bin_dir.join("ruff"),
+        &format!("#!/usr/bin/env bash\ncat '{}'\nexit 1\n", ruff_multi_log.display()),
+    );
+    let rm_out = Command::new(ztest_bin())
+        .args(["run", "ruff", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rms = String::from_utf8_lossy(&rm_out.stdout);
+    assert!(
+        !rms.contains("----------------")
+            && !rms.contains("27 + from collections")
+            && !rms.contains("help: Convert to `X | None`")
+            && !rms.contains("This is an unsafe fix")
+            && !rms.contains("This suggestion may be incorrect")
+            && rms.matches("UP045 [*] Use `X | None` for type annotations").count() == 1
+            && rms.matches("PLW1510 `subprocess.run`").count() == 1
+            && rms.matches("help: Add explicit `check=False`").count() == 1
+            && rms.contains("--> staging/g112-staged/server.py:120:19")
+            && rms.contains("--> staging/g112-staged/server.py:145:19")
+            && rms.contains("--> scripts/a.py:10:5")
+            && rms.contains("--> scripts/a.py:20:5"),
+        "unexpected multi-hunk / consecutive Ruff distillation:\n{rms}"
+    );
+
+    // Nested `<HubRepo>/staging/<lane>` git clone rolls up to `<HubRepo>` in `ztest --stats`!
+    let hub_repo = scratch.path().join("GrokBox");
+    let staged_clone = hub_repo.join("staging/g112-staged");
+    fs::create_dir_all(&staged_clone).unwrap();
+    assert!(
+        Command::new("git").args(["init", "-q"]).current_dir(&hub_repo).status().unwrap().success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&staged_clone)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let stats_cache = scratch.path().join("stats_hub_cache");
+    assert!(
+        Command::new(ztest_bin())
+            .args(["--stats", "--enable"])
+            .env("ZTEST_CACHE_DIR", &stats_cache)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write_executable(
+        &bin_dir.join("ruff"),
+        "#!/usr/bin/env bash\necho 'All checks passed!'\nexit 0\n",
+    );
+    let _ = Command::new(ztest_bin())
+        .args(["run", "ruff", "check"])
+        .current_dir(&staged_clone)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &stats_cache)
+        .env_remove("ZTEST_TELEMETRY")
+        .env_remove("ZTEST_NO_STATS")
+        .output()
+        .unwrap();
+    let st_out = Command::new(ztest_bin())
+        .args(["--stats"])
+        .env("ZTEST_CACHE_DIR", &stats_cache)
+        .output()
+        .unwrap();
+    let sts = String::from_utf8_lossy(&st_out.stdout);
+    assert!(
+        sts.contains("GrokBox 1") && !sts.contains("g112-staged"),
+        "nested `<HubRepo>/staging/<lane>` clone must attribute telemetry to `GrokBox`, got:\n{sts}"
+    );
 }

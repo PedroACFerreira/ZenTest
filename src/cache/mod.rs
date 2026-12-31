@@ -167,6 +167,21 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
     }
 
+    // 1b. Nested isolated staging/worktree git clones inside an enclosing parent git repository
+    //     (e.g. `<Project>/staging/g112-staged` or `<Project>/worktrees/feat-x` created via local clone)
+    //     roll up to `<Project>` in telemetry while retaining isolated `.ztfail`/singleflight worktree IDs.
+    if let Some(container_dir) = root.parent()
+        && let Some(container_name) = container_dir.file_name().and_then(|n| n.to_str())
+        && matches!(
+            container_name.to_ascii_lowercase().as_str(),
+            "staging" | "worktrees" | "worktree" | ".worktrees" | "clones" | ".claude"
+        )
+        && let Some(hub_dir) = container_dir.parent()
+        && resolve_git_dirs_fast(hub_dir).is_some_and(|(hub_wt, _)| hub_wt == hub_dir)
+    {
+        return resolve_project_identity_from(hub_dir);
+    }
+
     if is_generic_checkout_dirname(raw_name) {
         // 2. Outside scratch, a multi-branch project hub like `<Project>/dev` or `<Project>/main`
         //    (e.g. `.../Canvas/dev` + `.../Canvas/worktrees/*`) gets its enclosing hub folder!
