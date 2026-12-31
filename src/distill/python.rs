@@ -42,8 +42,13 @@ pub(crate) struct PythonParser {
     checker_warn_exemplars: Vec<String>,
     in_checker_code_frame: bool,
     in_checker_warning_block: bool,
+    in_folded_defined_here_frame: bool,
     cur_warn_is_duplicate: bool,
     checker_error_count: usize,
+    cur_checker_primary_loc: String,
+    last_checker_info_label: String,
+    pending_defined_here: Option<String>,
+    seen_defined_here_spans: Vec<u64>,
     cur_checker_headline: String,
     cur_checker_rule_code: String,
     cur_checker_is_autofix: bool,
@@ -80,8 +85,13 @@ impl PythonParser {
             checker_warn_exemplars: Vec::new(),
             in_checker_code_frame: false,
             in_checker_warning_block: false,
+            in_folded_defined_here_frame: false,
             cur_warn_is_duplicate: false,
             checker_error_count: 0,
+            cur_checker_primary_loc: String::new(),
+            last_checker_info_label: String::new(),
+            pending_defined_here: None,
+            seen_defined_here_spans: Vec::new(),
             cur_checker_headline: String::new(),
             cur_checker_rule_code: String::new(),
             cur_checker_is_autofix: false,
@@ -481,6 +491,7 @@ impl LanguageParser for PythonParser {
     }
 
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
+        self.flush_pending_defined_here(acc);
         self.flush_pending_warning(acc);
         self.flush_failure_block(acc);
         self.flush_root_cause_overflows(acc);
@@ -520,8 +531,18 @@ impl LanguageParser for PythonParser {
 }
 
 impl PythonParser {
+    fn flush_pending_defined_here(&mut self, acc: &mut DistillAccumulator) {
+        if let Some(hdr) = self.pending_defined_here.take() {
+            acc.push_diag(&hdr);
+        }
+    }
+
     fn feed_python_checker_line(&mut self, line: &str, acc: &mut DistillAccumulator) {
         let t = line.trim();
+        if self.pending_defined_here.is_some() && !(t.starts_with("--> ") || t.starts_with("::: "))
+        {
+            self.flush_pending_defined_here(acc);
+        }
         if t.is_empty() {
             acc.saw_structured_summary = true;
             return;
@@ -535,6 +556,7 @@ impl PythonParser {
         {
             self.in_checker_code_frame = false;
             self.in_checker_warning_block = false;
+            self.in_folded_defined_here_frame = false;
             self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
             acc.folded_lines += 1;
@@ -545,6 +567,7 @@ impl PythonParser {
         {
             self.in_checker_code_frame = false;
             self.in_checker_warning_block = false;
+            self.in_folded_defined_here_frame = false;
             self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
             if let Some(open) = t.find('(')
@@ -567,6 +590,7 @@ impl PythonParser {
         {
             self.in_checker_code_frame = false;
             self.in_checker_warning_block = false;
+            self.in_folded_defined_here_frame = false;
             self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
             if self.checker_error_count > 0 {
@@ -585,6 +609,7 @@ impl PythonParser {
         {
             self.in_checker_code_frame = false;
             self.in_checker_warning_block = false;
+            self.in_folded_defined_here_frame = false;
             self.cur_warn_is_duplicate = false;
             acc.folded_lines += 1;
             return;
@@ -603,7 +628,10 @@ impl PythonParser {
             && !t.contains(": error")
         {
             self.in_checker_code_frame = false;
+            self.in_folded_defined_here_frame = false;
             self.in_checker_warning_block = t.starts_with("warning:") || t.starts_with("warning[");
+            self.cur_checker_primary_loc.clear();
+            self.last_checker_info_label.clear();
             self.cur_checker_headline.clear();
             self.cur_checker_rule_code.clear();
             self.cur_checker_is_autofix = false;
@@ -621,6 +649,7 @@ impl PythonParser {
         // while preserving the exact source location 100%!
         if t.starts_with("--> ") || t.starts_with("::: ") {
             self.in_checker_code_frame = true;
+            self.in_folded_defined_here_frame = false;
             if self.in_checker_warning_block {
                 if let Some(loc) = t.strip_prefix("--> ") {
                     acc.warnings.attach_location_to_last(loc);
@@ -630,13 +659,61 @@ impl PythonParser {
                 } else {
                     acc.folded_lines += 1;
                 }
-            } else {
-                acc.push_diag(line);
+                return;
             }
+            let loc = t
+                .strip_prefix("--> ")
+                .or_else(|| t.strip_prefix("::: "))
+                .unwrap_or("")
+                .trim_ascii();
+            if let Some(def_hdr) = self.pending_defined_here.take() {
+                let is_virtual_stdlib = (loc.starts_with("stdlib/") || loc.starts_with("stdlib\\"))
+                    && !(self.cur_checker_primary_loc.starts_with("stdlib/")
+                        || self.cur_checker_primary_loc.starts_with("stdlib\\"));
+                let mut key = Vec::with_capacity(def_hdr.trim_ascii().len() + 1 + loc.len());
+                key.extend_from_slice(def_hdr.trim_ascii().as_bytes());
+                key.push(0xff);
+                key.extend_from_slice(loc.as_bytes());
+                let h = crate::auth::fast_hash64(&key);
+                if is_virtual_stdlib || self.seen_defined_here_spans.contains(&h) {
+                    acc.folded_lines += 2;
+                    self.in_folded_defined_here_frame = true;
+                    return;
+                }
+                if self.seen_defined_here_spans.len() < 128 {
+                    self.seen_defined_here_spans.push(h);
+                }
+                acc.push_diag(&def_hdr);
+                acc.push_diag(line);
+                return;
+            }
+            if self.cur_checker_primary_loc.is_empty() {
+                self.cur_checker_primary_loc.push_str(loc);
+            }
+            acc.push_diag(line);
+            return;
+        }
+        if !self.in_checker_warning_block
+            && let Some(lbl) = t.strip_prefix("info: ")
+            && t.ends_with(" defined here")
+        {
+            self.in_folded_defined_here_frame = false;
+            self.last_checker_info_label.clear();
+            self.last_checker_info_label.push_str(lbl.trim_ascii());
+            self.pending_defined_here = Some(line.to_string());
             return;
         }
         if self.in_checker_code_frame {
-            if is_foldable_checker_frame_line(line, t)
+            if self.in_folded_defined_here_frame {
+                if is_foldable_checker_frame_line(line, t, &self.last_checker_info_label)
+                    || t.starts_with('|')
+                {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                self.in_folded_defined_here_frame = false;
+            }
+            if is_foldable_checker_frame_line(line, t, &self.last_checker_info_label)
                 || is_redundant_ruff_help(
                     &self.cur_checker_headline,
                     self.cur_checker_is_autofix,
@@ -645,6 +722,10 @@ impl PythonParser {
             {
                 acc.folded_lines += 1;
                 return;
+            }
+            if let Some(lbl) = t.strip_prefix("info: ").or_else(|| t.strip_prefix("note: ")) {
+                self.last_checker_info_label.clear();
+                self.last_checker_info_label.push_str(lbl.trim_ascii());
             }
             if self.in_checker_warning_block {
                 if t.starts_with('|')
@@ -684,6 +765,8 @@ impl PythonParser {
                     && !t.starts_with("info:")
                 {
                     self.in_checker_code_frame = false;
+                    self.cur_checker_primary_loc.clear();
+                    self.last_checker_info_label.clear();
                     self.cur_checker_headline.clear();
                     self.cur_checker_rule_code.clear();
                     self.cur_checker_is_autofix = false;
@@ -692,7 +775,10 @@ impl PythonParser {
         }
         if !self.in_checker_code_frame {
             self.in_checker_warning_block = false;
+            self.in_folded_defined_here_frame = false;
             self.cur_warn_is_duplicate = false;
+            self.cur_checker_primary_loc.clear();
+            self.last_checker_info_label.clear();
             self.cur_checker_headline.clear();
             self.cur_checker_rule_code.clear();
             self.cur_checker_is_autofix = false;
@@ -1096,7 +1182,7 @@ fn parse_unittest_ran_line(t: &str, saw_dots: bool, acc: &mut DistillAccumulator
     }
 }
 
-fn is_foldable_checker_frame_line(line: &str, t: &str) -> bool {
+fn is_foldable_checker_frame_line(line: &str, t: &str, last_info_label: &str) -> bool {
     if t == "|"
         || t == "..."
         || (t.len() >= 16 && t.bytes().all(|b| b == b'-'))
@@ -1106,9 +1192,19 @@ fn is_foldable_checker_frame_line(line: &str, t: &str) -> bool {
         return true;
     }
     if let Some(after_pipe) = t.strip_prefix('|') {
-        return after_pipe
-            .bytes()
-            .all(|b| matches!(b, b' ' | b'\t' | b'^' | b'-' | b'~' | b'|' | b'_'));
+        let label =
+            after_pipe.trim_start_matches([' ', '\t', '^', '-', '~', '|', '_']).trim_ascii();
+        return label.is_empty()
+            || (!last_info_label.is_empty() && label == last_info_label)
+            || matches!(
+                label,
+                "Parameter declared here"
+                    | "Function defined here"
+                    | "Method defined here"
+                    | "Class defined here"
+                    | "Variable defined here"
+                    | "Overload defined here"
+            );
     }
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {

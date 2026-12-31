@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.16 (2026-12-31)
+
+- **`ty check` virtual typeshed `stdlib/*.pyi` secondary-span folding, `defined here` deduplication, and dangling pointer stripping:** Caught from a live `GrokBox` `ty check` overload failure (`error[no-matching-overload]` + `error[invalid-argument-type]`), `PythonCheck` now folds secondary `info: ... defined here` frames that point into `ty`'s vendored `stdlib/*.pyi` typeshed stubs (while preserving `info: Possible overloads ...` signatures and user-repo `stdlib/` primaries), deduplicates repeated `(info: ... defined here, --> file:line:col)` sub-blocks across multiple call sites in the same run, and strips dangling `| |___^ First overload defined here` / `| ^^^^ ---- Parameter declared here` pointer lines whose source rows were already folded.
+
 ## 0.1.15 (2026-12-31)
 
 - **Pytest collection `ImportError` wrapper folding, Ruff `[*]` mid-sentence `help: Remove` deduplication, manifestless scratch telemetry rollup, and orphaned `v1/*.zt*` GC:** `pytest` collection-error blocks (`___ ERROR collecting <file> ___`) now fold the redundant `ImportError while importing test module '<abs-path>'.` wrapper line (cutting a live 10-module `GrokBox` collection error log by another 1.19 KB while preserving every `ERROR collecting`, `<file>:<line>: in <module>`, and `E   ModuleNotFoundError` line); Ruff `[*]` auto-fixable rules fold `help: Remove ...` lines whenever every backticked identifier in the hint already appears verbatim in the rule headline (such as `UP012`); non-Git manifestless temporary directories inside `$TMPDIR` / `~/.cache/scratch` roll into `(scratch)` in `ztest --stats` instead of consuming project slots; and `ztest --gc` / `ztest --clear` sweep orphaned pre-subdirectory `v1/*.zt*` blobs without touching `stats.bin` or `auth.key`.

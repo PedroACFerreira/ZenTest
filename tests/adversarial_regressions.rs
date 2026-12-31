@@ -1846,3 +1846,81 @@ exit 1
         "expected orphaned root `v1/*.zt*` blobs swept by `--gc`"
     );
 }
+
+#[test]
+fn round20_ty_virtual_stdlib_defined_here_and_secondary_span_dedup() {
+    let scratch = TestScratchDir::new("r20_ty_stdlib_spans");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("ty"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+error[no-matching-overload]: No overload of bound method `list.sort` matches arguments
+   --> grokbox_cli_sessions.py:194:5
+    |
+194 |     rows.sort(key=lambda row: row["updated_at"], reverse=True)
+    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+info: First overload defined here
+    --> stdlib/builtins.pyi:3057:5
+     |
+3057 | /     @overload
+3058 | |     def sort(self: list[SupportsRichComparisonT], *, key: None = None, reverse: bool = False) -> None:
+3068 | |         """
+     | |___________^ First overload defined here
+info: Possible overloads for bound method `sort`:
+info:   [SupportsRichComparisonT](self: list[SupportsRichComparisonT], *, key: None = None, reverse: bool = False) -> None
+info:   (self, *, key: (_T@list, /) -> SupportsDunderLT[Any] | SupportsDunderGT[Any], reverse: bool = False) -> None
+
+error[invalid-argument-type]: Argument to function `_title` is incorrect
+   --> grokbox_cli_sessions.py:198:24
+    |
+198 |         title = _title(row.pop("path"))
+    |                        ^^^^^^^^^^^^^^^ Expected `Path`, found `str | float | Path | None`
+info: element `str` of union `str | int | float* | Path | None` is not assignable to `Path`
+info: Function defined here
+   --> grokbox_cli_sessions.py:138:5
+    |
+138 | def _title(path: Path) -> str:
+    |     ^^^^^^ ---------- Parameter declared here
+
+error[invalid-argument-type]: Argument to function `_title` is incorrect
+   --> grokbox_cli_sessions.py:220:24
+    |
+220 |         title = _title(row.pop("alt"))
+    |                        ^^^^^^^^^^^^^^ Expected `Path`, found `str | None`
+info: Function defined here
+   --> grokbox_cli_sessions.py:138:5
+    |
+138 | def _title(path: Path) -> str:
+    |     ^^^^^^ ---------- Parameter declared here
+
+Found 3 diagnostics
+EOF
+exit 1
+"#,
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(ztest_bin())
+        .args(["run", "ty", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !s.contains("stdlib/builtins.pyi")
+            && !s.contains("First overload defined here")
+            && !s.contains("Parameter declared here")
+            && s.contains("Possible overloads for bound method `sort`:")
+            && s.contains("Expected `Path`, found `str | float | Path | None`")
+            && s.matches("--> grokbox_cli_sessions.py:138:5").count() == 1
+            && s.contains("--> grokbox_cli_sessions.py:220:24")
+            && s.contains("3 failed, 0 passed"),
+        "expected virtual `stdlib/*.pyi` span folded, `Parameter declared here` stripped, and user `defined here` deduplicated across calls, got:\n{s}"
+    );
+}
