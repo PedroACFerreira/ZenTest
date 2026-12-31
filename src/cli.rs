@@ -94,8 +94,35 @@ impl RunnerKind {
         }
     }
 
-    pub(crate) fn is_singleflight_safe(self) -> bool {
-        !matches!(self, Self::Generic)
+    pub(crate) fn should_singleflight(self, raw_tool: &str, args: &[OsString]) -> bool {
+        if matches!(self, Self::Generic) {
+            return false;
+        }
+        let base = tool_basename(raw_tool);
+        let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
+        let mut lb = [0u8; 32];
+        let eff_low = lower_ascii_stack(eff_tool, &mut lb);
+        // Sub-20ms standalone linters (`ruff`, `ty`, `oxlint`, `biome`, `flake8`) finish faster
+        // natively than walking a large worktree to compute a singleflight stamp!
+        if matches!(self, Self::PythonCheck | Self::JsCheck)
+            && matches!(eff_low, "ruff" | "ty" | "oxlint" | "biome" | "flake8")
+        {
+            return false;
+        }
+        // Never coalesce commands explicitly asked to modify files or snapshots on disk.
+        !eff_args.iter().filter_map(|a| a.to_str()).any(|s| {
+            matches!(
+                s,
+                "--fix"
+                    | "--fix-only"
+                    | "--unsafe-fixes"
+                    | "--write"
+                    | "-u"
+                    | "--update"
+                    | "--update-snapshots"
+                    | "--accept"
+            )
+        })
     }
 }
 
@@ -355,6 +382,7 @@ fn unwrap_uv_launcher<'a>(base: &'a str, args: &'a [OsString]) -> (&'a str, &'a 
         if let Some(m) = s.strip_prefix("--module=").filter(|m| !m.is_empty()) {
             return match py_mod_to_kind(m) {
                 RunnerKind::Pytest => ("pytest", &args[i + 1..]),
+                RunnerKind::Unittest => ("python", &args[i..]),
                 RunnerKind::PythonCheck => (m, &args[i + 1..]),
                 _ => (base, args),
             };
@@ -442,7 +470,7 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
 }
 
 const CARGO_GLOBAL_VAL_FLAGS: &[&str] =
-    &["--color", "--config", "-Z", "-C", "--manifest-path", "--target-dir"];
+    &["--color", "--config", "-Z", "-C", "--manifest-path", "--target-dir", "--lockfile-path"];
 
 const NEXTEST_PRE_SUB_VAL_FLAGS: &[&str] = &[
     "--profile",
@@ -564,7 +592,9 @@ fn classify_python_dash_m(args: &[OsString]) -> RunnerKind {
                 .and_then(|x| x.to_str())
                 .map_or(RunnerKind::Generic, py_mod_to_kind);
         }
-        if let Some(m) = s.strip_prefix("-m").filter(|m| !m.is_empty()) {
+        if let Some(m) =
+            s.strip_prefix("--module=").or_else(|| s.strip_prefix("-m")).filter(|m| !m.is_empty())
+        {
             return py_mod_to_kind(m);
         }
         if matches!(s, "-X" | "-W" | "--check-hash-based-pycs") {
@@ -677,11 +707,15 @@ const EXACT_MACHINE_FLAGS: &[&str] = &[
     "--fixtures",
     "--markers",
     "--nocapture",
+    "--no-capture",
+    "--show-output",
     "--list",
     "--listTests",
     "--show-capture=all",
     "--capture=no",
     "--capture=tee-sys",
+    "--success-output=immediate",
+    "--success-output=final",
     "--message-format=json",
     "--message-format=json-diagnostic-rendered-ansi",
     "--output-format=json",
@@ -780,7 +814,13 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
         let next = post_dd.get(j + 1).and_then(|x| x.to_str());
         if matches!(
             s,
-            "--nocapture" | "--list" | "--format=json" | "--format=terse" | "--format=junit"
+            "--nocapture"
+                | "--no-capture"
+                | "--show-output"
+                | "--list"
+                | "--format=json"
+                | "--format=terse"
+                | "--format=junit"
         ) || (s == "--format" && matches!(next, Some("json" | "terse" | "junit")))
         {
             return true;

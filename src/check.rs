@@ -547,6 +547,7 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
             args.extend(["--fix".into(), "--allow-dirty".into(), "--allow-staged".into()]);
         }
         args.extend(["--workspace".into(), "--all-targets".into(), "--color=never".into()]);
+        let rustc_tc = rustc_version_stamp(root, &mut ctx.check_cache, ctx.now_sec);
         ctx.schedule_whole(
             "cargo",
             RunnerKind::CargoCheck,
@@ -562,7 +563,7 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
             ],
             RUST_CFGS,
             &rust_f,
-            rustc_version_stamp(root),
+            rustc_tc,
             args,
         );
     }
@@ -683,6 +684,7 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
     }
 
     if ctx.tasks.is_empty() && ctx.cached_clean > 0 {
+        ctx.check_cache.save(&ws.common_id);
         let elapsed_us = t0.elapsed().as_micros() as u64;
         let mut ms_str = String::with_capacity(12);
         write_fixed_1dp(&mut ms_str, (elapsed_us + 50) / 100);
@@ -730,22 +732,61 @@ fn filter_explicit<'a>(all_lang_files: &[FileMetaRef<'a>], exp: &[String]) -> Ve
     all_lang_files.iter().copied().filter(|(f, _)| exp.iter().any(|e| path_in_dir(f, e))).collect()
 }
 
-/// Hash of `rustc -vV`. A `rustup` or caching shim keeps the same file when the compiler behind it is
-/// updated, so the binary alone does not identify the toolchain. Runs in `root` because
-/// `rust-toolchain.toml` picks the compiler per folder.
-fn rustc_version_stamp(root: &Path) -> Option<u64> {
+/// Hash of `rustc -vV`, cached in `CheckCache` keyed by the `rustc` binary metadata, active
+/// `rust-toolchain*` files, `RUSTUP_TOOLCHAIN`, and `~/.rustup` state so warm `ztest check` runs
+/// spawn **zero** subprocesses while still invalidating immediately on `rustup update` or toolchain edits.
+fn rustc_version_stamp(root: &Path, check_cache: &mut CheckCache, now_sec: i64) -> Option<u64> {
     let rustc = match std::env::var_os("RUSTC") {
         Some(p) => PathBuf::from(p),
         None => resolve_real_tool("rustc").ok()?.path,
     };
-    let out = Command::new(rustc)
+    let rmeta = fs::metadata(&rustc).ok()?;
+    let mut fp = fast_hash64_seeded(
+        rustc.as_os_str().as_encoded_bytes(),
+        rmeta.len() ^ mtime_ns(&rmeta).rotate_left(13) ^ ((now_sec / 300) as u64),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fp = mix64(fp ^ rmeta.ino() ^ (rmeta.ctime() as u64).rotate_left(7));
+    }
+    fp = mix64(fp ^ RUST_CFGS.outside_stamp(root));
+    for name in ["rust-toolchain", "rust-toolchain.toml"] {
+        if let Ok(bytes) = fs::read(root.join(name)) {
+            fp = mix64(fp ^ fast_hash64_seeded(&bytes, 0x5254_4346));
+        }
+    }
+    for key in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME"] {
+        if let Some(val) = std::env::var_os(key) {
+            fp = mix64(fp ^ fast_hash64_seeded(val.as_encoded_bytes(), 0x5255_5031));
+        }
+    }
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| crate::sys::user_home_dir().map(|h| h.join(".rustup")));
+    if let Some(rh) = rustup_home {
+        for sub in ["settings.toml", "toolchains", "update-hashes"] {
+            if let Ok(m) = fs::metadata(rh.join(sub)) {
+                fp = mix64(fp ^ m.len() ^ mtime_ns(&m).rotate_left(19));
+            }
+        }
+    }
+
+    let cache_key = format!("__meta__:rustc_vv:{fp:016x}");
+    if let Some(cached) = check_cache.get_cached_value(&cache_key) {
+        return Some(cached);
+    }
+
+    let out = Command::new(&rustc)
         .arg("-vV")
         .current_dir(root)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    out.status.success().then(|| fast_hash64_seeded(&out.stdout, 0))
+    let ver_hash = out.status.success().then(|| fast_hash64_seeded(&out.stdout, 0))?;
+    check_cache.record_pass(cache_key, ver_hash);
+    Some(ver_hash)
 }
 
 fn mtime_ns(meta: &fs::Metadata) -> u64 {

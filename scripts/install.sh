@@ -89,7 +89,7 @@ is_ztest_target() {
     local dest base
     dest="$(readlink "$target" || true)"
     base="$(basename "$dest")"
-    [[ "$base" == "ztest" || "$base" == "zentest" || "$base" == ztest-* ]]
+    [[ "$base" == "ztest" || "$base" == "zentest" || "$base" == ztest-* || "$base" == ztest.* ]]
     return
   fi
   if [[ -f "$target" ]]; then
@@ -185,7 +185,7 @@ if [[ -n "$FROM_SOURCE" ]]; then
   echo "Building ztest from source ($FROM_SOURCE) ..."
   # Named explicitly, so a cargo config cannot send the build elsewhere and leave an old binary here.
   BUILD_DIR="${CARGO_TARGET_DIR:-$FROM_SOURCE/target}"
-  TMPDIR="$SCRATCH_BASE" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}" \
+  TMPDIR="$SCRATCH_BASE" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}" \
     cargo build --release --locked --manifest-path "$FROM_SOURCE/Cargo.toml" --target-dir "$BUILD_DIR"
   cp -f "$BUILD_DIR/release/ztest" "$STAGE_BIN"
 else

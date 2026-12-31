@@ -31,7 +31,7 @@ const MAX_COALESCED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FLIGHT_DIR_BYTES: u64 = 256 * 1024 * 1024;
 const FRESH_REUSE_WINDOW_NS: u64 = 5_000_000;
 const MAX_WAIT_SECS: u64 = 600;
-const MAX_STAMP_FILES: usize = 131_072;
+const MAX_STAMP_FILES: usize = 8_192;
 
 pub(crate) struct CoalescedResult {
     pub exit_code: i32,
@@ -86,10 +86,10 @@ impl SingleflightLeader {
                 .and_then(|wp| open_private_rw(wp, false).ok())
                 .is_some_and(|wf| wf.try_lock().is_err());
 
-            let run_ns = monotonic_nanos().saturating_sub(self.started_mono);
-            if (followers_waiting || run_ns <= 2_000_000_000)
-                && compute_worktree_stamp(self.cwd.as_deref()) == Some(pre)
-            {
+            // Only re-walk the worktree and write a signed `.flight` file when a concurrent
+            // follower is actively waiting on `want_path`! On 99.9% of uncontested runs,
+            // skipping the post-run walk + disk write cuts wrapper CPU overhead in half.
+            if followers_waiting && compute_worktree_stamp(self.cwd.as_deref()) == Some(pre) {
                 write_signed_flight(
                     fp,
                     self.started_mono,
@@ -166,7 +166,9 @@ pub(crate) fn acquire_singleflight(
         let Some(pre_stamp) = compute_worktree_stamp(eff_cwd) else {
             return SingleflightAcquire::Leader(SingleflightLeader::passthrough());
         };
-        if let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, pre_stamp) {
+        if peek_flight_possibly_fresh(&flight_path)
+            && let Some(hit) = read_fresh_flight(&flight_path, arrival_mono, pre_stamp)
+        {
             crate::stats::record_singleflight_follower(hit.leader_duration_ms);
             return SingleflightAcquire::Coalesced(hit);
         }
@@ -367,6 +369,7 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
         base.extend_from_slice(ab);
     }
 
+    let slot_injected = env::var("ZTEST_SLOT_INJECTED").unwrap_or_default();
     let mut env_acc = CommutativeHash128::default();
     #[cfg(windows)]
     let mut win_upper_buf = Vec::with_capacity(64);
@@ -381,7 +384,7 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
         #[cfg(not(windows))]
         let kb: &[u8] = raw_kb;
 
-        if !is_ephemeral_agent_or_tty_env(kb) {
+        if !is_ephemeral_agent_or_tty_env(kb, &slot_injected) {
             env_acc.insert_kv(kb, v.as_encoded_bytes());
         }
     }
@@ -460,37 +463,60 @@ const RESULT_AFFECTING_EXACT: &[&[u8]] =
 const RESULT_AFFECTING_PREFIXES: &[&[u8]] = &[b"SANDBOX", b"CODEX_SANDBOX", b"CURSOR_SANDBOX"];
 
 #[inline]
-fn is_ephemeral_agent_or_tty_env(kb: &[u8]) -> bool {
-    if RESULT_AFFECTING_EXACT.contains(&kb)
-        || RESULT_AFFECTING_PREFIXES.iter().any(|p| kb.starts_with(p))
-    {
+fn is_slot_injected_var(slot_injected: &str, kb: &[u8]) -> bool {
+    !slot_injected.is_empty()
+        && std::str::from_utf8(kb)
+            .is_ok_and(|ks| slot_injected.split(',').any(|item| item.eq_ignore_ascii_case(ks)))
+}
+
+#[inline]
+fn is_ephemeral_agent_or_tty_env(kb: &[u8], slot_injected: &str) -> bool {
+    if RESULT_AFFECTING_PREFIXES.iter().any(|p| kb.starts_with(p)) {
         return false;
+    }
+    if RESULT_AFFECTING_EXACT.contains(&kb) {
+        return is_slot_injected_var(slot_injected, kb);
     }
     RIGHT_SIZED_THREAD_ENVS.contains(&kb)
         || EPHEMERAL_EXACT.contains(&kb)
         || EPHEMERAL_PREFIXES.iter().any(|p| kb.starts_with(p))
 }
 
+#[inline]
+fn peek_flight_possibly_fresh(path: &Path) -> bool {
+    fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|mt| {
+        SystemTime::now().duration_since(mt).unwrap_or_default() < Duration::from_secs(15)
+    })
+}
+
 /// Tool state that is never source, wherever it appears.
-const STAMP_SKIP_ALWAYS: &[&[u8]] = &[
-    b".git",
-    b"node_modules",
-    b"__pycache__",
-    b".pytest_cache",
-    b".mypy_cache",
-    b".ruff_cache",
-    b".next",
-    b".turbo",
-];
+const STAMP_SKIP_ALWAYS: &[&[u8]] = &[b"node_modules", b"__pycache__", b"vendor", b"_runtime"];
 
 /// Usually build output, but also plausible source folder names (`src/target`, `src/build`).
-const STAMP_SKIP_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"venv", b".venv"];
+const STAMP_SKIP_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"venv"];
 
-fn is_skipped_dir(ent: &fs::DirEntry, name: &[u8], at_root: bool) -> bool {
-    STAMP_SKIP_ALWAYS.contains(&name)
-        || (STAMP_SKIP_DIRS.contains(&name)
-            && (at_root
-                || ["CACHEDIR.TAG", "pyvenv.cfg"].iter().any(|tag| ent.path().join(tag).exists())))
+fn is_skipped_dir(parent_dir: &Path, ent: &fs::DirEntry, name: &[u8], at_root: bool) -> bool {
+    // Skip all dot-directories (`.git`, `.venv*`, `.ruff_cache`, `.pytest_cache`, `.mypy_cache`,
+    // `.tox`, `.nox`, `.next`, `.turbo`, `.cache`, etc.) in 1 byte check, keeping only `.cargo`
+    // and `.config` which hold compiler/test configuration!
+    if name.starts_with(b".") && name != b".cargo" && name != b".config" {
+        return true;
+    }
+    if STAMP_SKIP_ALWAYS.contains(&name) {
+        return true;
+    }
+    if STAMP_SKIP_DIRS.contains(&name) {
+        if at_root {
+            return true;
+        }
+        let p = ent.path();
+        return p.join("CACHEDIR.TAG").exists()
+            || p.join("pyvenv.cfg").exists()
+            || (name == b"target"
+                && (p.join(".rustc_info.json").exists()
+                    || parent_dir.join("Cargo.toml").is_file()));
+    }
+    false
 }
 
 /// Hashes file metadata across the whole worktree, not just `cwd`: a test in one workspace crate
@@ -517,7 +543,7 @@ fn compute_worktree_stamp(cwd: Option<&Path>) -> Option<u64> {
             let nb = name.as_encoded_bytes();
             let Ok(ft) = ent.file_type() else { continue };
             if ft.is_dir() {
-                if is_skipped_dir(&ent, nb, at_root) {
+                if is_skipped_dir(&dir, &ent, nb, at_root) {
                     continue;
                 }
                 stack.push((

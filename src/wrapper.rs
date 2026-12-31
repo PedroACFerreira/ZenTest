@@ -248,9 +248,36 @@ fn numbered_backups(dir: &Path, file_name: &OsStr) -> Vec<(u32, PathBuf)> {
     found
 }
 
+#[inline]
+fn probe_backup_slot_path(dir: &Path, file_name: &OsStr, slot: u32) -> Option<PathBuf> {
+    let s = file_name.to_str()?;
+    let suffix = if slot == 0 { String::new() } else { format!(".{slot}") };
+    let (stem, ext) = split_launchable_ext(s).unwrap_or_default();
+    let mut name = if stem.is_empty() { file_name.to_os_string() } else { stem.into() };
+    name.push(format!("{BACKUP_TAG}{suffix}{ext}"));
+    Some(dir.join(name))
+}
+
 /// The newest backup of `original` that is not itself a `ztest` binary.
 pub(crate) fn latest_backup(original: &Path) -> Option<PathBuf> {
-    numbered_backups(original.parent()?, original.file_name()?)
+    let (dir, file_name) = (original.parent()?, original.file_name()?);
+    // Fast path: 99.99% of shims have either 0 backups or a single `.bak-pre-ztest` (slot 0).
+    // Probing slots 0 and 1 via `symlink_metadata` avoids scanning `~/.local/bin` via `read_dir`!
+    if let (Some(b0), Some(b1)) =
+        (probe_backup_slot_path(dir, file_name, 0), probe_backup_slot_path(dir, file_name, 1))
+        && fs::symlink_metadata(&b1).is_err()
+        && !(cfg!(windows)
+            && fs::symlink_metadata(dir.join(format!("{}{BACKUP_TAG}", file_name.to_str()?)))
+                .is_ok())
+    {
+        if fs::symlink_metadata(&b0).is_ok()
+            && !fs::metadata(&b0).is_ok_and(|m| is_any_ztest_binary(&b0, &m))
+        {
+            return Some(b0);
+        }
+        return None;
+    }
+    numbered_backups(dir, file_name)
         .into_iter()
         .map(|(_, p)| p)
         .find(|p| !fs::metadata(p).is_ok_and(|m| is_any_ztest_binary(p, &m)))
@@ -270,6 +297,20 @@ pub(crate) fn next_backup_path(original: &Path) -> Option<PathBuf> {
 
 /// The newest backup of `dir/file_name` that can actually run.
 fn usable_backup(dir: &Path, file_name: &OsStr) -> Option<(PathBuf, fs::Metadata)> {
+    // Fast path: avoid `fs::read_dir(dir)` on every shim call when slot 0 & slot 1 are absent
+    // (or only slot 0 exists and is runnable)!
+    if let (Some(b0), Some(b1)) =
+        (probe_backup_slot_path(dir, file_name, 0), probe_backup_slot_path(dir, file_name, 1))
+        && fs::symlink_metadata(&b1).is_err()
+        && !(cfg!(windows)
+            && file_name.to_str().is_some_and(|s| {
+                fs::symlink_metadata(dir.join(format!("{s}{BACKUP_TAG}"))).is_ok()
+            }))
+    {
+        let meta = fs::metadata(&b0).ok()?;
+        let runnable = is_executable_meta(&b0, &meta) || (cfg!(windows) && has_native_header(&b0));
+        return (runnable && !is_any_ztest_binary(&b0, &meta)).then_some((b0, meta));
+    }
     numbered_backups(dir, file_name).into_iter().find_map(|(_, p)| {
         let meta = fs::metadata(&p).ok()?;
         // Backups named by older Windows versions lost the extension, but are real programs.

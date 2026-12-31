@@ -39,6 +39,7 @@ pub(crate) struct PythonParser {
     cur_block_overflowed: bool,
     /// `(hash, loc_line, joined_e_lines, first_test_name)`
     seen_root_causes: Vec<(u64, String, String, String)>,
+    checker_warn_exemplars: Vec<String>,
 }
 
 impl PythonParser {
@@ -65,6 +66,7 @@ impl PythonParser {
             cur_block_nested: false,
             cur_block_overflowed: false,
             seen_root_causes: Vec::new(),
+            checker_warn_exemplars: Vec::new(),
         }
     }
 
@@ -440,6 +442,12 @@ impl LanguageParser for PythonParser {
             for dl in self.fail_dot_lines.drain(..) {
                 acc.push_diag(&dl);
             }
+            for wl in self.checker_warn_exemplars.drain(..) {
+                acc.push_diag(&wl);
+            }
+        } else {
+            acc.folded_lines += self.checker_warn_exemplars.len();
+            self.checker_warn_exemplars.clear();
         }
     }
 }
@@ -459,11 +467,24 @@ impl PythonParser {
             }
             return;
         }
-        if t.starts_with("warning:") || t.contains(": warning:") {
-            // Record in `acc.warnings` (for exit 0 summary) AND push unique warnings into `diag_buf`
-            // so `--deny-warnings` (`exit != 0`) preserves every unique warning!
-            if acc.warnings.add(t) {
-                acc.push_diag(line);
+        if t.starts_with("Found ")
+            && (t.ends_with(", 0 remaining).") || t.ends_with(", 0 remaining)"))
+        {
+            acc.saw_structured_summary = true;
+            if let Some(open) = t.find('(')
+                && let Some(comma) = t[open + 1..].find(',')
+            {
+                let fixed_part = t[open + 1..open + 1 + comma].trim();
+                if !fixed_part.is_empty() {
+                    acc.fixed_note = Some(fixed_part.to_string());
+                }
+            }
+            acc.folded_lines += 1;
+            return;
+        }
+        if (t.starts_with("warning:") || t.contains(": warning:")) && !t.contains(": error") {
+            if acc.warnings.add(t) && self.checker_warn_exemplars.len() < 256 {
+                self.checker_warn_exemplars.push(line.to_string());
             } else {
                 acc.folded_lines += 1;
             }

@@ -147,13 +147,18 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         .filter(|s| !s.is_empty())
         .unwrap_or("root");
 
+    let in_scratch = is_ephemeral_scratch_path(&root);
+    if (in_scratch || is_generic_checkout_dirname(raw_name))
+        && let Some((_, ref common_dir)) = git_dirs
+        && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir)
+    {
+        return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
+    }
+
     if is_generic_checkout_dirname(raw_name) {
-        if let Some((_, ref common_dir)) = git_dirs
-            && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir)
+        if let Some(pkg_name) =
+            resolve_manifest_project_name(&root).filter(|n| !is_generic_checkout_dirname(n))
         {
-            return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
-        }
-        if let Some(pkg_name) = resolve_manifest_project_name(&root) {
             let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
             return Some((hash, truncate_utf8(&pkg_name, 31)));
         }
@@ -166,10 +171,34 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
             let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
             return Some((hash, truncate_utf8(parent_name, 31)));
         }
+        // Bare `/tmp/repo` or `/.cache/scratch/repo` with no remote, manifest, or named parent:
+        // roll into a single shared `(scratch)` bucket instead of leaking `"repo"`.
+        let scratch_hash = fast_hash64(b"ztest:ephemeral-scratch").max(2);
+        return Some((scratch_hash, "(scratch)".to_string()));
     }
 
     let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
     Some((hash, truncate_utf8(raw_name, 31)))
+}
+
+fn is_ephemeral_scratch_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let low = s.to_ascii_lowercase();
+    if [
+        "/.cache/scratch/",
+        "/tmp/",
+        "/var/tmp/",
+        "/private/tmp/",
+        "\\appdata\\local\\temp\\",
+        "\\windows\\temp\\",
+        "/build-tmp/",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+    {
+        return true;
+    }
+    env::var_os("TMPDIR").filter(|t| !t.is_empty()).is_some_and(|t| path.starts_with(Path::new(&t)))
 }
 
 fn is_generic_checkout_dirname(name: &str) -> bool {
@@ -753,6 +782,10 @@ impl CheckCache {
 
     pub(crate) fn is_fresh_pass(&self, key: &str, content_stamp: u64) -> bool {
         self.passed_stamps.get(key).copied() == Some(content_stamp)
+    }
+
+    pub(crate) fn get_cached_value(&self, key: &str) -> Option<u64> {
+        self.passed_stamps.get(key).copied()
     }
 
     pub(crate) fn record_pass(&mut self, key: String, content_stamp: u64) {

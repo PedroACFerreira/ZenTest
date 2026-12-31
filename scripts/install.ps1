@@ -27,7 +27,7 @@ function Test-ZtestBinary([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.LinkType -eq "SymbolicLink") {
         $leaf = Split-Path -Leaf $item.Target
-        if ($leaf -eq "ztest.exe" -or $leaf -eq "zentest.exe") { return $true }
+        if ($leaf -eq "ztest.exe" -or $leaf -eq "zentest.exe" -or $leaf -like "ztest-*") { return $true }
     }
     try {
         $bytes = [System.IO.File]::ReadAllBytes($item.FullName)
@@ -152,7 +152,7 @@ foreach ($name in @("CARGO_BUILD_JOBS", "ZTEST_INSTALL_DIR", "ZTEST_AGENT_HOME")
 try {
     $StageExe = Join-Path $WorkDir "ztest-stage.exe"
     if ($FromSource -ne "") {
-        if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "8" }
+        if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = "4" }
         # Named explicitly, so a cargo config cannot send the build elsewhere and leave an old binary here.
         $BuildDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $FromSource "target" }
         cargo build --release --locked --manifest-path (Join-Path $FromSource "Cargo.toml") --target-dir $BuildDir

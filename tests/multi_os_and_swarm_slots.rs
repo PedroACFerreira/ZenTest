@@ -862,3 +862,224 @@ fn round1_wrapper_singleflight_quick_failed_and_check_soundness() {
         String::from_utf8_lossy(&g2.stdout)
     );
 }
+
+#[test]
+fn round2_cpu_headroom_oxlint_dedup_ruff_fix_and_cli_parity() {
+    let scratch = TestScratchDir::new("r2-cpu-parity");
+    let zbin = ztest_bin();
+    let fake_bin = scratch.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+
+    // 1. `oxlint` multi-file warning deduplication + `ztest --verify` on pure-warning log
+    let mut oxlint_script = String::from("#!/usr/bin/env bash\n");
+    for i in 1..=50 {
+        oxlint_script.push_str(&format!(
+            "printf 'src/client/mod_{i}.ts:{i}:12: warning unicorn(no-useless-spread): Using a spread operator here creates a new array unnecessarily.\\n'\n"
+        ));
+    }
+    for i in 1..=30 {
+        oxlint_script.push_str(&format!(
+            "printf 'src/server/host_{i}.ts:{i}:8: warning typescript(unbound-method): Avoid referencing unbound methods.\\n'\n"
+        ));
+    }
+    oxlint_script.push_str("exit 0\n");
+    write_executable(&fake_bin.join("oxlint"), &oxlint_script);
+
+    // 2. `ruff check --fix` reporting `(3 fixed)` + never coalesced away by singleflight
+    let ruff_count = scratch.path().join("ruff_runs.txt");
+    fs::write(&ruff_count, "0").unwrap();
+    write_executable(
+        &fake_bin.join("ruff"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             c=$(cat '{}'); echo $((c + 1)) > '{}'\n\
+             printf 'Found 3 errors (3 fixed, 0 remaining).\\n'\n\
+             exit 0\n",
+            ruff_count.display(),
+            ruff_count.display()
+        ),
+    );
+
+    // 3. `cargo-nextest` shim with `--no-capture` must passthrough raw uncaptured output!
+    let shim_dir = scratch.path().join("shims");
+    fs::create_dir_all(&shim_dir).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&zbin, shim_dir.join("cargo-nextest")).unwrap();
+    write_executable(
+        &fake_bin.join("cargo-nextest"),
+        "#!/usr/bin/env bash\n\
+         printf 'warning: ignoring --test-threads because --no-capture is specified\\nLIVE_UNCAPTURED_STDOUT_LINE\\n'\n\
+         exit 0\n",
+    );
+
+    // 4. `uv run --module=unittest` classification parity
+    write_executable(
+        &fake_bin.join("uv"),
+        "#!/usr/bin/env bash\n\
+         printf '...\\n----------------------------------------------------------------------\\nRan 3 tests in 0.001s\\n\\nOK\\n'\n\
+         exit 0\n",
+    );
+
+    let combined_path = format!(
+        "{}:{}:{}",
+        shim_dir.display(),
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let ox_out =
+        scratch.cmd().env("PATH", &combined_path).args(["run", "oxlint", "src"]).output().unwrap();
+    assert!(ox_out.status.success());
+    let ox_stdout = String::from_utf8_lossy(&ox_out.stdout);
+    assert!(
+        ox_stdout.contains("[deduped 80 warnings -> 2]")
+            && ox_stdout.contains("[x50] warning unicorn"),
+        "expected cross-file oxlint warning deduplication, got: {ox_stdout}"
+    );
+    let ox_log_raw = scratch.cmd().args(["log", "latest", "--path"]).output().unwrap();
+    let ox_log_path = String::from_utf8_lossy(&ox_log_raw.stdout).trim().to_string();
+    let ox_ver = scratch.cmd().args(["--verify", &ox_log_path]).output().unwrap();
+    assert!(
+        ox_ver.status.success(),
+        "ztest --verify must accept warning-only oxlint log: {}",
+        String::from_utf8_lossy(&ox_ver.stderr)
+    );
+
+    let rf1 = scratch
+        .cmd()
+        .env("PATH", &combined_path)
+        .args(["run", "ruff", "check", "--fix", "foo.py"])
+        .output()
+        .unwrap();
+    let rf2 = scratch
+        .cmd()
+        .env("PATH", &combined_path)
+        .args(["run", "ruff", "check", "--fix", "foo.py"])
+        .output()
+        .unwrap();
+    assert!(rf1.status.success() && rf2.status.success());
+    let rf_stdout = String::from_utf8_lossy(&rf1.stdout);
+    assert!(
+        rf_stdout.contains("(3 fixed)"),
+        "expected `(3 fixed)` note in PASS ruff summary, got: {rf_stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(&ruff_count).unwrap().trim(),
+        "2",
+        "fast linter / --fix runs must never skip execution"
+    );
+    let rf_log_raw = scratch.cmd().args(["log", "latest", "--path"]).output().unwrap();
+    let rf_log_path = String::from_utf8_lossy(&rf_log_raw.stdout).trim().to_string();
+    let rf_ver = scratch.cmd().args(["--verify", &rf_log_path]).output().unwrap();
+    assert!(
+        rf_ver.status.success(),
+        "ztest --verify must recognize `Found 3 errors (3 fixed, 0 remaining).` as exit 0: {}",
+        String::from_utf8_lossy(&rf_ver.stderr)
+    );
+
+    let nx_out = std::process::Command::new(shim_dir.join("cargo-nextest"))
+        .env("PATH", &combined_path)
+        .env("ZTEST_CACHE_DIR", &scratch.cache_dir)
+        .args(["nextest", "run", "--no-capture"])
+        .output()
+        .unwrap();
+    assert!(nx_out.status.success());
+    let nx_stdout = String::from_utf8_lossy(&nx_out.stdout);
+    assert!(
+        nx_stdout.contains("LIVE_UNCAPTURED_STDOUT_LINE"),
+        "`cargo-nextest nextest run --no-capture` must passthrough raw stdout, got: {nx_stdout}"
+    );
+
+    let uv_out = scratch
+        .cmd()
+        .env("PATH", &combined_path)
+        .args(["run", "uv", "run", "--module=unittest"])
+        .output()
+        .unwrap();
+    assert!(uv_out.status.success());
+    let uv_stdout = String::from_utf8_lossy(&uv_out.stdout);
+    assert!(
+        uv_stdout.contains("PASS") && uv_stdout.contains("3 passed"),
+        "expected `uv run --module=unittest` to distill cleanly, got: {uv_stdout}"
+    );
+
+    // 5. Warm `ztest check` caches `rustc -vV` with ZERO subprocess spawns until toolchain changes!
+    let rust_repo = scratch.path().join("rust-warm-check");
+    init_git_repo(&rust_repo);
+    fs::write(
+        rust_repo.join("Cargo.toml"),
+        "[package]\nname = \"warmchk\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(rust_repo.join("src")).unwrap();
+    fs::write(rust_repo.join("src/lib.rs"), "pub fn ok() -> usize { 42 }\n").unwrap();
+    fs::write(rust_repo.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.85.0\"\n")
+        .unwrap();
+    git_commit_all(&rust_repo, "init rust");
+
+    let rustc_calls = scratch.path().join("rustc_vv_calls.txt");
+    fs::write(&rustc_calls, "0").unwrap();
+    let fake_rust_bin = scratch.path().join("fake-rust-bin");
+    fs::create_dir_all(&fake_rust_bin).unwrap();
+    let fake_rustc = fake_rust_bin.join("rustc");
+    write_executable(
+        &fake_rustc,
+        &format!(
+            "#!/usr/bin/env bash\n\
+             c=$(cat '{}'); echo $((c + 1)) > '{}'\n\
+             cat rust-toolchain.toml 2>/dev/null || echo 'rustc 1.85.0'\n",
+            rustc_calls.display(),
+            rustc_calls.display()
+        ),
+    );
+    write_executable(
+        &fake_rust_bin.join("cargo"),
+        "#!/usr/bin/env bash\nprintf '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.01s\\n'\nexit 0\n",
+    );
+    let rust_only_path = format!("{}:/usr/bin:/bin", fake_rust_bin.display());
+
+    let c1 = scratch
+        .cmd()
+        .current_dir(&rust_repo)
+        .env("PATH", &rust_only_path)
+        .env("RUSTC", &fake_rustc)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(c1.status.success(), "cold check failed: {}", String::from_utf8_lossy(&c1.stderr));
+    assert_eq!(fs::read_to_string(&rustc_calls).unwrap().trim(), "1");
+
+    let c2 = scratch
+        .cmd()
+        .current_dir(&rust_repo)
+        .env("PATH", &rust_only_path)
+        .env("RUSTC", &fake_rustc)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(c2.status.success());
+    assert!(String::from_utf8_lossy(&c2.stdout).contains("verified from cross-worktree cache"));
+    assert_eq!(
+        fs::read_to_string(&rustc_calls).unwrap().trim(),
+        "1",
+        "warm `ztest check` must NOT spawn `rustc -vV` subprocesses!"
+    );
+
+    // Editing `rust-toolchain.toml` must immediately re-probe `rustc -vV` and invalidate check cache!
+    fs::write(rust_repo.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.86.0\"\n")
+        .unwrap();
+    let c3 = scratch
+        .cmd()
+        .current_dir(&rust_repo)
+        .env("PATH", &rust_only_path)
+        .env("RUSTC", &fake_rustc)
+        .arg("check")
+        .output()
+        .unwrap();
+    assert!(c3.status.success());
+    assert_eq!(
+        fs::read_to_string(&rustc_calls).unwrap().trim(),
+        "2",
+        "editing `rust-toolchain.toml` must invalidate cached `rustc -vV` stamp!"
+    );
+}

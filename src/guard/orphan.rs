@@ -476,8 +476,9 @@ pub(crate) fn terminate_process_group(child_pid: u32, grace: Duration) {
         return;
     };
     unsafe {
-        let _ = libc::kill(-pgid, libc::SIGTERM);
-        let _ = libc::kill(pgid, libc::SIGTERM);
+        if libc::kill(-pgid, libc::SIGTERM) != 0 {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+        }
     }
     let leader_already_zombie = peek_child_exited_nowait(child_pid);
     let eff_grace =

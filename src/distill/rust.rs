@@ -358,7 +358,7 @@ impl RustParser {
                 return;
             }
             if (is_stderr || line.starts_with("  "))
-                && trimmed.starts_with("Cancelling due to test failure:")
+                && trimmed.starts_with("Cancelling due to test failure")
             {
                 acc.folded_lines += 1;
                 return;
@@ -856,6 +856,7 @@ fn is_cargo_progress_line(trimmed: &str) -> bool {
                 || trimmed.starts_with("Finished dev ")
                 || trimmed.starts_with("Finished test ")
                 || trimmed.starts_with("Finished release ")
+                || (trimmed.starts_with("Finished ") && trimmed.contains(" target(s) in "))
         }
         b'L' => trimmed.starts_with("Locking "),
         b'U' => trimmed.starts_with("Updating ") || trimmed.starts_with("Unpacking "),

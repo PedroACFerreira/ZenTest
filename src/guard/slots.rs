@@ -46,11 +46,11 @@ pub(crate) enum SlotAcquire {
 fn configured_slot_count() -> usize {
     if let Some(raw) = env::var_os("ZTEST_MAX_CONCURRENT")
         && let Some(s) = raw.to_str()
-        && let Ok(n) = s.parse::<usize>()
+        && let Ok(n) = s.trim().parse::<usize>()
     {
         return n.min(64);
     }
-    (logical_cpu_cores() / 2).clamp(2, 16)
+    (logical_cpu_cores() / 4).clamp(2, 8)
 }
 
 #[inline]
@@ -158,15 +158,59 @@ pub(crate) fn acquire_execution_slot() -> SlotAcquire {
 impl ConcurrencySlotLease {
     pub(crate) fn apply_to_command(&self, cmd: &mut Command) {
         cmd.env(SLOT_HELD_ENV, "1");
-        if self.nested_bypass || self.active_peers <= 1 {
+        if self.nested_bypass {
             return;
         }
-        let budget_str = (logical_cpu_cores() / self.active_peers).max(1).to_string();
+        let cores = logical_cpu_cores();
+        let explicit_cap = env::var("ZTEST_MAX_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 1);
+
+        let budget = if let Some(cap) = explicit_cap {
+            if self.active_peers <= 1 { cap } else { (cap / self.active_peers).max(1) }
+        } else if self.active_peers <= 1 {
+            // Leave small CI VMs (<8 cores) unthrottled on single runs; on >=8-core workstations,
+            // cap default uncontested thread fanout to half of logical cores (up to 16, matching
+            // physical cores on 16c/32t desktops) so a single test/build run never pegs all SMT
+            // threads at 100%.
+            if cores < 8 {
+                return;
+            }
+            (cores / 2).clamp(1, 16)
+        } else if cores >= 8 {
+            // Reserve 25% of logical threads for desktop/IDE headroom during multi-agent swarms!
+            let fleet_budget = (cores * 3 / 4).max(2);
+            (fleet_budget / self.active_peers).clamp(1, 16)
+        } else {
+            (cores / self.active_peers).max(1)
+        };
+
+        let budget_str = budget.to_string();
+        let mut injected_exact: Vec<&'static str> = Vec::new();
         for &raw_key in RIGHT_SIZED_THREAD_ENVS {
             let key = unsafe { core::str::from_utf8_unchecked(raw_key) };
             if env::var_os(key).is_none() {
                 cmd.env(key, &budget_str);
+                if matches!(
+                    key,
+                    "RUST_TEST_THREADS" | "NEXTEST_TEST_THREADS" | "PYTEST_XDIST_AUTO_NUM_WORKERS"
+                ) {
+                    injected_exact.push(key);
+                }
             }
+        }
+        if !injected_exact.is_empty() {
+            let mut combined = env::var("ZTEST_SLOT_INJECTED").unwrap_or_default();
+            for var in injected_exact {
+                if !combined.split(',').any(|x| x.eq_ignore_ascii_case(var)) {
+                    if !combined.is_empty() {
+                        combined.push(',');
+                    }
+                    combined.push_str(var);
+                }
+            }
+            cmd.env("ZTEST_SLOT_INJECTED", combined);
         }
     }
 }

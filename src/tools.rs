@@ -175,6 +175,30 @@ fn resolve_run_log_path(dir: &Path, selector: Option<&str>) -> Result<PathBuf, S
 
 #[cold]
 pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
+    if cmd_and_args.len() == 1 {
+        let single = cmd_and_args[0].to_string_lossy();
+        let candidate = Path::new(&cmd_and_args[0]);
+        if (single.ends_with(".log") && candidate.is_file())
+            || (resolve_real_tool(&single).is_err()
+                && runs_dir_ref()
+                    .and_then(|dir| resolve_run_log_path(dir, Some(&single)).ok())
+                    .is_some())
+        {
+            let path = if candidate.is_file() {
+                candidate.to_path_buf()
+            } else {
+                match runs_dir_ref().and_then(|dir| resolve_run_log_path(dir, Some(&single)).ok()) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("ztest --verify: log `{single}` not found");
+                        return 1;
+                    }
+                }
+            };
+            return verify_single_log_file(&path);
+        }
+    }
+
     if let Some((cmd_os, args)) = cmd_and_args.split_first() {
         let tool_name = cmd_os.to_string_lossy();
         let resolved = match resolve_real_tool(&tool_name) {
@@ -231,7 +255,11 @@ pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
             return 1;
         }
     };
-    let Ok(raw_bytes) = fs::read(&path) else {
+    verify_single_log_file(&path)
+}
+
+fn verify_single_log_file(path: &Path) -> i32 {
+    let Ok(raw_bytes) = fs::read(path) else {
         eprintln!("ztest --verify: failed to read {}", path.display());
         return 1;
     };
@@ -333,6 +361,24 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         RunnerKind::CargoNextest
     } else if ["running ", "error[E", "Compiling ", "test result: "].iter().any(|k| has(k)) {
         RunnerKind::CargoTest
+    } else if [
+        ": warning eslint(",
+        ": warning typescript(",
+        ": warning unicorn(",
+        ": warning oxc(",
+        ": error eslint(",
+        ": error typescript(",
+        "Found 0 warnings and 0 errors",
+    ]
+    .iter()
+    .any(|k| has(k))
+    {
+        RunnerKind::JsCheck
+    } else if has("All checks passed!")
+        || has("fixable with `--fix`")
+        || (has("Found ") && has(" remaining)."))
+    {
+        RunnerKind::PythonCheck
     } else {
         RunnerKind::Generic
     }
@@ -341,11 +387,17 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
 fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
     let mut scratch = Vec::with_capacity(1024);
     let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(32);
+    let mut saw_any_nonempty = false;
+    let mut all_lines_are_checker_warnings = true;
     for raw_line in raw.split(|&b| b == b'\n') {
         let s = String::from_utf8_lossy(sanitize_line(raw_line, true, &mut scratch));
         let t = s.trim_ascii();
         if t.is_empty() {
             continue;
+        }
+        saw_any_nonempty = true;
+        if !(t.contains(": warning ") || t.contains(": warning:")) || t.contains(": error") {
+            all_lines_are_checker_warnings = false;
         }
         if is_critical_failure_signal(t)
             || is_explicit_test_failure_line(t)
@@ -362,6 +414,9 @@ fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
             tail_lines.pop_front();
         }
         tail_lines.push_back(t.to_string());
+    }
+    if saw_any_nonempty && all_lines_are_checker_warnings {
+        return 0;
     }
     let saw_passing_banner = tail_lines.iter().any(|t| {
         t.starts_with("test result: ok.")
@@ -383,6 +438,10 @@ fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
             || t.starts_with("OK (skipped=")
             || t == "All checks passed!"
             || t == "Success: no issues found"
+            || (t.starts_with("Found ")
+                && (t.ends_with(", 0 remaining).") || t.ends_with(", 0 remaining)")))
+            || t == "Found 0 errors."
+            || t == "Found 0 warnings and 0 errors"
             || t.starts_with("Finished ")
     });
     if saw_passing_banner { 0 } else { 1 }
@@ -395,6 +454,11 @@ fn is_explicit_test_failure_line(t: &str) -> bool {
         || (t.starts_with("test ") && t.ends_with(" ... FAILED"))
         || (t.starts_with("● ") && t != "● Console")
         || t.starts_with("(fail) ")
+}
+
+fn has_colon_line_loc(t: &str) -> bool {
+    let Some((_before, after)) = t.split_once(':') else { return false };
+    after.as_bytes().first().is_some_and(u8::is_ascii_digit)
 }
 
 fn is_critical_failure_signal(t: &str) -> bool {
@@ -415,6 +479,8 @@ fn is_critical_failure_signal(t: &str) -> bool {
             || (t.starts_with("● ") && t != "● Console")
             || t.starts_with("AssertionError:")
             || t.contains("error TS")
+            || (has_colon_line_loc(t)
+                && (t.contains(": error ") || t.contains(": error:") || t.contains(": error[")))
             || t.starts_with("(fail) "))
 }
 

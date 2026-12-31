@@ -334,6 +334,11 @@ fn swap_in(new_bin: &Path, dest: &Path) -> io::Result<usize> {
     let stage = dir.join(format!(".ztest.stage.{pid}.{nonce:08x}{}", env::consts::EXE_SUFFIX));
     let swap = || -> io::Result<usize> {
         fs::copy(new_bin, &stage)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
+        }
         OpenOptions::new().write(true).open(&stage)?.sync_all()?;
         let shims = wrapper::refresh_copied_shims_in_dir(dir, &stage);
         sys::atomic_replace_file(&stage, dest)?;
@@ -407,14 +412,34 @@ fn spawn_detached_update(exe: &Path, cwd: &Path) -> io::Result<()> {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetStdHandle(n: u32) -> *mut core::ffi::c_void;
+            fn GetHandleInformation(h: *mut core::ffi::c_void, flags: *mut u32) -> i32;
             fn SetHandleInformation(h: *mut core::ffi::c_void, mask: u32, flags: u32) -> i32;
         }
-        // Otherwise the child inherits our output pipe and the caller waits for the update to end.
-        for id in [-10i32, -11, -12] {
-            unsafe { SetHandleInformation(GetStdHandle(id as u32), 1, 0) };
+        // Temporarily clear `HANDLE_FLAG_INHERIT` while spawning the detached updater so it never
+        // holds the caller's pipe open, then restore the original inheritance flags for our own
+        // foreground child (`direct_exec_tool` / `cmd.status()`)!
+        let mut saved: [(*mut core::ffi::c_void, u32, bool); 3] =
+            [(core::ptr::null_mut(), 0, false); 3];
+        for (slot, id) in saved.iter_mut().zip([-10i32, -11, -12]) {
+            let h = unsafe { GetStdHandle(id as u32) };
+            let mut flags = 0u32;
+            if !h.is_null() && unsafe { GetHandleInformation(h, &mut flags) } != 0 {
+                *slot = (h, flags, true);
+                if (flags & 1) != 0 {
+                    unsafe { SetHandleInformation(h, 1, 0) };
+                }
+            }
         }
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200);
+        let res = cmd.spawn().map(drop);
+        for (h, flags, ok) in saved {
+            if ok && (flags & 1) != 0 {
+                unsafe { SetHandleInformation(h, 1, 1) };
+            }
+        }
+        return res;
     }
+    #[cfg(not(windows))]
     cmd.spawn().map(drop)
 }
 

@@ -194,7 +194,18 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;
 
-    let mut tools = vec!["pytest", "vitest", "jest", "nextest", "cargo-nextest"];
+    let mut tools = vec![
+        "pytest",
+        "uv",
+        "vitest",
+        "jest",
+        "nextest",
+        "cargo-nextest",
+        "go",
+        "ruff",
+        "ty",
+        "oxlint",
+    ];
     if include_cargo {
         tools.push("cargo");
     }

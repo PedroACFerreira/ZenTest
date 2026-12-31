@@ -109,6 +109,7 @@ pub(crate) struct DistillAccumulator {
     pub generic_mid_bytes: usize,
     pub generic_mid_ctx_rem: u8,
     pub saw_structured_summary: bool,
+    pub fixed_note: Option<String>,
 }
 
 impl DistillAccumulator {
@@ -469,10 +470,24 @@ impl WarningDeduper {
     }
 
     pub(crate) fn summary_lines(&self, max_items: usize) -> Vec<String> {
-        self.items
-            .iter()
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.items[i].2));
+        order
+            .into_iter()
             .take(max_items)
-            .map(|(_, k, c)| if *c > 1 { format!("  [x{c}] {k}") } else { format!("  {k}") })
+            .map(|i| {
+                let (_, ref k, c) = self.items[i];
+                let shown = if k.len() > 200 {
+                    let mut end = 200;
+                    while end > 0 && !k.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &k[..end])
+                } else {
+                    k.clone()
+                };
+                if c > 1 { format!("  [x{c}] {shown}") } else { format!("  {shown}") }
+            })
             .collect()
     }
 }
@@ -486,6 +501,15 @@ fn normalize_warning_key_trimmed(trimmed: &str) -> &str {
             .rfind(|c: char| c.is_ascii_whitespace() || c == ':')
             .map_or(0, |p| p + 1);
         return trimmed[prefix_start..].trim_ascii();
+    }
+    // Strip `<path>:<line>[:<col>]: ` before `warning ` / `warning:` / `warning[` (`oxlint`, `eslint`,
+    // `rustc`, `clang`, `mypy`) so repeated lint warnings across files deduplicate cleanly!
+    if find_byte(trimmed.as_bytes(), b'w').is_some()
+        && let Some(idx) = trimmed.find(": warning")
+        && idx > 0
+        && matches!(trimmed.as_bytes().get(idx + 9), Some(b' ' | b':' | b'['))
+    {
+        return trimmed[idx + 2..].trim_ascii();
     }
     trimmed
 }
@@ -967,7 +991,7 @@ fn run_distilled_command_inner(
     crate::guard::install_signal_forwarders();
 
     let sf_enabled = enable_sf
-        && kind.is_singleflight_safe()
+        && kind.should_singleflight(tool_label, args)
         && !stdin_is_piped_or_nonempty()
         && !std::env::var_os("ZTEST_NO_SINGLEFLIGHT").is_some_and(|v| v == "1" || v == "true");
     let sf = if sf_enabled {
@@ -1257,6 +1281,11 @@ impl StreamDistillEngine {
                     "PASS {label}: {p} package{} passed in {secs_str}s{warn_note}",
                     if p == 1 { "" } else { "s" }
                 );
+            } else if let Some(ref fixed) = self.acc.fixed_note {
+                let _ = writeln!(
+                    out,
+                    "PASS {label}: all checks passed ({fixed}) in {secs_str}s{warn_note}"
+                );
             } else {
                 let _ = writeln!(out, "PASS {label}: all checks passed in {secs_str}s{warn_note}");
             }
@@ -1305,6 +1334,10 @@ impl StreamDistillEngine {
             if self.acc.skipped > 0 {
                 let _ = write!(out, ", {} skipped", self.acc.skipped);
             }
+        } else if matches!(self.kind, RunnerKind::PythonCheck | RunnerKind::JsCheck)
+            && self.acc.warnings.total_warnings > 0
+        {
+            let _ = write!(out, " [{} warnings folded]", self.acc.warnings.total_warnings);
         }
         out.push('\n');
 

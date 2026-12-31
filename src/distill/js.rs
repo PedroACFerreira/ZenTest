@@ -10,6 +10,7 @@ pub(crate) struct JsParser {
     cur_bun_file: Option<String>,
     emitted_bun_file: bool,
     saw_bun_skip_summary: bool,
+    checker_warn_exemplars: Vec<String>,
 }
 
 impl JsParser {
@@ -21,6 +22,7 @@ impl JsParser {
             cur_bun_file: None,
             emitted_bun_file: false,
             saw_bun_skip_summary: false,
+            checker_warn_exemplars: Vec::new(),
         }
     }
 }
@@ -280,10 +282,19 @@ impl LanguageParser for JsParser {
         }
     }
 
-    fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
+    fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
         acc.flush_stack();
         if self.kind == RunnerKind::JsCheck {
             acc.saw_structured_summary = true;
+            if exit_code != 0 && !acc.has_diag() {
+                // `--deny-warnings` / `--max-warnings=0`: warnings ARE the failure cause!
+                for wl in self.checker_warn_exemplars.drain(..) {
+                    acc.push_diag(&wl);
+                }
+            } else {
+                acc.folded_lines += self.checker_warn_exemplars.len();
+                self.checker_warn_exemplars.clear();
+            }
         }
     }
 }
@@ -301,9 +312,9 @@ impl JsParser {
             }
             return;
         }
-        if t.starts_with("! ") || t.contains(": warning") {
-            if acc.warnings.add(t) {
-                acc.push_diag(line);
+        if (t.starts_with("! ") || t.contains(": warning")) && !t.contains(": error") {
+            if acc.warnings.add(t) && self.checker_warn_exemplars.len() < 256 {
+                self.checker_warn_exemplars.push(line.to_string());
             } else {
                 acc.folded_lines += 1;
             }
