@@ -41,6 +41,9 @@ pub(crate) struct PythonParser {
     seen_root_causes: Vec<(u64, String, String, String, usize, usize)>,
     checker_warn_exemplars: Vec<String>,
     in_checker_code_frame: bool,
+    in_checker_warning_block: bool,
+    cur_warn_is_duplicate: bool,
+    checker_error_count: usize,
     cur_checker_headline: String,
     cur_checker_rule_code: String,
     cur_checker_is_autofix: bool,
@@ -76,6 +79,9 @@ impl PythonParser {
             seen_root_causes: Vec::new(),
             checker_warn_exemplars: Vec::new(),
             in_checker_code_frame: false,
+            in_checker_warning_block: false,
+            cur_warn_is_duplicate: false,
+            checker_error_count: 0,
             cur_checker_headline: String::new(),
             cur_checker_rule_code: String::new(),
             cur_checker_is_autofix: false,
@@ -471,7 +477,7 @@ impl LanguageParser for PythonParser {
         }
     }
 
-    fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
+    fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
         self.flush_pending_warning(acc);
         self.flush_failure_block(acc);
         self.flush_root_cause_overflows(acc);
@@ -493,12 +499,15 @@ impl LanguageParser for PythonParser {
         if acc.failed == 0 && self.dot_failed > 0 {
             acc.failed = self.dot_failed;
         }
-        if !acc.has_diag() {
+        if exit_code != 0 && !acc.has_diag() {
             for dl in self.fail_dot_lines.drain(..) {
                 acc.push_diag(&dl);
             }
-            for wl in self.checker_warn_exemplars.drain(..) {
-                acc.push_diag(&wl);
+            if !self.checker_warn_exemplars.is_empty() {
+                for wl in self.checker_warn_exemplars.drain(..) {
+                    acc.push_diag(&wl);
+                }
+                acc.warnings = Default::default();
             }
         } else {
             acc.folded_lines += self.checker_warn_exemplars.len();
@@ -522,6 +531,8 @@ impl PythonParser {
             || t.starts_with("No issues found")
         {
             self.in_checker_code_frame = false;
+            self.in_checker_warning_block = false;
+            self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
             acc.folded_lines += 1;
             return;
@@ -530,6 +541,8 @@ impl PythonParser {
             && (t.ends_with(", 0 remaining).") || t.ends_with(", 0 remaining)"))
         {
             self.in_checker_code_frame = false;
+            self.in_checker_warning_block = false;
+            self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
             if let Some(open) = t.find('(')
                 && let Some(comma) = t[open + 1..].find(',')
@@ -550,8 +563,12 @@ impl PythonParser {
             && (rest.contains(" error") || rest.contains(" diagnostic"))
         {
             self.in_checker_code_frame = false;
+            self.in_checker_warning_block = false;
+            self.cur_warn_is_duplicate = false;
             acc.saw_structured_summary = true;
-            if n > 0 && acc.failed == 0 {
+            if self.checker_error_count > 0 {
+                acc.failed = self.checker_error_count;
+            } else if n > 0 && acc.failed == 0 {
                 acc.failed = n;
             }
             acc.folded_lines += 1;
@@ -564,18 +581,55 @@ impl PythonParser {
                 && t.contains("--unsafe-fixes"))
         {
             self.in_checker_code_frame = false;
+            self.in_checker_warning_block = false;
+            self.cur_warn_is_duplicate = false;
             acc.folded_lines += 1;
             return;
         }
-        if t.starts_with("info: rule `") || t.starts_with("info: `") {
+        if t.starts_with("info: rule `")
+            || t.starts_with("info: `")
+            || (t.starts_with("info: Python ") && t.contains(" was assumed when resolving modules"))
+        {
             acc.folded_lines += 1;
+            return;
+        }
+        if (t.starts_with("warning:")
+            || t.starts_with("warning[")
+            || t.contains(": warning:")
+            || t.contains(": warning["))
+            && !t.contains(": error")
+        {
+            self.in_checker_code_frame = false;
+            self.in_checker_warning_block = t.starts_with("warning:") || t.starts_with("warning[");
+            self.cur_checker_headline.clear();
+            self.cur_checker_rule_code.clear();
+            self.cur_checker_is_autofix = false;
+            self.last_emitted_ruff_headline.clear();
+            let is_new = acc.warnings.add(t);
+            self.cur_warn_is_duplicate = !is_new;
+            if is_new && self.checker_warn_exemplars.len() < 256 {
+                self.checker_warn_exemplars.push(line.to_string());
+            } else {
+                acc.folded_lines += 1;
+            }
             return;
         }
         // Location pointers (`--> file.py:line:col` / `::: file.py:line:col`) enter a code-frame block
         // while preserving the exact source location 100%!
         if t.starts_with("--> ") || t.starts_with("::: ") {
             self.in_checker_code_frame = true;
-            acc.push_diag(line);
+            if self.in_checker_warning_block {
+                if let Some(loc) = t.strip_prefix("--> ") {
+                    acc.warnings.attach_location_to_last(loc);
+                }
+                if self.checker_warn_exemplars.len() < 256 {
+                    self.checker_warn_exemplars.push(line.to_string());
+                } else {
+                    acc.folded_lines += 1;
+                }
+            } else {
+                acc.push_diag(line);
+            }
             return;
         }
         if self.in_checker_code_frame {
@@ -589,40 +643,58 @@ impl PythonParser {
                 acc.folded_lines += 1;
                 return;
             }
-            if t.starts_with("help: ") && !self.cur_checker_rule_code.is_empty() {
-                let mut key = Vec::with_capacity(self.cur_checker_rule_code.len() + 1 + t.len());
-                key.extend_from_slice(self.cur_checker_rule_code.as_bytes());
-                key.push(0xff);
-                key.extend_from_slice(t.as_bytes());
-                let h = crate::auth::fast_hash64(&key);
-                if self.seen_checker_rule_helps.contains(&h) {
-                    acc.folded_lines += 1;
+            if self.in_checker_warning_block {
+                if t.starts_with('|')
+                    || t.starts_with("help:")
+                    || t.starts_with("note:")
+                    || t.starts_with("info:")
+                {
+                    if !self.cur_warn_is_duplicate && self.checker_warn_exemplars.len() < 256 {
+                        self.checker_warn_exemplars.push(line.to_string());
+                    } else {
+                        acc.folded_lines += 1;
+                    }
                     return;
                 }
-                if self.seen_checker_rule_helps.len() < 128 {
-                    self.seen_checker_rule_helps.push(h);
+                self.in_checker_code_frame = false;
+                self.in_checker_warning_block = false;
+                self.cur_warn_is_duplicate = false;
+            } else {
+                if t.starts_with("help: ") && !self.cur_checker_rule_code.is_empty() {
+                    let mut key =
+                        Vec::with_capacity(self.cur_checker_rule_code.len() + 1 + t.len());
+                    key.extend_from_slice(self.cur_checker_rule_code.as_bytes());
+                    key.push(0xff);
+                    key.extend_from_slice(t.as_bytes());
+                    let h = crate::auth::fast_hash64(&key);
+                    if self.seen_checker_rule_helps.contains(&h) {
+                        acc.folded_lines += 1;
+                        return;
+                    }
+                    if self.seen_checker_rule_helps.len() < 128 {
+                        self.seen_checker_rule_helps.push(h);
+                    }
+                }
+                if !t.starts_with('|')
+                    && !t.starts_with("help:")
+                    && !t.starts_with("note:")
+                    && !t.starts_with("info:")
+                {
+                    self.in_checker_code_frame = false;
+                    self.cur_checker_headline.clear();
+                    self.cur_checker_rule_code.clear();
+                    self.cur_checker_is_autofix = false;
                 }
             }
-            if !t.starts_with('|') && !t.starts_with("help:") && !t.starts_with("note:") {
-                self.in_checker_code_frame = false;
-                self.cur_checker_headline.clear();
-                self.cur_checker_rule_code.clear();
-                self.cur_checker_is_autofix = false;
-            }
-        }
-        if (t.starts_with("warning:") || t.contains(": warning:")) && !t.contains(": error") {
-            if acc.warnings.add(t) && self.checker_warn_exemplars.len() < 256 {
-                self.checker_warn_exemplars.push(line.to_string());
-            } else {
-                acc.folded_lines += 1;
-            }
-            return;
         }
         if !self.in_checker_code_frame {
+            self.in_checker_warning_block = false;
+            self.cur_warn_is_duplicate = false;
             self.cur_checker_headline.clear();
             self.cur_checker_rule_code.clear();
             self.cur_checker_is_autofix = false;
             if let Some((code, is_autofix)) = split_ruff_rule_headline(t) {
+                self.checker_error_count += 1;
                 self.cur_checker_headline.push_str(t);
                 self.cur_checker_rule_code.push_str(code);
                 self.cur_checker_is_autofix = is_autofix;
@@ -634,6 +706,13 @@ impl PythonParser {
                 self.last_emitted_ruff_headline.push_str(t);
             } else {
                 self.last_emitted_ruff_headline.clear();
+                if t.starts_with("error[")
+                    || t.starts_with("error:")
+                    || t.contains(": error:")
+                    || t.contains(": error[")
+                {
+                    self.checker_error_count += 1;
+                }
             }
         }
         acc.push_diag(line);

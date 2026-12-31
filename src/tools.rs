@@ -518,6 +518,7 @@ fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
             || (t.starts_with("Found ")
                 && (t.ends_with(", 0 remaining).") || t.ends_with(", 0 remaining)")))
             || t == "Found 0 errors."
+            || t == "Found 0 diagnostics"
             || t == "Found 0 warnings and 0 errors"
             || t.starts_with("Finished ")
             || is_pytest_quiet_pass_done_line(t)

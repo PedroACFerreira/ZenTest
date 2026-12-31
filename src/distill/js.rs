@@ -308,8 +308,11 @@ impl LanguageParser for JsParser {
             acc.saw_structured_summary = true;
             if exit_code != 0 && !acc.has_diag() {
                 // `--deny-warnings` / `--max-warnings=0`: warnings ARE the failure cause!
-                for wl in self.checker_warn_exemplars.drain(..) {
-                    acc.push_diag(&wl);
+                if !self.checker_warn_exemplars.is_empty() {
+                    for wl in self.checker_warn_exemplars.drain(..) {
+                        acc.push_diag(&wl);
+                    }
+                    acc.warnings = Default::default();
                 }
             } else {
                 acc.folded_lines += self.checker_warn_exemplars.len();

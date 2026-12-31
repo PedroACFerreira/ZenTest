@@ -1581,3 +1581,127 @@ exit 0
         "non-git `.cursor/projects/<slug>/canvases` must roll into `(scratch)`, got:\n{sts2}"
     );
 }
+
+#[test]
+fn round18_ty_bracketed_warning_folding_and_warning_only_dedup() {
+    let scratch = TestScratchDir::new("r18_ty_warnings");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("ty"),
+        r#"#!/usr/bin/env bash
+if [[ "$2" == "--warn-only" ]]; then
+  cat <<'EOF'
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> pkg/a.py:126:2
+    |
+126 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> pkg/a.py:658:2
+    |
+658 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+Found 2 diagnostics
+EOF
+  exit 1
+fi
+if [[ "$2" == "--warn-exit-zero" ]]; then
+  cat <<'EOF'
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> pkg/a.py:126:2
+    |
+126 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> pkg/a.py:658:2
+    |
+658 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+Found 2 diagnostics
+EOF
+  exit 0
+fi
+cat <<'EOF'
+error[import-not-found]: Cannot resolve imported module `compression`
+  --> staging/g112-staged/grokbox_zstd.py:45:10
+   |
+45 |     from compression import zstd as _stdlib_zstd  # type: ignore[import-not-found]
+   |          ^^^^^^^^^^^
+info: The stdlib module `compression` is only available on Python 3.14+
+info: Python 3.11 was assumed when resolving modules because it was specified on the command line
+
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> staging/g112-staged/grokbox_zstd.py:126:2
+    |
+126 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+warning[deprecated]: The overload of `contextmanager` is deprecated
+   --> staging/g112-staged/grokbox_zstd.py:658:2
+    |
+658 | @contextmanager
+    |  ^^^^^^^^^^^^^^ Annotating the return type as `-> Iterator[Foo]` with `@contextmanager` is deprecated. Use `-> Generator[Foo]` instead.
+
+Found 3 diagnostics
+EOF
+exit 1
+"#,
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let mixed = Command::new(ztest_bin())
+        .args(["run", "ty", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let ms = String::from_utf8_lossy(&mixed.stdout);
+    assert!(
+        ms.contains("error[import-not-found]: Cannot resolve imported module `compression`")
+            && ms.contains("--> staging/g112-staged/grokbox_zstd.py:45:10")
+            && ms.contains(
+                "info: The stdlib module `compression` is only available on Python 3.14+"
+            )
+            && ms.contains("1 failed, 0 passed [2 warnings folded]")
+            && !ms.contains("warning[deprecated]")
+            && !ms.contains("was assumed when resolving modules"),
+        "expected mixed `ty check` error+warnings to fold bracketed warnings into `[2 warnings folded]` and report `1 failed`, got:\n{ms}"
+    );
+
+    let warn_fail = Command::new(ztest_bin())
+        .args(["run", "ty", "check", "--warn-only"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let wfs = String::from_utf8_lossy(&warn_fail.stdout);
+    assert!(
+        wfs.matches("warning[deprecated]").count() == 1
+            && wfs.matches("Use `-> Generator[Foo]` instead.").count() == 1
+            && wfs.contains("--> pkg/a.py:126:2")
+            && wfs.contains("--> pkg/a.py:658:2")
+            && !wfs.contains("warnings folded"),
+        "warning-only `ty` exit 1 must deduplicate repeated headline/annotation while preserving all locations, got:\n{wfs}"
+    );
+
+    let warn_zero = Command::new(ztest_bin())
+        .args(["run", "ty", "check", "--warn-exit-zero"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let wzs = String::from_utf8_lossy(&warn_zero.stdout);
+    assert!(
+        wzs.contains("[x2] warning[deprecated]: The overload of `contextmanager` is deprecated (e.g. pkg/a.py:126:2)")
+            && wzs.contains("[deduped 2 warnings -> 1]"),
+        "exit-zero `ty` warnings must attach `pkg/a.py:126:2` and dedup `[2 -> 1]`, got:\n{wzs}"
+    );
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14 (2026-12-31)
+
+- **Bracketed `ty check` warning folding, accurate mixed error/warning counts, and warning-only deduplication:** `PythonCheck` now recognizes bracketed `ty` / Astral warnings (`warning[<rule>]: ...` and `<file>:<line>: warning[<rule>]: ...`), folding non-fatal warning blocks into `[N warnings folded]` alongside exact error counts (`1 failed ... [2 warnings folded]` instead of `3 failed` when `Found 3 diagnostics` mixes 1 error and 2 deprecation warnings), attaching `--> file:line:col` locations on exit-zero warning summaries, deduplicating repeated warning headlines and labeled caret annotations while keeping every `--> file:line:col` span on warning-only `exit 1` runs, folding redundant `info: Python X.Y was assumed when resolving modules...` CLI-flag echoes, and recognizing `Found 0 diagnostics` in `ztest --verify`.
+
 ## 0.1.13 (2026-12-31)
 
 - **Exact `rustc` / Cargo warning counts, source-location attachment, and IDE canvas telemetry hygiene:** Cargo per-target warning summary footers with trailing parentheticals (`warning: \`<crate>\` (lib) generated 1 warning (run \`cargo fix ...\` to apply 1 suggestion)` and `(1 duplicate)`) now fold cleanly instead of inflating `[1 warning]` to `[4 warnings]`; `rustc` / `clippy` warning distillation now attaches the `--> file:line:col` location to each deduplicated warning summary on `cargo check` / `cargo clippy` runs without extra allocations on repeated warnings; and non-Git IDE canvas scratch folders (`~/.cursor/projects/<slug>/canvases` and `~/.grok/agent-host-daemon/...`) roll into `(scratch)` in `ztest --stats` instead of creating per-slug or `canvases` project entries.
