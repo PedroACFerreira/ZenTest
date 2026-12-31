@@ -189,7 +189,7 @@ fn resolve_targets(home: &Path, requested: &[String]) -> Vec<AgentTarget> {
 #[cold]
 fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), String> {
     let self_exe = env::current_exe()
-        .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
+        .and_then(|p| fs::canonicalize(&p).map(crate::sys::strip_windows_verbatim).or(Ok(p)))
         .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
     fs::create_dir_all(install_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", install_dir.display()))?;

@@ -27,7 +27,7 @@ Every cache file carries a keyed integrity tag derived from a private per-user k
 ## 4. Parallel Agent Coordination (`src/guard/`)
 
 - **Duplicate burst sharing (`src/guard/singleflight.rs`):** Identical concurrent test or check invocations on unchanged code share a single underlying run (treating closed empty `stdin` pipes from CI runners and agent harnesses like `/dev/null`, while passing live piped `stdin` straight through).
-- **Concurrency slot pool (`src/guard/slots.rs`):** Separate worktree runs acquire a crash-safe file lock from a bounded pool (`ZTEST_MAX_CONCURRENT`, defaulting to half your CPU cores between 2 and 16) and right-size worker thread counts (`CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `NEXTEST_TEST_THREADS`, `GOMAXPROCS`, `VITEST_MAX_THREADS`) without deadlocking nested calls (`ZTEST_SLOT_HELD=1`).
+- **Concurrency slot pool (`src/guard/slots.rs`):** Separate worktree runs acquire a crash-safe file lock from a bounded pool (`ZTEST_MAX_CONCURRENT`, defaulting to a quarter of logical CPU threads between 2 and 8) and right-size worker thread counts (`CARGO_BUILD_JOBS`, `RAYON_NUM_THREADS`, `NEXTEST_TEST_THREADS`, `GOMAXPROCS`, `VITEST_MAX_THREADS`, reserving desktop CPU headroom and honoring `ZTEST_MAX_THREADS`) without deadlocking nested calls (`ZTEST_SLOT_HELD`).
 - **Child process cleanup (`src/guard/orphan.rs`):** Process-group tracking on Unix and Job Objects on Windows terminate child and grandchild test processes cleanly if an upstream caller closes its output pipe mid-run.
 
 ## 5. GitHub Releases Self-Update (`src/update.rs`)

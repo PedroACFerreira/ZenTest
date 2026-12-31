@@ -40,7 +40,7 @@ Measured on a 200-module, 2,000-test Python repository with `pytest`, `ruff`, an
 Tested across 128 to 256 concurrent agent processes across separate Git worktrees:
 
 - **Duplicate burst sharing:** When 128 agents trigger the same test or check on unchanged code at the same time, ZenTest runs the underlying tool once and delivers the result to all 128 callers.
-- **Cross-worktree concurrency cap:** When agents run tests in *different* worktrees at once, ZenTest caps simultaneous heavy test runners (`ZTEST_MAX_CONCURRENT`, defaulting to half your CPU cores between 2 and 16) and scales each runner's worker threads so your machine stays responsive without nested deadlocks.
+- **Cross-worktree concurrency cap:** When agents run tests in *different* worktrees at once, ZenTest caps simultaneous heavy test runners (`ZTEST_MAX_CONCURRENT`, defaulting to a quarter of logical CPU threads between 2 and 8) and scales each runner's worker threads (`ZTEST_MAX_THREADS`) so your desktop stays responsive without nested deadlocks.
 - **Zero-contention local counters:** Local run and token-savings counters (`ztest --stats`) record all 256 concurrent runs accurately without lock bottlenecks.
 
 Run `ztest --bench` on your own machine to measure streaming speed and repository scan latency locally.

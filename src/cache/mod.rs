@@ -74,22 +74,33 @@ impl WorkspaceIdentity {
     }
 }
 
-/// Hashes a path so every spelling of one Windows folder (`C:\Repo`, `c:/Repo`) gets the same ID.
-fn path_id(p: &Path) -> String {
+/// Hashes a path so every spelling of one Windows folder (`\\?\C:\Repo`, `C:\Repo`, `c:/Repo`)
+/// gets the same 64-bit key.
+pub(crate) fn path_hash64(p: &Path) -> u64 {
     #[cfg(windows)]
     {
-        let mut s = p.to_string_lossy().replace('\\', "/");
+        let raw = p.to_string_lossy();
+        let mut s = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            format!("//{rest}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+        }
+        .replace('\\', "/");
         if s.as_bytes().get(1) == Some(&b':')
             && let Some(drive) = s.get_mut(..1)
         {
             drive.make_ascii_lowercase();
         }
-        format!("{:016x}", fast_hash64(s.as_bytes()))
+        fast_hash64(s.as_bytes())
     }
     #[cfg(not(windows))]
     {
-        format!("{:016x}", fast_hash64(p.as_os_str().as_encoded_bytes()))
+        fast_hash64(p.as_os_str().as_encoded_bytes())
     }
+}
+
+fn path_id(p: &Path) -> String {
+    format!("{:016x}", path_hash64(p))
 }
 
 /// When the checkout's own `.git` entry was created (or its inode where the filesystem has no
@@ -158,15 +169,15 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
 
     if is_generic_checkout_dirname(raw_name) {
         // 2. Outside scratch, a multi-branch project hub like `<Project>/dev` or `<Project>/main`
-        //    (e.g. `.../Canvas/dev` + `.../Canvas/worktrees/*`) gets its enclosing hub folder name!
+        //    (e.g. `.../Canvas/dev` + `.../Canvas/worktrees/*`) gets its enclosing hub folder!
         if !in_scratch
-            && let Some(parent_name) = root
-                .parent()
-                .and_then(|p| p.file_name())
+            && let Some(parent) = root.parent()
+            && let Some(parent_name) = parent
+                .file_name()
                 .and_then(|n| n.to_str())
                 .filter(|s| !s.is_empty() && !is_generic_parent_dirname(s))
         {
-            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            let hash = path_hash64(parent).max(2);
             return Some((hash, truncate_utf8(parent_name, 31)));
         }
         // 3. Inside scratch (or if parent is generic like `/repos/main`), try any non-origin git remote,
@@ -180,7 +191,7 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         if let Some(pkg_name) =
             resolve_manifest_project_name(&root).filter(|n| !is_generic_checkout_dirname(n))
         {
-            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            let hash = path_hash64(&root).max(2);
             return Some((hash, truncate_utf8(&pkg_name, 31)));
         }
         if let Some(parent_name) = root
@@ -189,7 +200,7 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
             .and_then(|n| n.to_str())
             .filter(|s| !s.is_empty() && !is_generic_parent_dirname(s))
         {
-            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            let hash = path_hash64(&root).max(2);
             return Some((hash, truncate_utf8(parent_name, 31)));
         }
         // Bare `/tmp/repo` or `/.cache/scratch/repo` with no remote, manifest, or named parent:
@@ -198,7 +209,7 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         return Some((scratch_hash, "(scratch)".to_string()));
     }
 
-    let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+    let hash = path_hash64(&root).max(2);
     Some((hash, truncate_utf8(raw_name, 31)))
 }
 
@@ -338,10 +349,7 @@ fn resolve_git_origin_identity(common_dir: &Path, allow_any_remote: bool) -> Opt
             .map(|s| s.strip_suffix(".git").filter(|p| !p.is_empty()).unwrap_or(s))
             .filter(|s| !s.is_empty() && !is_generic_checkout_dirname(s))
             .unwrap_or(repo_name);
-        return Some((
-            fast_hash64(target_root.as_os_str().as_encoded_bytes()),
-            local_name.to_string(),
-        ));
+        return Some((path_hash64(&target_root), local_name.to_string()));
     }
 
     let mut norm_key = String::from("git-remote:");
@@ -422,7 +430,7 @@ fn resolve_git_dirs_fast(canon_start: &Path) -> Option<(PathBuf, PathBuf)> {
                 let common_raw = fs::read_to_string(resolved_gd.join("commondir"))
                     .map_or_else(|_| resolved_gd.clone(), |cd| resolved_gd.join(cd.trim_ascii()));
                 if let Ok(canon_common) = fs::canonicalize(&common_raw) {
-                    return Some((wt_root, canon_common));
+                    return Some((wt_root, crate::sys::strip_windows_verbatim(canon_common)));
                 }
             }
             return resolve_git_dirs_subprocess(canon_start);
@@ -445,9 +453,16 @@ fn resolve_git_dirs_subprocess(canon_start: &Path) -> Option<(PathBuf, PathBuf)>
     if top_raw.is_empty() || common_raw.is_empty() {
         return None;
     }
-    let wt_root = fs::canonicalize(top_raw).unwrap_or_else(|_| PathBuf::from(top_raw));
+    let wt_root = crate::sys::strip_windows_verbatim(
+        fs::canonicalize(top_raw).unwrap_or_else(|_| PathBuf::from(top_raw)),
+    );
     let resolved_common = canon_start.join(common_raw);
-    Some((wt_root, fs::canonicalize(&resolved_common).unwrap_or(resolved_common)))
+    Some((
+        wt_root,
+        crate::sys::strip_windows_verbatim(
+            fs::canonicalize(&resolved_common).unwrap_or(resolved_common),
+        ),
+    ))
 }
 
 fn git_lockfree_cmd(cwd: &Path) -> Command {

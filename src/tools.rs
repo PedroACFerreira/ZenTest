@@ -479,6 +479,8 @@ fn is_critical_failure_signal(t: &str) -> bool {
             || (t.starts_with("● ") && t != "● Console")
             || t.starts_with("AssertionError:")
             || t.contains("error TS")
+            || t.starts_with("error: could not compile ")
+            || (t.starts_with("--> ") && has_colon_line_loc(&t[4..]))
             || (has_colon_line_loc(t)
                 && (t.contains(": error ") || t.contains(": error:") || t.contains(": error[")))
             || t.starts_with("(fail) "))
@@ -1072,20 +1074,31 @@ mod tests {
         assert!(is_critical_failure_signal(
             "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad"
         ));
+        assert!(is_critical_failure_signal("--> tests/round1_formats_and_speed.rs:68:9"));
+        assert!(is_critical_failure_signal("error: could not compile `zenpeek`"));
+        assert!(crate::stats::stats_disabled_by_env_values(Some("0"), None));
+        assert!(crate::stats::stats_disabled_by_env_values(Some("false"), None));
+        assert!(!crate::stats::stats_disabled_by_env_values(Some("1"), None));
+        assert!(crate::stats::stats_disabled_by_env_values(None, Some("1")));
+        assert!(!crate::stats::stats_disabled_by_env_values(None, Some("0")));
 
-        // Project hub `<HubName>/dev` + `<HubName>/worktrees/feat-a` (with non-origin backup remote)
-        // must both attribute to `HubName` rather than `dev` or `grokdocker`!
+        // Project hub `<HubName>/dev` + `<HubName>/main` + `<HubName>/worktrees/feat-a`
+        // must all attribute to `HubName` and share cross-worktree `common_id` on every OS!
         let hub_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join(format!("hub-test-{}", std::process::id()))
             .join("CanvasHub");
         let dev_dir = hub_root.join("dev");
+        let main_dir = hub_root.join("main");
         let git_dir = dev_dir.join(".git");
+        let main_git_dir = main_dir.join(".git");
         let wt_git_dir = git_dir.join("worktrees").join("feat-a");
         let wt_dir = hub_root.join("worktrees").join("feat-a");
         let _ = fs::create_dir_all(&wt_git_dir);
+        let _ = fs::create_dir_all(&main_git_dir);
         let _ = fs::create_dir_all(&wt_dir);
         let _ = fs::write(git_dir.join("HEAD"), "ref: refs/heads/dev\n");
+        let _ = fs::write(main_git_dir.join("HEAD"), "ref: refs/heads/main\n");
         let _ = fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/feat-a\n");
         let _ = fs::write(
             git_dir.join("config"),
@@ -1096,9 +1109,14 @@ mod tests {
         let _ = fs::write(wt_dir.join(".git"), format!("gitdir: {}\n", wt_git_dir.display()));
 
         let id_dev = crate::cache::resolve_project_identity_from(&dev_dir);
+        let id_main = crate::cache::resolve_project_identity_from(&main_dir);
         let id_wt = crate::cache::resolve_project_identity_from(&wt_dir);
+        let ws_dev = crate::cache::WorkspaceIdentity::resolve(Some(&dev_dir)).unwrap();
+        let ws_wt = crate::cache::WorkspaceIdentity::resolve(Some(&wt_dir)).unwrap();
         let _ = fs::remove_dir_all(hub_root.parent().unwrap());
         assert_eq!(id_dev.as_ref().map(|(_, n)| n.as_str()), Some("CanvasHub"));
         assert_eq!(id_dev, id_wt);
+        assert_eq!(id_dev, id_main);
+        assert_eq!(ws_dev.common_id, ws_wt.common_id);
     }
 }

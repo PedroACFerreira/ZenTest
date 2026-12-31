@@ -349,7 +349,7 @@ fn swap_in(new_bin: &Path, dest: &Path) -> io::Result<usize> {
 
 /// The `ztest` binary a background update may replace, or `None` for builds and managed installs.
 fn background_exe() -> Option<PathBuf> {
-    let mut exe = fs::canonicalize(env::current_exe().ok()?).ok()?;
+    let mut exe = sys::strip_windows_verbatim(fs::canonicalize(env::current_exe().ok()?).ok()?);
     // A copied shim (`ruff.exe`) would treat `update` as a ruff argument; use the `ztest` beside it.
     let base = tool_basename(exe.file_name()?.to_str()?).to_ascii_lowercase();
     if base != "ztest" && base != "zentest" && !base.starts_with("ztest-") {

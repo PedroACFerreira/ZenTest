@@ -609,7 +609,7 @@ pub(crate) fn install_wrappers(
     requested_tools: &[String],
 ) -> Result<WrapperInstallSummary, String> {
     let self_exe = env::current_exe()
-        .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
+        .and_then(|p| fs::canonicalize(&p).map(crate::sys::strip_windows_verbatim).or(Ok(p)))
         .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
     let dir = resolve_wrapper_dir(target_dir)?;
     fs::create_dir_all(&dir)
@@ -658,7 +658,7 @@ pub(crate) fn uninstall_wrappers(
     target_dir: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), String> {
     let self_exe = env::current_exe()
-        .and_then(|p| fs::canonicalize(&p).or(Ok(p)))
+        .and_then(|p| fs::canonicalize(&p).map(crate::sys::strip_windows_verbatim).or(Ok(p)))
         .map_err(|e| format!("failed to locate ztest executable: {e}"))?;
     let dir = resolve_wrapper_dir(target_dir)?;
     let mut removed = Vec::new();

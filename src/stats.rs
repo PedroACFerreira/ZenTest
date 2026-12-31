@@ -163,6 +163,27 @@ fn stats_path() -> Option<PathBuf> {
     Some(cache_v1_dir_ref()?.join("stats.bin"))
 }
 
+pub(crate) fn stats_disabled_by_env_values(
+    telemetry: Option<&str>,
+    no_stats: Option<&str>,
+) -> bool {
+    let is_falsey =
+        |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off");
+    if let Some(ns) = no_stats.map(str::trim).filter(|s| !s.is_empty())
+        && !is_falsey(ns)
+    {
+        return true;
+    }
+    telemetry.is_some_and(is_falsey)
+}
+
+#[inline]
+fn stats_disabled_by_env() -> bool {
+    let tel = env::var("ZTEST_TELEMETRY").ok();
+    let ns = env::var("ZTEST_NO_STATS").ok();
+    stats_disabled_by_env_values(tel.as_deref(), ns.as_deref())
+}
+
 fn pack_name_words(name: &str) -> [u64; 4] {
     let mut raw = [0u8; 32];
     let n = name.len().min(31);
@@ -453,7 +474,7 @@ pub(crate) fn flush_pending_stats() {
         bucket_saved[b] = PENDING_BUCKET_SAVED[b].swap(0, Ordering::Relaxed);
         any |= bucket_runs[b] != 0 || bucket_saved[b] != 0;
     }
-    if !any || env::var_os("ZTEST_NO_STATS").is_some() {
+    if !any || stats_disabled_by_env() {
         return;
     }
     let Some(p) = stats_path() else { return };
@@ -739,6 +760,8 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             let sum_proj_shim: u64 = s.projects.iter().map(|p| p.shim_runs).sum();
             let overflow_shim = s.shim_runs.saturating_sub(sum_proj_shim).min(s.overflow_runs);
             let overflow_exp = s.overflow_runs.saturating_sub(overflow_shim);
+            let env_off = stats_disabled_by_env();
+            let eff_enabled = s.enabled && !env_off;
             let mut out = String::with_capacity(1024);
             if json {
                 let mut pct_s = String::with_capacity(8);
@@ -790,7 +813,7 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                 let _ = writeln!(
                     out,
                     "{{\"enabled\":{},\"runs\":{},\"passed\":{},\"explicit_runs\":{},\"shim_runs\":{},\"raw_bytes\":{},\"distilled_bytes\":{},\"saved_bytes\":{},\"est_tokens_saved\":{},\"reduction_pct\":{pct_s},\"singleflight_coalesced\":{},\"singleflight_saved_ms\":{},\"orphan_reaps\":{},\"check_cache_hits\":{},\"check_units_run\":{},\"quick_runs\":{},\"quick_tests_skipped\":{},\"index_stat_hits\":{},\"index_blob_reads\":{},\"avg_wrapper_overhead_us\":{avg_overhead_us},\"by_runner\":{by_runner_json},\"by_project\":{by_proj_json}}}",
-                    s.enabled,
+                    eff_enabled,
                     c[IDX_RUNS_TOTAL],
                     c[IDX_RUNS_PASSED],
                     s.explicit_runs,
@@ -810,7 +833,9 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                     c[IDX_BLOB_READS],
                 );
             } else {
-                let st = if s.enabled {
+                let st = if env_off {
+                    "disabled via env override"
+                } else if s.enabled {
                     "enabled (local-only)"
                 } else {
                     "disabled (run `ztest --stats --enable` to opt in)"

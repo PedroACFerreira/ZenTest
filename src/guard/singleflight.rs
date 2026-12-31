@@ -351,7 +351,7 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
             }
             #[cfg(not(target_os = "linux"))]
             {
-                canon_cwd_buf = fs::canonicalize(c).ok();
+                canon_cwd_buf = fs::canonicalize(c).map(crate::sys::strip_windows_verbatim).ok();
             }
             canon_cwd_buf.as_deref().unwrap_or(c)
         }
@@ -359,10 +359,8 @@ fn hash_command_identity(bin: &Path, args: &[OsString], cwd: Option<&Path>) -> (
     };
 
     let mut base = Vec::with_capacity(512);
-    base.extend_from_slice(bin.as_os_str().as_encoded_bytes());
-    base.push(0);
-    base.extend_from_slice(canon_cwd.as_os_str().as_encoded_bytes());
-    base.push(0);
+    base.extend_from_slice(&crate::cache::path_hash64(bin).to_le_bytes());
+    base.extend_from_slice(&crate::cache::path_hash64(canon_cwd).to_le_bytes());
     for a in args {
         let ab = a.as_encoded_bytes();
         base.extend_from_slice(&(ab.len() as u32).to_le_bytes());
