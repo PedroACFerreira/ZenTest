@@ -478,6 +478,16 @@ impl WarningDeduper {
         self.total_warnings.saturating_sub(self.unique_count())
     }
 
+    #[inline]
+    pub(crate) fn attach_location_to_last(&mut self, loc: &str) {
+        if let Some((_, _, slot_loc @ None, _)) = self.items.get_mut(self.last_idx) {
+            let clean = loc.trim_ascii();
+            if !clean.is_empty() {
+                *slot_loc = Some(clean.to_string());
+            }
+        }
+    }
+
     pub(crate) fn summary_lines(&self, max_items: usize) -> Vec<String> {
         let mut order: Vec<usize> = (0..self.items.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.items[i].3));

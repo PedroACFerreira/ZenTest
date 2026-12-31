@@ -1518,4 +1518,66 @@ Found 5 errors.
         sts.contains("GrokBox 1") && !sts.contains("g112-staged"),
         "nested `<HubRepo>/staging/<lane>` clone must attribute telemetry to `GrokBox`, got:\n{sts}"
     );
+
+    // 9. Tick #2 telemetry regressions: Cargo `generated N warning (...)` footers fold cleanly
+    //    (`[1 warning]` instead of `[4 warnings]`), `cargo check` attaches `--> file:line:col`
+    //    to `rustc` warning summaries, and non-git `/.cursor/projects/<slug>/canvases` rolls into `(scratch)`!
+    write_executable(
+        &bin_dir.join("cargo"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF' >&2
+   Checking zenlog v0.1.0 (/repo)
+warning: unused import: `checked_non_volatile_dir`
+  --> src/self_update.rs:17:68
+   |
+17 |         checked_non_volatile_dir,
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` on by default
+
+warning: `zenlog` (lib) generated 1 warning (run `cargo fix --lib -p zenlog` to apply 1 suggestion)
+warning: `zenlog` (lib) generated 1 warning (1 duplicate)
+warning: `zenlog` (lib test) generated 1 warning (1 duplicate)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
+EOF
+exit 0
+"#,
+    );
+    let cc_out = Command::new(ztest_bin())
+        .args(["run", "cargo", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let ccs = String::from_utf8_lossy(&cc_out.stdout);
+    assert!(
+        ccs.contains("src/self_update.rs:17:68: unused import: `checked_non_volatile_dir`")
+            && ccs.contains("[1 warning]")
+            && !ccs.contains("generated 1 warning"),
+        "expected `[1 warning]` + attached `src/self_update.rs:17:68` location without Cargo footer inflation, got:\n{ccs}"
+    );
+
+    let ide_canvases = scratch.path().join(".cursor/projects/1798400528834/canvases");
+    fs::create_dir_all(&ide_canvases).unwrap();
+    let _ = Command::new(ztest_bin())
+        .args(["run", "ruff", "check"])
+        .current_dir(&ide_canvases)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &stats_cache)
+        .env_remove("ZTEST_TELEMETRY")
+        .env_remove("ZTEST_NO_STATS")
+        .output()
+        .unwrap();
+    let st_out2 = Command::new(ztest_bin())
+        .args(["--stats"])
+        .env("ZTEST_CACHE_DIR", &stats_cache)
+        .output()
+        .unwrap();
+    let sts2 = String::from_utf8_lossy(&st_out2.stdout);
+    assert!(
+        sts2.contains("(scratch) 1")
+            && !sts2.contains("canvases")
+            && !sts2.contains("1798400528834"),
+        "non-git `.cursor/projects/<slug>/canvases` must roll into `(scratch)`, got:\n{sts2}"
+    );
 }

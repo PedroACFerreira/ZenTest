@@ -243,6 +243,9 @@ impl RustParser {
                     || wtrim.ends_with("warning emitted")
                     || ((wtrim.ends_with("warning") || wtrim.ends_with("warnings"))
                         && wtrim.contains("generated "))
+                    || (wtrim.starts_with('`')
+                        && wtrim.contains(" generated ")
+                        && wtrim.contains(" warning"))
                     || (self.saw_nextest_summary
                         && acc.has_diag()
                         && (wtrim.contains("tests were not run due to test failure")
@@ -699,6 +702,11 @@ impl LanguageParser for RustParser {
                 return;
             }
             let t = line.trim_ascii_start();
+            if let Some(loc) = t.strip_prefix("--> ") {
+                acc.warnings.attach_location_to_last(loc);
+                acc.folded_lines += 1;
+                return;
+            }
             if is_unambiguous_rustc_gutter_nonempty(t) {
                 acc.folded_lines += 1;
                 return;

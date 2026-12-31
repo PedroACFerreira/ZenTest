@@ -182,6 +182,11 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         return resolve_project_identity_from(hub_dir);
     }
 
+    if git_dirs.is_none() && is_ide_ephemeral_workspace(&root) {
+        let scratch_hash = fast_hash64(b"ztest:ephemeral-scratch").max(2);
+        return Some((scratch_hash, "(scratch)".to_string()));
+    }
+
     if is_generic_checkout_dirname(raw_name) {
         // 2. Outside scratch, a multi-branch project hub like `<Project>/dev` or `<Project>/main`
         //    (e.g. `.../Canvas/dev` + `.../Canvas/worktrees/*`) gets its enclosing hub folder!
@@ -228,11 +233,25 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
     Some((hash, truncate_utf8(raw_name, 31)))
 }
 
+fn is_ide_ephemeral_workspace(path: &Path) -> bool {
+    let low = path.to_string_lossy().to_ascii_lowercase();
+    [
+        "/.cursor/projects/",
+        "/.grok/agent-host-daemon/",
+        "\\.cursor\\projects\\",
+        "\\.grok\\agent-host-daemon\\",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
+
 fn is_ephemeral_scratch_path(path: &Path) -> bool {
     let s = path.to_string_lossy();
     let low = s.to_ascii_lowercase();
     if [
         "/.cache/scratch/",
+        "/.cursor/projects/",
+        "/.grok/agent-host-daemon/",
         "/tmp/",
         "/var/tmp/",
         "/private/tmp/",
@@ -276,6 +295,7 @@ fn is_generic_checkout_dirname(name: &str) -> bool {
             | "project"
             | "current"
             | "build"
+            | "canvases"
     )
 }
 
