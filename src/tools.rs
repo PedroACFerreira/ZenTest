@@ -625,10 +625,11 @@ fn is_ruff_or_flake8_headline(t: &str) -> bool {
         let Some(after) = s[up + dig..].strip_prefix(' ') else {
             return false;
         };
-        let msg = after.strip_prefix("[*] ").unwrap_or(after);
-        msg.as_bytes()
-            .first()
-            .is_some_and(|b| b.is_ascii_uppercase() || matches!(b, b'`' | b'\'' | b'"'))
+        let (msg, is_autofix) = match after.strip_prefix("[*] ") {
+            Some(rest) => (rest, true),
+            None => (after, false),
+        };
+        is_ruff_rule_message_start(msg, is_autofix)
     };
     if check_code(t) || t.starts_with("invalid-syntax:") {
         return true;
@@ -689,6 +690,25 @@ fn is_critical_failure_signal(t: &str, kind: RunnerKind) -> bool {
             || t.contains("error TS")
             || is_file_line_error_diagnostic(t)
             || t.starts_with("(fail) "))
+}
+
+pub(crate) fn is_ruff_rule_message_start(msg: &str, is_autofix: bool) -> bool {
+    if is_autofix {
+        return msg.as_bytes().first().is_some_and(u8::is_ascii_graphic);
+    }
+    msg.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_uppercase() || matches!(b, b'`' | b'\'' | b'"'))
+        || msg.starts_with("f-string ")
+        || msg.starts_with("t-string ")
+        || msg.starts_with("try-except")
+        || msg.starts_with("printf-style ")
+        || msg.starts_with("1 blank line ")
+}
+
+#[inline]
+pub(crate) fn is_critical_failure_line_for_elision(t: &str) -> bool {
+    is_critical_failure_signal(t, RunnerKind::Generic)
 }
 
 #[cold]

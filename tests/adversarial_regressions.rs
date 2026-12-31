@@ -1924,3 +1924,250 @@ exit 1
         "expected virtual `stdlib/*.pyi` span folded, `Parameter declared here` stripped, and user `defined here` deduplicated across calls, got:\n{s}"
     );
 }
+
+#[test]
+fn round21_overlong_diag_elision_ruff_f541_e401_and_ty_consecutive_errors() {
+    let scratch = TestScratchDir::new("r21_elision_f541_ty");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. Overlong single-line JSONL payload inside a `cargo nextest` panic (`47 KB` -> elided cleanly),
+    //    while a `2,400 B` critical `E   AssertionError:` line (`<= 8,192 B`) stays 100% verbatim!
+    let huge_sys_prompt = "S".repeat(47_000);
+    let nextest_script = format!(
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+    Starting 1 test across 1 binary
+        FAIL [   0.042s] raptorcli acp::tests::failed_manual_compact_persists_billed_usage_to_journal
+  stderr ───
+    thread 'acp::tests::failed_manual_compact_persists_billed_usage_to_journal' panicked at crates/raptorcli/src/acp.rs:2652:9:
+    expected billed usage row in journal, got:
+    {{"seq":1,"kind":"system_prompt","content":"{huge_sys_prompt}","tail_marker":"SEQ1_END"}}
+    {{"seq":22,"kind":"usage","input_tokens":1200,"output_tokens":340}}
+  Canceling due to test failure
+------------
+     Summary [   0.042s] 1 test run: 0 passed, 1 failed, 0 skipped
+        FAIL [   0.042s] raptorcli acp::tests::failed_manual_compact_persists_billed_usage_to_journal
+error: test run failed
+EOF
+exit 100
+"#
+    );
+    write_executable(&bin_dir.join("cargo-nextest"), &nextest_script);
+    write_executable(
+        &bin_dir.join("cargo"),
+        "#!/usr/bin/env bash\nshift\nexec cargo-nextest \"$@\"\n",
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out_nx = Command::new(ztest_bin())
+        .args(["run", "cargo", "nextest", "run"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_nx = String::from_utf8_lossy(&out_nx.stdout);
+    assert!(
+        s_nx.len() < 2_500
+            && s_nx.contains("B elided] ...")
+            && s_nx.contains("\"seq\":1,\"kind\":\"system_prompt\"")
+            && s_nx.contains("\"tail_marker\":\"SEQ1_END\"")
+            && s_nx.contains("\"seq\":22,\"kind\":\"usage\""),
+        "expected 47 KB single-line JSONL row elided with head+tail preserved, got len={}:\n{s_nx}",
+        s_nx.len()
+    );
+
+    // Verify a 2,400 B critical `E   AssertionError:` line is preserved verbatim (`<= 8,192 B` invariant).
+    let long_assert = format!("E   AssertionError: expected {} == 42", "A".repeat(2_350));
+    let pytest_script = format!(
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+============================= test session starts ==============================
+collected 1 item
+tests/test_big_assert.py F                                               [100%]
+=================================== FAILURES ===================================
+_______________________________ test_big_assert ________________________________
+tests/test_big_assert.py:9: in test_big_assert
+    assert actual == 42
+{long_assert}
+=========================== short test summary info ============================
+FAILED tests/test_big_assert.py::test_big_assert - AssertionError
+============================== 1 failed in 0.02s ===============================
+EOF
+exit 1
+"#
+    );
+    write_executable(&bin_dir.join("pytest"), &pytest_script);
+    let out_py = Command::new(ztest_bin())
+        .args(["run", "pytest"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_py = String::from_utf8_lossy(&out_py.stdout);
+    assert!(
+        s_py.contains(&long_assert) && !s_py.contains("B elided]"),
+        "expected critical <=8 KiB `E   AssertionError:` line preserved verbatim, got:\n{s_py}"
+    );
+
+    // 2. Ruff `F541 [*] f-string...` (lowercase-starting rule message) + `E401 [*] Multiple imports...`
+    write_executable(
+        &bin_dir.join("ruff"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+F541 [*] f-string without any placeholders
+   --> app/a.py:10:12
+    |
+ 10 |     return f"static"
+    |            ^^^^^^^^^
+    |
+help: Remove extraneous `f` prefix
+
+F541 [*] f-string without any placeholders
+   --> app/b.py:22:12
+    |
+ 22 |     return f"also static"
+    |            ^^^^^^^^^^^^^^
+    |
+help: Remove extraneous `f` prefix
+
+E401 [*] Multiple imports on one line
+  --> app/c.py:1:1
+   |
+ 1 | import os, sys
+   | ^^^^^^^^^^^^^^
+   |
+help: Split imports
+
+Found 3 errors.
+[*] 3 fixable with the `--fix` option.
+EOF
+exit 1
+"#,
+    );
+    let out_rf = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "."])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_rf = String::from_utf8_lossy(&out_rf.stdout);
+    assert!(
+        s_rf.matches("F541 [*] f-string without any placeholders").count() == 1
+            && s_rf.contains("--> app/a.py:10:12")
+            && s_rf.contains("--> app/b.py:22:12")
+            && !s_rf.contains("Remove extraneous `f` prefix")
+            && !s_rf.contains("help: Split imports")
+            && s_rf.contains("3 failed, 0 passed"),
+        "expected consecutive `F541` grouped and redundant `F541`/`E401` help folded, got:\n{s_rf}"
+    );
+
+    // 3. `ty check` consecutive identical subline-free `error[missing-union-attribute]: ...` grouping
+    write_executable(
+        &bin_dir.join("ty"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+error[missing-union-attribute]: Attribute `get` is not defined on `None` in union `dict[str, Any] | None`
+   --> pkg/client.py:40:13
+    |
+ 40 |     val = d.get("k")
+    |             ^^^
+    |
+
+error[missing-union-attribute]: Attribute `get` is not defined on `None` in union `dict[str, Any] | None`
+   --> pkg/client.py:55:13
+    |
+ 55 |     other = d.get("m")
+    |               ^^^
+    |
+
+Found 2 diagnostics
+EOF
+exit 1
+"#,
+    );
+    let out_ty = Command::new(ztest_bin())
+        .args(["run", "ty", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_ty = String::from_utf8_lossy(&out_ty.stdout);
+    assert!(
+        s_ty.matches("error[missing-union-attribute]: Attribute `get`").count() == 1
+            && s_ty.contains("--> pkg/client.py:40:13")
+            && s_ty.contains("--> pkg/client.py:55:13")
+            && s_ty.contains("2 failed, 0 passed"),
+        "expected consecutive subline-free `ty` errors grouped above `-->` spans, got:\n{s_ty}"
+    );
+
+    // 4. Long-named `pytest` headers (`_ <76+ char title> _` with 1 or 2 underscores) deduplicate root causes!
+    write_executable(
+        &bin_dir.join("pytest"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+============================= test session starts ==============================
+collected 2 items
+tests/test_long.py EE                                                    [100%]
+==================================== ERRORS ====================================
+_ ERROR at setup of SettingsRouteTests.test_gitlab_boxes_show_it_locked_and_refuse_it _
+tests/test_long.py:138: in setUpClass
+    cls.server = importlib.import_module("server")
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+server.py:83: in <module>
+    from grokbox_passkey import generate_options
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+>   from webauthn import generate_authentication_options
+E   ModuleNotFoundError: No module named 'webauthn'
+
+grokbox_passkey.py:19: ModuleNotFoundError
+_ ERROR at setup of SettingsRouteTests.test_once_the_box_restarted_nothing_is_pending _
+tests/test_long.py:138: in setUpClass
+    cls.server = importlib.import_module("server")
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+server.py:83: in <module>
+    from grokbox_passkey import generate_options
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+>   from webauthn import generate_authentication_options
+E   ModuleNotFoundError: No module named 'webauthn'
+
+grokbox_passkey.py:19: ModuleNotFoundError
+=========================== short test summary info ============================
+ERROR tests/test_long.py::SettingsRouteTests::test_gitlab_boxes_show_it_locked_and_refuse_it - ModuleNotFoundError: No module named 'webauthn'
+ERROR tests/test_long.py::SettingsRouteTests::test_once_the_box_restarted_nothing_is_pending - ModuleNotFoundError: No module named 'webauthn'
+============================== 2 errors in 0.05s ===============================
+EOF
+exit 1
+"#,
+    );
+    let out_py_long = Command::new(ztest_bin())
+        .args(["run", "pytest"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_py_long = String::from_utf8_lossy(&out_py_long.stdout);
+    assert!(
+        s_py_long.contains("[same failure as ERROR at setup of SettingsRouteTests.test_gitlab_boxes_show_it_locked_and_refuse_it -> grokbox_passkey.py:19: ModuleNotFoundError]")
+            && s_py_long.matches("No module named 'webauthn'").count() == 3,
+        "expected 1-underscore long-title pytest blocks recognized and root-cause deduplicated, got:\n{s_py_long}"
+    );
+
+    // Verify all 5 synthetic logs in `cache_dir` pass `ztest --verify --all`!
+    let out_ver = Command::new(ztest_bin())
+        .args(["--verify", "--all"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s_ver = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out_ver.stdout),
+        String::from_utf8_lossy(&out_ver.stderr)
+    );
+    assert!(
+        out_ver.status.success() && s_ver.contains("5/5 captured logs verified"),
+        "expected 5/5 captured logs verified, got:\n{s_ver}"
+    );
+}

@@ -110,6 +110,7 @@ pub(crate) struct DistillAccumulator {
     pub generic_mid_bytes: usize,
     pub generic_mid_ctx_rem: u8,
     pub saw_structured_summary: bool,
+    pub elide_overlong: bool,
     pub fixed_note: Option<String>,
 }
 
@@ -123,6 +124,18 @@ impl DistillAccumulator {
         } else {
             self.last_diag_blank = false;
         }
+        let elided_owned = if self.elide_overlong && line.len() > 1_200 {
+            elide_overlong_diag_line(line)
+        } else {
+            None
+        };
+        let line = match &elided_owned {
+            Some(s) => {
+                self.folded_lines += 1;
+                s.as_str()
+            }
+            None => line,
+        };
         if self.diag_buf.len() < MAX_DIAG_BUFFER_BYTES {
             if self.diag_buf.capacity() == 0 {
                 self.diag_buf.reserve(4096);
@@ -212,7 +225,34 @@ impl DistillAccumulator {
             self.push_diag(line);
         }
     }
+}
 
+#[cold]
+fn elide_overlong_diag_line(line: &str) -> Option<String> {
+    let t = line.trim_ascii();
+    if t.len() <= 8_192 && crate::tools::is_critical_failure_line_for_elision(t) {
+        return None;
+    }
+    let mut head_end = 384.min(line.len());
+    while head_end > 0 && !line.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = line.len().saturating_sub(256);
+    while tail_start < line.len() && !line.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end + 64 {
+        return None;
+    }
+    let elided = tail_start - head_end;
+    let mut out = String::with_capacity(head_end + (line.len() - tail_start) + 40);
+    out.push_str(&line[..head_end]);
+    let _ = write!(out, " ... [{elided} B elided] ... ");
+    out.push_str(&line[tail_start..]);
+    Some(out)
+}
+
+impl DistillAccumulator {
     #[inline(always)]
     pub(crate) fn flush_stack(&mut self) {
         if !self.stack.is_empty() {
@@ -1200,7 +1240,10 @@ impl StreamDistillEngine {
         Self {
             kind,
             parser,
-            acc: DistillAccumulator::default(),
+            acc: DistillAccumulator {
+                elide_overlong: kind != RunnerKind::Generic,
+                ..DistillAccumulator::default()
+            },
             partial_out: Vec::new(),
             partial_err: Vec::new(),
             line_scratch: Vec::new(),

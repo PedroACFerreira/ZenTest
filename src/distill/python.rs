@@ -52,6 +52,7 @@ pub(crate) struct PythonParser {
     cur_checker_headline: String,
     cur_checker_rule_code: String,
     cur_checker_is_autofix: bool,
+    cur_frame_emitted_subline: bool,
     last_emitted_ruff_headline: String,
     seen_checker_rule_helps: Vec<u64>,
 }
@@ -95,6 +96,7 @@ impl PythonParser {
             cur_checker_headline: String::new(),
             cur_checker_rule_code: String::new(),
             cur_checker_is_autofix: false,
+            cur_frame_emitted_subline: false,
             last_emitted_ruff_headline: String::new(),
             seen_checker_rule_helps: Vec::new(),
         }
@@ -258,10 +260,9 @@ impl LanguageParser for PythonParser {
                 self.push_cur_block_or_diag(line, acc);
                 return;
             }
-            if line.starts_with("___") && trimmed.ends_with("___") && trimmed.len() >= 10 {
+            if let Some(bname) = parse_pytest_block_header(line, trimmed) {
                 self.flush_failure_block(acc);
                 self.in_captured_call = false;
-                let bname = trimmed.trim_matches('_').trim();
                 if let Some(ct) = bname.strip_prefix("ERROR collecting ") {
                     acc.record_failed_target(ct.trim());
                 }
@@ -683,6 +684,7 @@ impl PythonParser {
                 if self.seen_defined_here_spans.len() < 128 {
                     self.seen_defined_here_spans.push(h);
                 }
+                self.cur_frame_emitted_subline = true;
                 acc.push_diag(&def_hdr);
                 acc.push_diag(line);
                 return;
@@ -770,6 +772,8 @@ impl PythonParser {
                     self.cur_checker_headline.clear();
                     self.cur_checker_rule_code.clear();
                     self.cur_checker_is_autofix = false;
+                } else {
+                    self.cur_frame_emitted_subline = true;
                 }
             }
         }
@@ -791,9 +795,20 @@ impl PythonParser {
                     acc.folded_lines += 1;
                     return;
                 }
+                self.cur_frame_emitted_subline = false;
+                self.last_emitted_ruff_headline.clear();
+                self.last_emitted_ruff_headline.push_str(t);
+            } else if t.starts_with("error[") && t.contains("]: ") {
+                self.checker_error_count += 1;
+                if !self.cur_frame_emitted_subline && self.last_emitted_ruff_headline == t {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                self.cur_frame_emitted_subline = false;
                 self.last_emitted_ruff_headline.clear();
                 self.last_emitted_ruff_headline.push_str(t);
             } else {
+                self.cur_frame_emitted_subline = false;
                 self.last_emitted_ruff_headline.clear();
                 if t.starts_with("error[")
                     || t.starts_with("error:")
@@ -904,6 +919,29 @@ fn is_pytest_underscore_divider(t: &str) -> bool {
     t.len() >= 20 && t.contains("_ _") && t.bytes().all(|b| b == b'_' || b == b' ')
 }
 
+fn parse_pytest_block_header<'a>(line: &str, trimmed: &'a str) -> Option<&'a str> {
+    if !line.starts_with('_') || !trimmed.ends_with('_') || trimmed.len() < 10 {
+        return None;
+    }
+    if is_pytest_underscore_divider(trimmed) {
+        return None;
+    }
+    let lead = trimmed.bytes().take_while(|&b| b == b'_').count();
+    let trail = trimmed.bytes().rev().take_while(|&b| b == b'_').count();
+    if lead == 0 || trail == 0 || lead + trail >= trimmed.len() {
+        return None;
+    }
+    if (lead < 3 || trail < 3) && (trimmed.len() < 70 || lead.abs_diff(trail) > 1) {
+        return None;
+    }
+    let inner = &trimmed[lead..trimmed.len() - trail];
+    if !inner.starts_with(' ') || !inner.ends_with(' ') {
+        return None;
+    }
+    let bname = inner.trim();
+    (!bname.is_empty()).then_some(bname)
+}
+
 #[inline]
 fn is_pure_caret_underline(t: &str) -> bool {
     t.len() >= 8 && t.bytes().all(|b| b == b'^')
@@ -933,9 +971,7 @@ fn split_ruff_rule_headline(t: &str) -> Option<(&str, bool)> {
         Some(rest) => (rest, true),
         None => (after, false),
     };
-    msg.as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_uppercase() || matches!(b, b'`' | b'\'' | b'"'))
+    crate::tools::is_ruff_rule_message_start(msg, is_autofix)
         .then_some((&t[..up + dig], is_autofix))
 }
 
@@ -948,12 +984,19 @@ fn is_redundant_ruff_help(headline: &str, is_autofix: bool, t: &str) -> bool {
     if headline.is_empty() {
         return false;
     }
-    if is_autofix && let Some(rest) = t.strip_prefix("help: Remove ") {
-        if all_backtick_spans_in_headline(rest, headline) {
+    if is_autofix {
+        if (t == "help: Remove extraneous `f` prefix" && headline.contains("f-string"))
+            || (t == "help: Split imports" && headline.contains("Multiple imports"))
+        {
             return true;
         }
-        if rest.len() >= 4 && headline.contains(rest) {
-            return true;
+        if let Some(rest) = t.strip_prefix("help: Remove ") {
+            if all_backtick_spans_in_headline(rest, headline) {
+                return true;
+            }
+            if rest.len() >= 4 && headline.contains(rest) {
+                return true;
+            }
         }
     }
     if let Some(rest) = t
@@ -1077,12 +1120,18 @@ fn emit_trimmed_pytest_block_lines(
             {
                 let tail_start = idx - 3;
                 let mut sig_end = fne;
-                let fne_trim = lines[fne].trim_ascii();
+                while sig_end < tail_start.saturating_sub(1)
+                    && lines[sig_end].trim_ascii().starts_with('@')
+                {
+                    sig_end += 1;
+                }
+                let fne_trim = lines[sig_end].trim_ascii();
                 if (fne_trim.starts_with("def ") || fne_trim.starts_with("async def "))
                     && !fne_trim.ends_with(':')
                 {
-                    let max_sig = (fne + 7).min(tail_start.saturating_sub(1));
-                    for (cand, line) in lines.iter().enumerate().take(max_sig + 1).skip(fne + 1) {
+                    let max_sig = (sig_end + 7).min(tail_start.saturating_sub(1));
+                    for (cand, line) in lines.iter().enumerate().take(max_sig + 1).skip(sig_end + 1)
+                    {
                         sig_end = cand;
                         if line.trim_ascii().ends_with(':') {
                             break;
