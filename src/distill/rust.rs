@@ -198,8 +198,9 @@ impl RustParser {
             && trimmed.starts_with("Nextest run ID ")
             && trimmed.contains(" with nextest profile:"))
             || (b0 == b'S'
-                && trimmed.starts_with("Starting ")
-                && (trimmed.contains(" tests across ") || trimmed.contains(" test across ")))
+                && ((trimmed.starts_with("Starting ")
+                    && (trimmed.contains(" tests across ") || trimmed.contains(" test across ")))
+                    || (trimmed.starts_with("SLOW [") && has_closing_bracket(trimmed))))
             || (trimmed.starts_with("────────────")
                 && trimmed.trim_ascii_end().chars().all(|c| c == '─')))
         {
@@ -489,7 +490,6 @@ impl RustParser {
                 return;
             }
             if trimmed.starts_with("error: test failed, to rerun pass ") && acc.has_diag() {
-                acc.note_non_passing_tail(line);
                 acc.folded_lines += 1;
                 return;
             }
@@ -513,7 +513,6 @@ impl RustParser {
                     && trimmed.trim_ascii_end() == "error: test run failed"))
             && acc.has_diag()
         {
-            acc.note_non_passing_tail(line);
             acc.folded_lines += 1;
             return;
         }
@@ -791,18 +790,25 @@ fn strip_nextest_status_prefix(trimmed: &str) -> Option<(NextestStatus, &str)> {
     None
 }
 
-fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<String> {
-    let after_bracket = after_open_bracket.split_once(']')?.1.trim();
-    if after_bracket.is_empty() {
+pub(crate) fn extract_nextest_target_after_bracket(after_open_bracket: &str) -> Option<String> {
+    let mut rest = after_open_bracket.split_once(']')?.1.trim();
+    if rest.is_empty() {
         return None;
     }
-    if let Some((_, test_part)) = after_bracket.split_once(char::is_whitespace) {
+    if let Some(after_paren) = rest.strip_prefix('(')
+        && let Some((inside, tail)) = after_paren.split_once(')')
+        && inside.contains('/')
+        && inside.trim().bytes().all(|b| b.is_ascii_digit() || b == b'/')
+    {
+        rest = tail.trim();
+    }
+    if let Some((_, test_part)) = rest.split_once(char::is_whitespace) {
         let tp = test_part.trim();
         if !tp.is_empty() {
             return Some(tp.to_string());
         }
     }
-    Some(after_bracket.to_string())
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 #[inline]

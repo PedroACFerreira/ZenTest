@@ -40,6 +40,7 @@ pub(crate) struct PythonParser {
     /// `(hash, loc_line, joined_e_lines, first_test_name)`
     seen_root_causes: Vec<(u64, String, String, String)>,
     checker_warn_exemplars: Vec<String>,
+    in_checker_code_frame: bool,
 }
 
 impl PythonParser {
@@ -67,6 +68,7 @@ impl PythonParser {
             cur_block_overflowed: false,
             seen_root_causes: Vec::new(),
             checker_warn_exemplars: Vec::new(),
+            in_checker_code_frame: false,
         }
     }
 
@@ -412,6 +414,17 @@ impl LanguageParser for PythonParser {
                     acc.folded_lines += 1;
                     return;
                 }
+                if trimmed.starts_with("FAIL Required test coverage")
+                    || trimmed.starts_with("COVERAGE FAIL")
+                    || trimmed.contains("AddressSanitizer:")
+                    || trimmed.contains("ThreadSanitizer:")
+                    || trimmed.contains("UndefinedBehaviorSanitizer:")
+                    || trimmed.contains("Segmentation fault")
+                    || trimmed.starts_with("fatal runtime error:")
+                {
+                    acc.push_diag(line);
+                    return;
+                }
                 acc.note_non_passing_tail(line);
             }
         }
@@ -455,21 +468,26 @@ impl LanguageParser for PythonParser {
 impl PythonParser {
     fn feed_python_checker_line(&mut self, line: &str, acc: &mut DistillAccumulator) {
         let t = line.trim();
-        if t.is_empty()
-            || t == "All checks passed!"
+        if t.is_empty() {
+            acc.saw_structured_summary = true;
+            return;
+        }
+        if t == "All checks passed!"
             || t.starts_with("0 errors, 0 warnings")
             || t == "Found 0 errors."
+            || t == "Found 0 diagnostics"
             || t == "Success: no issues found"
+            || t.starts_with("No issues found")
         {
+            self.in_checker_code_frame = false;
             acc.saw_structured_summary = true;
-            if !t.is_empty() {
-                acc.folded_lines += 1;
-            }
+            acc.folded_lines += 1;
             return;
         }
         if t.starts_with("Found ")
             && (t.ends_with(", 0 remaining).") || t.ends_with(", 0 remaining)"))
         {
+            self.in_checker_code_frame = false;
             acc.saw_structured_summary = true;
             if let Some(open) = t.find('(')
                 && let Some(comma) = t[open + 1..].find(',')
@@ -481,6 +499,46 @@ impl PythonParser {
             }
             acc.folded_lines += 1;
             return;
+        }
+        // Fold redundant `Found N errors.` / `Found N diagnostics` / `[*] N fixable with ...` footers
+        // while capturing the exact count for the summary banner!
+        if let Some(rest) = t.strip_prefix("Found ")
+            && let Some(num_s) = rest.split_whitespace().next()
+            && let Ok(n) = num_s.parse::<usize>()
+            && (rest.contains(" error") || rest.contains(" diagnostic"))
+        {
+            self.in_checker_code_frame = false;
+            acc.saw_structured_summary = true;
+            if n > 0 && acc.failed == 0 {
+                acc.failed = n;
+            }
+            acc.folded_lines += 1;
+            return;
+        }
+        if t.starts_with("[*] ") && t.contains(" fixable with ") {
+            self.in_checker_code_frame = false;
+            acc.folded_lines += 1;
+            return;
+        }
+        if t.starts_with("info: rule `") || t.starts_with("info: `") {
+            acc.folded_lines += 1;
+            return;
+        }
+        // Location pointers (`--> file.py:line:col` / `::: file.py:line:col`) enter a code-frame block
+        // while preserving the exact source location 100%!
+        if t.starts_with("--> ") || t.starts_with("::: ") {
+            self.in_checker_code_frame = true;
+            acc.push_diag(line);
+            return;
+        }
+        if self.in_checker_code_frame {
+            if is_foldable_checker_frame_line(line, t) {
+                acc.folded_lines += 1;
+                return;
+            }
+            if !t.starts_with('|') && !t.starts_with("help:") && !t.starts_with("note:") {
+                self.in_checker_code_frame = false;
+            }
         }
         if (t.starts_with("warning:") || t.contains(": warning:")) && !t.contains(": error") {
             if acc.warnings.add(t) && self.checker_warn_exemplars.len() < 256 {
@@ -656,16 +714,41 @@ fn parse_unittest_ran_line(t: &str, saw_dots: bool, acc: &mut DistillAccumulator
     }
 }
 
+fn is_foldable_checker_frame_line(line: &str, t: &str) -> bool {
+    if t == "|" || t == "..." {
+        return true;
+    }
+    if let Some(after_pipe) = t.strip_prefix('|') {
+        return after_pipe.bytes().all(|b| matches!(b, b' ' | b'\t' | b'^' | b'-' | b'~' | b'|'));
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = t[digits..].trim_start();
+        if matches!(rest, "|" | "+" | "-")
+            || rest.starts_with("| ")
+            || rest.starts_with("+ ")
+            || rest.starts_with("- ")
+        {
+            return true;
+        }
+    }
+    line.starts_with(' ') && (matches!(t, "-" | "+") || t.starts_with("- ") || t.starts_with("+ "))
+}
+
 fn is_pytest_header_line(t: &str) -> bool {
     match t.as_bytes().first().copied().unwrap_or(0) {
+        b'a' => t.starts_with("asyncio: mode="),
+        b'b' => t.starts_with("benchmark:"),
         b'p' => t.starts_with("platform ") || t.starts_with("plugins:"),
         b'r' => t.starts_with("rootdir:"),
         b'c' => {
             t.starts_with("configfile:")
                 || t.starts_with("cachedir:")
+                || t.starts_with("collecting ...")
                 || (t.starts_with("collected ") && t.contains(" item"))
         }
         b'g' => t.starts_with("gw0 ") && t.contains(" ok"),
+        b'h' => t.starts_with("hypothesis profile "),
         _ => false,
     }
 }

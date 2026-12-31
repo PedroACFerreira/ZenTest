@@ -269,6 +269,8 @@ fn telemetry_rolls_up_linked_worktrees_splits_shim_vs_explicit_and_migrates_v3()
         .env("PATH", &path_env)
         .env("ZTEST_CACHE_DIR", &scratch.cache_dir)
         .env("TMPDIR", &scratch.tmp_dir)
+        .env_remove("ZTEST_TELEMETRY")
+        .env_remove("ZTEST_NO_STATS")
         .output()
         .unwrap();
     assert!(r2.status.success());
@@ -536,6 +538,8 @@ fn v012_fleet_telemetry_upgrades_root_cause_dedup_nextest_scaffolding_scratch_cl
             .env_remove("ZTEST_RAW")
             .env_remove("ZTEST_BYPASS")
             .env_remove("ZTEST_SEEN_BINS")
+            .env_remove("ZTEST_TELEMETRY")
+            .env_remove("ZTEST_NO_STATS")
             .env_remove("CI")
             .stdin(Stdio::null())
             .output()

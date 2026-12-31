@@ -417,10 +417,16 @@ impl LanguageParser for GoParser {
             return;
         }
 
-        acc.note_non_passing_tail(line);
         if line.starts_with("    ") && line.contains(".go:") {
+            acc.note_non_passing_tail(line);
             acc.push_diag(line);
+            return;
         }
+        if trimmed.starts_with("coverage: ") && trimmed.ends_with(" of statements") {
+            acc.folded_lines += 1;
+            return;
+        }
+        acc.note_non_passing_tail(line);
     }
 
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {

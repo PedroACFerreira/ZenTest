@@ -185,12 +185,32 @@ pub(crate) fn detect_runner(tool_name: &str, args: &[OsString]) -> RunnerKind {
         "cargo-clippy" | "clippy-driver" => RunnerKind::CargoCheck,
         "cargo-nextest" | "nextest" => RunnerKind::CargoNextest,
         "pytest" | "py.test" => RunnerKind::Pytest,
-        "ruff" | "ty" | "pyright" | "mypy" | "flake8" => RunnerKind::PythonCheck,
+        "ruff" | "ty" => {
+            if matches!(
+                first_positional_skipping_values(eff_args, RUFF_TY_PRE_SUB_VAL_FLAGS),
+                Some("check")
+            ) {
+                RunnerKind::PythonCheck
+            } else {
+                RunnerKind::Generic
+            }
+        }
+        "pyright" | "mypy" | "flake8" => RunnerKind::PythonCheck,
         s if is_python_exe(s) => classify_python_dash_m(eff_args),
         "vitest" => RunnerKind::Vitest,
         "jest" => RunnerKind::Jest,
         "bun" => classify_bun(eff_args),
-        "oxlint" | "tsc" | "biome" | "eslint" => RunnerKind::JsCheck,
+        "biome" => {
+            if matches!(
+                first_positional_skipping_values(eff_args, BIOME_PRE_SUB_VAL_FLAGS),
+                Some("check" | "lint" | "ci")
+            ) {
+                RunnerKind::JsCheck
+            } else {
+                RunnerKind::Generic
+            }
+        }
+        "oxlint" | "tsc" | "eslint" => RunnerKind::JsCheck,
         "go" => classify_go(eff_args),
         "golangci-lint" | "staticcheck" => RunnerKind::GoCheck,
         _ => RunnerKind::Generic,
@@ -452,15 +472,38 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
             (base, args)
         }
         "bun" => {
-            if let (Some(first), Some(inner)) =
-                (args.first().and_then(|a| a.to_str()), args.get(1).and_then(|a| a.to_str()))
-            {
-                let tb = tool_basename(inner);
-                if first == "x"
-                    || (first == "run"
-                        && matches!(tb, "vitest" | "jest" | "tsc" | "oxlint" | "biome"))
-                {
-                    return (tb, &args[2..]);
+            if let Some(first) = args.first().and_then(|a| a.to_str()) {
+                if first == "x" {
+                    let mut i = 1usize;
+                    while i < args.len() {
+                        let Some(s) = args[i].to_str() else { break };
+                        if s == "--" {
+                            break;
+                        }
+                        if matches!(s, "-p" | "--package") {
+                            i += 2;
+                        } else if s.starts_with('-') {
+                            i += 1;
+                        } else {
+                            return (tool_basename(s), &args[i + 1..]);
+                        }
+                    }
+                } else if first == "run" {
+                    let mut i = 1usize;
+                    while i < args.len() {
+                        let Some(s) = args[i].to_str() else { break };
+                        if matches!(s, "--cwd" | "-c" | "--config" | "--env-file") {
+                            i += 2;
+                        } else if s.starts_with('-') {
+                            i += 1;
+                        } else {
+                            let tb = tool_basename(s);
+                            if matches!(tb, "vitest" | "jest" | "tsc" | "oxlint" | "biome") {
+                                return (tb, &args[i + 1..]);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
             (base, args)
@@ -662,13 +705,13 @@ pub(crate) fn should_passthrough(
         "cargo-nextest" | "nextest" if !nextest_is_run_subcommand(eff_args) => return true,
         "go" if classify_go(eff_args) == RunnerKind::Generic => return true,
         "ruff" | "ty" => {
-            let sub = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
+            let sub = first_positional_skipping_values(eff_args, RUFF_TY_PRE_SUB_VAL_FLAGS);
             if !matches!(sub, Some("check")) {
                 return true;
             }
         }
         "biome" => {
-            let sub = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
+            let sub = first_positional_skipping_values(eff_args, BIOME_PRE_SUB_VAL_FLAGS);
             if !matches!(sub, Some("check" | "lint" | "ci")) {
                 return true;
             }
@@ -682,6 +725,41 @@ pub(crate) fn should_passthrough(
         _ => {}
     }
     false
+}
+
+const RUFF_TY_PRE_SUB_VAL_FLAGS: &[&str] = &[
+    "--config",
+    "--target-version",
+    "--project",
+    "--python",
+    "--python-version",
+    "--python-platform",
+    "--cache-dir",
+    "--output-format",
+];
+
+const BIOME_PRE_SUB_VAL_FLAGS: &[&str] =
+    &["--config-path", "--files-max-size", "--log-level", "--log-kind", "--reporter"];
+
+fn first_positional_skipping_values<'a>(
+    args: &'a [OsString],
+    val_flags: &[&str],
+) -> Option<&'a str> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let s = args[i].to_str()?;
+        if s == "--" {
+            return None;
+        }
+        if val_flags.contains(&s) {
+            i += 2;
+        } else if s.starts_with('-') {
+            i += 1;
+        } else {
+            return Some(s);
+        }
+    }
+    None
 }
 
 const EXACT_MACHINE_FLAGS: &[&str] = &[
@@ -729,6 +807,19 @@ const EXACT_MACHINE_FLAGS: &[&str] = &[
     "--format=junit",
     "--lsp",
     "--stdin",
+    "--diff",
+    "--show-files",
+    "--show-settings",
+    "--statistics",
+    "--add-noqa",
+    "--explain",
+    "--print-config",
+    "--rules",
+    "--showConfig",
+    "--listFiles",
+    "--listFilesOnly",
+    "--explainFiles",
+    "--traceResolution",
 ];
 
 pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]) -> bool {
@@ -753,13 +844,36 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
     );
 
     if is_checker_tool
-        && matches!(eff_args.first().and_then(|a| a.to_str()), Some("server" | "lsp" | "daemon"))
+        && matches!(
+            first_positional_skipping_values(eff_args, &["--config", "--config-path", "--project"]),
+            Some("server" | "lsp" | "daemon" | "rule" | "config" | "linter" | "version" | "help")
+        )
     {
         return true;
     }
     if eff_tool == "vitest" {
         let ci_set = env::var_os("CI").is_some_and(|v| v == "1" || v == "true");
-        let first_pos = eff_args.iter().filter_map(|a| a.to_str()).find(|s| !s.starts_with('-'));
+        let first_pos = first_positional_skipping_values(
+            eff_args,
+            &[
+                "-c",
+                "--config",
+                "-r",
+                "--root",
+                "--dir",
+                "--project",
+                "--pool",
+                "--reporter",
+                "--environment",
+                "--shard",
+                "--maxWorkers",
+                "--minWorkers",
+                "--testTimeout",
+                "--hookTimeout",
+                "-t",
+                "--testNamePattern",
+            ],
+        );
         if !ci_set && !matches!(first_pos, Some("run" | "typecheck")) {
             return true;
         }
@@ -1153,16 +1267,17 @@ USAGE:\n\
                                        Inspect byte-exact raw output from ~/.cache/ztest/runs/\n\
   ztest update [--check] [--force]     Self-update binary & shims from GitHub Releases (SHA-256 verified)\n\
   ztest auto-update [on|off|status]    Configure periodic background auto-updates (on by default)\n\
-  ztest --verify [CMD ARGS...]         Prove 0 lost failure/location lines & exit-code parity\n\
+  ztest --verify [--all|ID|CMD ...]    Prove 0 lost failure/location lines & exit-code parity\n\
   ztest --stats [--json|--enable|--disable|--reset]\n\
-                                       Opt-in token/byte/coalesce/cache savings ledger (off by default)\n\
+                                       Local-only token/byte/coalesce/cache savings ledger\n\
   ztest --cache [--gc|--clear|--json]  Inspect, garbage-collect, or clear shared cross-worktree caches\n\
   ztest --audit-agents [--fix] [--shims] [--cargo-shim]\n\
                                        Install/verify skills across all 8 coding agents & optional shims\n\
   ztest --doctor [--json]              Inspect detected runners, PATH wrappers, cache health & guardrails\n\
   ztest --bench [--mib N] [--json] [DIR]\n\
                                        Run in-memory distillation throughput & repo latency micro-benchmark\n\
-  ztest --completions <bash|zsh|fish>  Emit shell completion script\n"
+  ztest --completions <bash|zsh|fish|powershell>\n\
+                                       Emit shell completion script\n"
     );
     let _ = std::io::stdout().write_all(msg.as_bytes());
 }

@@ -57,11 +57,18 @@ fn swarm_128_heterogeneous_env_agents_coalesce_and_zero_lost_telemetry() {
         let mut c = scratch.cmd();
         c.current_dir(&repo)
             .env("PATH", &path_env)
-            // Distinct agent/IDE session env vars that previously busted singleflight keys!
+            // Distinct agent/IDE session env vars & per-worker scratch TMPDIRs that previously busted singleflight keys!
+            .env("TMPDIR", scratch.tmp_dir.join(format!("worker-tmp-{i}")))
             .env("CANVAS_SESSION_ID", format!("canvas-agent-{i}"))
             .env("CURSOR_TRACE_ID", format!("cursor-trace-{i}"))
+            .env("__CURSOR_SANDBOX_ENV_RESTORE", format!("restore-{i}"))
             .env("CLAUDE_SESSION_ID", format!("claude-sess-{i}"))
+            .env("CLAUDECODE", "1")
             .env("GROK_AGENT_ID", format!("grok-worker-{i}"))
+            .env("GROKBOX_ACP_MODEL", format!("grok-4.7-{i}"))
+            .env("MOLTEN_GLASS_SESSION_ID", format!("mg-sess-{i}"))
+            .env("AGENT_TRANSCRIPTS", format!("/path/transcripts-{i}"))
+            .env("NUM_JOBS", format!("{}", (i % 4) + 1))
             .env("TERM", if i % 2 == 0 { "xterm-256color" } else { "dumb" })
             .env("SHLVL", format!("{}", (i % 5) + 1))
             .args(["run", "cargo", "test"])
@@ -624,5 +631,46 @@ fn convergence_round_regressions_early_eof_noisy_grandchild_go_crash_and_narrowe
     assert!(
         !still_failed.status.success(),
         "narrowed `ztest quick` on `a.py` wiped un-rerun `test_b.py` failure!"
+    );
+
+    // Check #6: Full-suite `pytest -v --maxfail=5` & `cargo nextest run --release` clear `.ztfail` on exit 0!
+    let clear_repo = scratch.path().join("clear-repo");
+    init_git_repo(&clear_repo);
+    fs::write(clear_repo.join("pyproject.toml"), "[project]\nname='clr'\n").unwrap();
+    fs::create_dir_all(clear_repo.join("tests")).unwrap();
+    fs::write(clear_repo.join("tests/test_b.py"), "def test_b(): assert 1 == 1\n").unwrap();
+    git_commit_all(&clear_repo, "init clear-repo");
+
+    let fail_once = scratch
+        .cmd()
+        .current_dir(&clear_repo)
+        .env("PATH", &path_env)
+        .env("FAIL_B", "1")
+        .args(["run", "pytest"])
+        .output()
+        .unwrap();
+    assert!(!fail_once.status.success());
+
+    let full_pass = scratch
+        .cmd()
+        .current_dir(&clear_repo)
+        .env("PATH", &path_env)
+        .args(["run", "pytest", "-v", "--maxfail=5"])
+        .output()
+        .unwrap();
+    assert!(full_pass.status.success());
+    let cleared = scratch
+        .cmd()
+        .current_dir(&clear_repo)
+        .env("PATH", &path_env)
+        .env("FAIL_B", "1")
+        .arg("failed")
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    assert!(
+        String::from_utf8_lossy(&cleared.stdout).contains("no failed tests recorded"),
+        "expected full-suite `pytest -v --maxfail=5` green run to clear `.ztfail`, got: {}",
+        String::from_utf8_lossy(&cleared.stdout)
     );
 }

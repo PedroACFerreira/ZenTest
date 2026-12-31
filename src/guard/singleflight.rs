@@ -430,15 +430,33 @@ const EPHEMERAL_EXACT: &[&[u8]] = &[
     b"SECURITYSESSIONID",
     b"__CFBUNDLEIDENTIFIER",
     b"__CFBundleIdentifier",
+    b"TMPDIR",
+    b"TEMP",
+    b"TMP",
+    b"TEMPDIR",
+    b"CLAUDECODE",
+    b"NUM_JOBS",
+    b"CMAKE_BUILD_PARALLEL_LEVEL",
+    b"MAKEFLAGS",
 ];
 
 const EPHEMERAL_PREFIXES: &[&[u8]] = &[
     b"ZTEST_",
     b"CANVAS_",
     b"CURSOR_",
+    b"__CURSOR_",
     b"CLAUDE_",
     b"CODEX_",
     b"GROK_",
+    b"GROKBOX_",
+    b"MOLTEN_GLASS_",
+    b"AGENT_",
+    b"RAPTOR_",
+    b"GEMINI_",
+    b"ANTIGRAVITY_",
+    b"AIDER_",
+    b"WINDSURF_",
+    b"ZED_",
     b"OPENCODE_",
     b"VSCODE_",
     b"SSH_",
@@ -488,10 +506,27 @@ fn peek_flight_possibly_fresh(path: &Path) -> bool {
 }
 
 /// Tool state that is never source, wherever it appears.
-const STAMP_SKIP_ALWAYS: &[&[u8]] = &[b"node_modules", b"__pycache__", b"vendor", b"_runtime"];
+const STAMP_SKIP_ALWAYS: &[&[u8]] = &[
+    b"node_modules",
+    b"__pycache__",
+    b"vendor",
+    b"_runtime",
+    b"htmlcov",
+    b"test-results",
+    b"playwright-report",
+];
 
 /// Usually build output, but also plausible source folder names (`src/target`, `src/build`).
-const STAMP_SKIP_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"venv"];
+const STAMP_SKIP_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"venv", b"out"];
+
+#[inline]
+fn looks_like_tagged_artifact_dir(name: &[u8]) -> bool {
+    name.starts_with(b"target")
+        || name.starts_with(b"build")
+        || name.starts_with(b"cmake-build")
+        || name.starts_with(b"venv")
+        || name.ends_with(b"venv")
+}
 
 fn is_skipped_dir(parent_dir: &Path, ent: &fs::DirEntry, name: &[u8], at_root: bool) -> bool {
     // Skip all dot-directories (`.git`, `.venv*`, `.ruff_cache`, `.pytest_cache`, `.mypy_cache`,
@@ -503,8 +538,8 @@ fn is_skipped_dir(parent_dir: &Path, ent: &fs::DirEntry, name: &[u8], at_root: b
     if STAMP_SKIP_ALWAYS.contains(&name) {
         return true;
     }
-    if STAMP_SKIP_DIRS.contains(&name) {
-        if at_root {
+    if STAMP_SKIP_DIRS.contains(&name) || looks_like_tagged_artifact_dir(name) {
+        if at_root && STAMP_SKIP_DIRS.contains(&name) && name != b"out" {
             return true;
         }
         let p = ent.path();

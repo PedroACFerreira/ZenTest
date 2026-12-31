@@ -6,6 +6,7 @@ use crate::cli::RunnerKind;
 pub(crate) struct JsParser {
     kind: RunnerKind,
     in_failure_block: bool,
+    in_passing_console: bool,
     in_jest_summary_replay: bool,
     cur_bun_file: Option<String>,
     emitted_bun_file: bool,
@@ -18,6 +19,7 @@ impl JsParser {
         Self {
             kind,
             in_failure_block: false,
+            in_passing_console: false,
             in_jest_summary_replay: false,
             cur_bun_file: None,
             emitted_bun_file: false,
@@ -45,6 +47,7 @@ impl LanguageParser for JsParser {
         if trimmed == "Summary of all failing tests" && acc.has_diag() {
             acc.flush_stack();
             self.in_failure_block = false;
+            self.in_passing_console = false;
             self.in_jest_summary_replay = true;
             acc.folded_lines += 1;
             return;
@@ -55,6 +58,7 @@ impl LanguageParser for JsParser {
             b'T' => {
                 if parse_vitest_or_jest_summary(trimmed, acc) {
                     self.in_failure_block = false;
+                    self.in_passing_console = false;
                     self.in_jest_summary_replay = false;
                     acc.flush_stack();
                     acc.folded_lines += 1;
@@ -64,11 +68,13 @@ impl LanguageParser for JsParser {
                     || (trimmed.starts_with("Test Suites:") && !trimmed.contains("failed"))
                     || (trimmed.starts_with("Time:") && !self.in_failure_block)
                 {
+                    self.in_passing_console = false;
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
                     return;
                 }
                 if trimmed.starts_with("Type Errors") {
+                    self.in_passing_console = false;
                     self.in_failure_block = true;
                     acc.push_diag(line);
                     return;
@@ -81,6 +87,7 @@ impl LanguageParser for JsParser {
                         || trimmed.contains(" test across "))) =>
             {
                 self.in_failure_block = false;
+                self.in_passing_console = false;
                 acc.saw_structured_summary = true;
                 acc.folded_lines += 1;
                 return;
@@ -91,6 +98,7 @@ impl LanguageParser for JsParser {
                 return;
             }
             b'D' if trimmed.starts_with("Duration ") && !self.in_failure_block => {
+                self.in_passing_console = false;
                 acc.saw_structured_summary = true;
                 acc.folded_lines += 1;
                 return;
@@ -99,11 +107,13 @@ impl LanguageParser for JsParser {
                 if (trimmed.starts_with("Start at ") && !self.in_failure_block)
                     || (trimmed.starts_with("Snapshots:") && !trimmed.contains("failed"))
                 {
+                    self.in_passing_console = false;
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
                     return;
                 }
                 if trimmed.starts_with("Snapshots:") && trimmed.contains("failed") {
+                    self.in_passing_console = false;
                     acc.saw_structured_summary = true;
                     acc.push_diag(line);
                     return;
@@ -111,6 +121,7 @@ impl LanguageParser for JsParser {
             }
             b'P' if trimmed.starts_with("PASS ") => {
                 self.in_failure_block = false;
+                self.in_passing_console = false;
                 acc.saw_structured_summary = true;
                 if let Some((p, s)) = extract_paren_test_counts(trimmed) {
                     acc.passed += p;
@@ -122,6 +133,7 @@ impl LanguageParser for JsParser {
             b'F' => {
                 if let Some(rest) = trimmed.strip_prefix("FAIL ") {
                     acc.flush_stack();
+                    self.in_passing_console = false;
                     self.in_failure_block = !self.in_jest_summary_replay;
                     acc.saw_structured_summary = true;
                     if let Some(spec) = extract_js_target_path(rest) {
@@ -223,13 +235,18 @@ impl LanguageParser for JsParser {
             }
 
             if trimmed == "● Console" {
-                self.in_failure_block = false;
-                acc.note_non_passing_tail(line);
+                if self.in_failure_block && !self.in_jest_summary_replay {
+                    acc.push_diag(line);
+                } else {
+                    self.in_passing_console = true;
+                    acc.folded_lines += 1;
+                }
                 return;
             }
 
             if trimmed.starts_with("⎯⎯⎯") || trimmed.starts_with("● ") {
                 acc.flush_stack();
+                self.in_passing_console = false;
                 if self.in_jest_summary_replay && trimmed.starts_with("● ") {
                     acc.folded_lines += 1;
                     return;
@@ -242,6 +259,7 @@ impl LanguageParser for JsParser {
 
             if trimmed.starts_with("× ") || trimmed.starts_with("✕ ") || trimmed.starts_with("✗ ")
             {
+                self.in_passing_console = false;
                 self.in_failure_block = true;
                 acc.failed += 1;
                 acc.saw_structured_summary = true;
@@ -260,6 +278,7 @@ impl LanguageParser for JsParser {
         // Vitest `typecheck` / `tsc` diagnostics & uncaught JS/Bun assertion/runtime errors
         if trimmed.contains("error TS")
             || (!self.in_jest_summary_replay
+                && !self.in_passing_console
                 && (trimmed.starts_with("AssertionError")
                     || trimmed.starts_with("error: ")
                     || trimmed.starts_with("Error:")
@@ -268,12 +287,13 @@ impl LanguageParser for JsParser {
                     || trimmed.contains("Unhandled Rejection")
                     || trimmed.contains("Uncaught Exception")))
         {
+            self.in_passing_console = false;
             self.in_failure_block = true;
             acc.push_diag(line);
             return;
         }
 
-        if self.in_jest_summary_replay {
+        if self.in_jest_summary_replay || self.in_passing_console {
             acc.folded_lines += 1;
         } else if self.in_failure_block {
             acc.push_diag_with_stack_filter(line, self.kind);
@@ -302,14 +322,33 @@ impl LanguageParser for JsParser {
 impl JsParser {
     fn feed_js_checker(&mut self, line: &str, acc: &mut DistillAccumulator) {
         let t = line.trim();
-        if t.is_empty()
-            || t.starts_with("Found 0 warnings and 0 errors")
+        if t.is_empty() {
+            acc.saw_structured_summary = true;
+            return;
+        }
+        if t.starts_with("Found 0 warnings and 0 errors")
+            || t.starts_with("Checked ") && t.contains(" in ") && !acc.has_diag()
             || (t.starts_with("Finished in ") && !acc.has_diag())
         {
             acc.saw_structured_summary = true;
-            if !t.is_empty() {
-                acc.folded_lines += 1;
+            acc.folded_lines += 1;
+            return;
+        }
+        if let Some(rest) = t.strip_prefix("Found ")
+            && rest.contains(" error")
+            && let Some((_, after_and)) = rest.split_once(" and ").or(Some(("", rest)))
+            && let Some(num_s) = after_and.split_whitespace().next()
+            && let Ok(n) = num_s.parse::<usize>()
+        {
+            acc.saw_structured_summary = true;
+            if n > 0 && acc.failed == 0 {
+                acc.failed = n;
             }
+            acc.folded_lines += 1;
+            return;
+        }
+        if is_foldable_js_checker_frame_line(t) {
+            acc.folded_lines += 1;
             return;
         }
         if (t.starts_with("! ") || t.contains(": warning")) && !t.contains(": error") {
@@ -322,6 +361,28 @@ impl JsParser {
         }
         acc.push_diag(line);
     }
+}
+
+fn is_foldable_js_checker_frame_line(t: &str) -> bool {
+    if matches!(t, "|" | "│" | "·") {
+        return true;
+    }
+    if let Some(rest) = t.strip_prefix("╰") {
+        return rest.chars().all(|c| matches!(c, '─' | '-' | ' '));
+    }
+    if let Some(rest) =
+        t.strip_prefix('·').or_else(|| t.strip_prefix('|')).or_else(|| t.strip_prefix('│'))
+    {
+        return rest.chars().all(|c| matches!(c, ' ' | '\t' | '─' | '-' | '^' | '~' | '│' | '|'));
+    }
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = t[digits..].trim_start();
+        if matches!(rest, "|" | "│") || rest.starts_with("| ") || rest.starts_with("│ ") {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_js_duration_tok(tok: &str) -> bool {

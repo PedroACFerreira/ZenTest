@@ -186,7 +186,10 @@ fn stats_disabled_by_env() -> bool {
 
 fn pack_name_words(name: &str) -> [u64; 4] {
     let mut raw = [0u8; 32];
-    let n = name.len().min(31);
+    let mut n = name.len().min(31);
+    while n > 0 && !name.is_char_boundary(n) {
+        n -= 1;
+    }
     raw[0] = n as u8;
     raw[1..1 + n].copy_from_slice(&name.as_bytes()[..n]);
     core::array::from_fn(|i| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()))
@@ -940,4 +943,22 @@ pub(crate) fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_name_words_never_splits_multibyte_utf8_at_31_byte_boundary() {
+        for pad in 0..=4 {
+            let mut s = "x".repeat(28 + pad);
+            s.push('🔥');
+            s.push_str("tail");
+            let unpacked = unpack_name_words(pack_name_words(&s));
+            assert!(!unpacked.contains('\u{fffd}'), "corrupted UTF-8 for pad={pad}: {unpacked:?}");
+            assert!(s.starts_with(&unpacked), "unexpected prefix {unpacked:?} for {s:?}");
+            assert!(unpacked.len() <= 31);
+        }
+    }
 }

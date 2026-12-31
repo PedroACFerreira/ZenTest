@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.8 (2026-12-31)
+
+- **Code-frame gutter folding across `ruff` (`>= 0.8`), `ty`, `oxlint`, and `biome`, plus full `ztest --verify` coverage:** Modern `ruff check` and `oxlint` / `biome` source-context frames, diff replacement gutters, box borders, `info:` rule banners, and fixable footers now fold automatically (cutting real multi-error `ruff check` logs by 62%–75% instead of 0%) while preserving 100% of rule headlines, `--> file:line:col` spans, `help:`/`note:` guidance, and labeled `ty check` underline annotations; `ztest --verify` now recognizes all 973 `ruff` / `flake8` rule codes, `ty`, `pyright`, `oxlint` / `biome`, and Python exception headlines.
+- **Cross-session singleflight coalescing, modern `cargo nextest` `(N/M)` target extraction, and runner-aware `.ztfail` clearing:** Singleflight keys now strip per-worker scratch temp directories (`TMPDIR`/`TEMP`/`TMP`), IDE/agent session environment variables, and parallelism-only build flags while skipping `_runtime`, `htmlcov`, `test-results`, `playwright-report`, and `CACHEDIR.TAG` / `pyvenv.cfg` artifact trees so concurrent agents in the same worktree coalesce instead of stalling on build locks; `cargo nextest` `(N/M)` progress counters strip cleanly from recorded failure targets; full-suite wrapper runs with runner flags (`--release`, `--locked`, `-v`, `--run`, `./...`) clear stale `.ztfail` state while subdirectory and hybrid-workspace runs preserve untouched failures; and `crash_tail` / `diag_buf` noise leaks are eliminated across Rust, JS, Python, and Go.
+- **Linter query/diff passthrough, option-value skipping, and cross-platform installer/shim hardening:** Query and diff flags (`--diff`, `--explain`, `--show-files`, `--show-settings`, `--statistics`, `--print-config`, `--rules`, `--showConfig`, `--listFiles`, `ruff rule`/`config`/`linter`) pass stdout straight through untouched; option arguments before subcommands (`ruff --config ruff.toml check`, `vitest -c vitest.config.ts run`, `bun x --bun vitest run`) classify accurately; `ztest --stats` truncates long non-ASCII project names on UTF-8 character boundaries; Windows retries transient `ERROR_SHARING_VIOLATION` (`os error 32`) on child spawn, canonicalizes symlinked `ztest.exe` targets on `update`, enforces `is_safe_cache_path` on `APPDATA`/`LOCALAPPDATA`, and detects native `ARM64` under x64 PowerShell (`PROCESSOR_ARCHITEW6432`); and macOS `install.sh` selects native `aarch64-apple-darwin` even when invoked under Rosetta.
+
+## 0.1.7 (2026-12-31)
+
+- **Lockfile sync and unnumbered `rustc` error verification:** Kept `Cargo.lock` synchronized for `--locked` release builds and taught `ztest --verify` to audit unnumbered `rustc` / `cargo` compiler `error:` lines without mistaking test-runner summary footers for dropped diagnostics.
+
+## 0.1.6 (2026-12-31)
+
+- **Windows verbatim path cross-worktree parity, `ZTEST_TELEMETRY=0`, and span verification:** Normalized Windows `\\?\` verbatim prefixes, drive letters, and path separators across `ztest check` and `ztest quick` caches; honored `ZTEST_TELEMETRY=0` alongside `ZTEST_NO_STATS`; verified `file:line:col` diagnostic spans in `ztest --verify`; and refreshed user documentation and architecture notes.
+
 ## 0.1.5 (2026-12-31)
 
 - **Multi-branch project hub telemetry attribution, NetBSD mmap parity, and overflow stats invariants:** Repositories organized under an enclosing project hub such as `<Project>/dev`, `<Project>/main`, or `<Project>/integration` (and their linked worktrees) now attribute to `<Project>` rather than `dev` or non-`origin` backup remotes; NetBSD local filesystems use `fstatvfs` for lock-free mmap telemetry parity with Linux, macOS, Windows, FreeBSD, and OpenBSD; overflow project entries in `ztest --stats` preserve exact automatic-shim versus explicit-run totals; and Fish shell completions include `-h`/`--help` and `-V`/`--version`.

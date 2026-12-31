@@ -195,7 +195,13 @@ else
     Linux-x86_64)   TARGET="x86_64-unknown-linux-musl" ;;
     Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-musl" ;;
     Darwin-arm64|Darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
-    Darwin-x86_64)  TARGET="x86_64-apple-darwin" ;;
+    Darwin-x86_64)
+      if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" == "1" ]]; then
+        TARGET="aarch64-apple-darwin"
+      else
+        TARGET="x86_64-apple-darwin"
+      fi
+      ;;
     FreeBSD-*|OpenBSD-*|NetBSD-*|DragonFly-*)
       echo "install.sh: there are no prebuilt $OS binaries. Build from source instead:" >&2
       echo "  cargo install --locked --git https://github.com/${REPO_SLUG}" >&2

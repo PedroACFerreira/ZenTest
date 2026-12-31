@@ -159,7 +159,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
         Copy-Item -Force (Join-Path $BuildDir "release\ztest.exe") $StageExe
     } else {
-        $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
+        $Arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
         $Asset = "ztest-$Arch.zip"
         $ZipPath = Join-Path $WorkDir $Asset
         $SumsPath = Join-Path $WorkDir "SHA256SUMS"

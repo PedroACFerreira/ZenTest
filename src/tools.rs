@@ -177,6 +177,52 @@ fn resolve_run_log_path(dir: &Path, selector: Option<&str>) -> Result<PathBuf, S
 pub(crate) fn run_verify_audit(cmd_and_args: &[OsString]) -> i32 {
     if cmd_and_args.len() == 1 {
         let single = cmd_and_args[0].to_string_lossy();
+        if matches!(single.as_ref(), "--all" | "all") {
+            let Some(dir) = runs_dir_ref() else {
+                eprintln!("ztest --verify: runs directory unavailable");
+                return 1;
+            };
+            let mut logs: Vec<PathBuf> = fs::read_dir(dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("log") && p.is_file())
+                .collect();
+            logs.sort();
+            let (mut ok_cnt, mut fail_cnt, mut raw_sum, mut dist_sum, mut crit_sum) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
+            for path in &logs {
+                let Ok(raw_bytes) = fs::read(path) else {
+                    eprintln!("FAIL ztest --verify {}: unreadable log", path.display());
+                    fail_cnt += 1;
+                    continue;
+                };
+                let kind = infer_runner_from_raw(&raw_bytes);
+                let sim_exit = infer_exit_code_from_raw(&raw_bytes);
+                match audit_log_bytes(&raw_bytes, kind, sim_exit) {
+                    Ok((r, d, c)) => {
+                        ok_cnt += 1;
+                        raw_sum += r;
+                        dist_sum += d;
+                        crit_sum += c;
+                    }
+                    Err(msg) => {
+                        eprintln!("FAIL ztest --verify {}: {msg}", path.display());
+                        fail_cnt += 1;
+                    }
+                }
+            }
+            if fail_cnt == 0 {
+                eprintln!(
+                    "ztest verify ok: {ok_cnt}/{ok_cnt} captured logs verified ({raw_sum} B raw -> {dist_sum} B distilled; {crit_sum} critical failure lines preserved)"
+                );
+                return 0;
+            }
+            eprintln!("FAIL ztest --verify: {fail_cnt}/{} logs failed verification", logs.len());
+            return 1;
+        }
         let candidate = Path::new(&cmd_and_args[0]);
         if (single.ends_with(".log") && candidate.is_file())
             || (resolve_real_tool(&single).is_err()
@@ -368,15 +414,23 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         ": warning oxc(",
         ": error eslint(",
         ": error typescript(",
+        ": error unicorn(",
+        ": error oxc(",
         "Found 0 warnings and 0 errors",
     ]
     .iter()
     .any(|k| has(k))
+        || (has("╭─[") && (has(".ts:") || has(".tsx:") || has(".js:") || has(".jsx:")))
     {
         RunnerKind::JsCheck
     } else if has("All checks passed!")
         || has("fixable with `--fix`")
-        || (has("Found ") && has(" remaining)."))
+        || (has("Found ") && (has(" remaining).") || has(" error") || has(" diagnostic")))
+        || (has("--> ") && (has(".py:") || has(".pyi:")))
+        || has("Success: no issues found")
+        || (has(".py:")
+            && !has("Traceback")
+            && head.lines().any(|l| is_ruff_or_flake8_headline(l.trim())))
     {
         RunnerKind::PythonCheck
     } else {
@@ -469,10 +523,63 @@ fn is_folded_cargo_wrapper_error(t: &str) -> bool {
         || t.starts_with("error: build failed")
 }
 
+fn is_ruff_or_flake8_headline(t: &str) -> bool {
+    // 1. Full Ruff (`>= 0.8`) rule headline: `<CODE> [*] <Msg>` or `<CODE> <Msg>` (`^[A-Z]{1,6}[0-9]{3,4} `)
+    let check_code = |s: &str| -> bool {
+        let up = s.bytes().take_while(u8::is_ascii_uppercase).count();
+        if !(1..=6).contains(&up) {
+            return false;
+        }
+        let dig = s[up..].bytes().take_while(u8::is_ascii_digit).count();
+        if !(3..=4).contains(&dig) {
+            return false;
+        }
+        let Some(after) = s[up + dig..].strip_prefix(' ') else {
+            return false;
+        };
+        let msg = after.strip_prefix("[*] ").unwrap_or(after);
+        msg.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_uppercase() || matches!(b, b'`' | b'\'' | b'"'))
+    };
+    if check_code(t) || t.starts_with("invalid-syntax:") {
+        return true;
+    }
+    // 2. Concise Ruff / Flake8 line: `<path>.py:<line>:<col>: <CODE> <Msg>`
+    if (t.contains(".py:") || t.contains(".pyi:"))
+        && let Some((_, rhs)) = t.split_once(": ")
+        && check_code(rhs.trim_start())
+    {
+        return true;
+    }
+    false
+}
+
+fn is_python_exception_headline(t: &str) -> bool {
+    const PY_EXCS: &[&str] = &[
+        "AssertionError:",
+        "TypeError:",
+        "ValueError:",
+        "KeyError:",
+        "AttributeError:",
+        "ImportError:",
+        "ModuleNotFoundError:",
+        "RuntimeError:",
+        "NameError:",
+        "SyntaxError:",
+        "IndentationError:",
+        "ZeroDivisionError:",
+        "FileNotFoundError:",
+        "OSError:",
+        "IndexError:",
+    ];
+    PY_EXCS.iter().any(|p| t.starts_with(p))
+}
+
 fn is_critical_failure_signal(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 8_192
-        && ((t.starts_with("error[E") && t.contains("]:"))
+        && ((t.starts_with("error[") && t.contains("]:"))
             || (t.starts_with("error: ") && !is_folded_cargo_wrapper_error(t))
             || (t.starts_with("thread '") && t.contains(" panicked at "))
             || (t.starts_with("---- ") && t.ends_with(" stdout ----"))
@@ -486,10 +593,16 @@ fn is_critical_failure_signal(t: &str) -> bool {
             || t.starts_with("fatal error: ")
             || t.starts_with("WARNING: DATA RACE")
             || (t.starts_with("● ") && t != "● Console")
-            || t.starts_with("AssertionError:")
+            || is_python_exception_headline(t)
+            || is_ruff_or_flake8_headline(t)
+            || t.starts_with("× ")
+            || t.starts_with("✖ ")
             || t.contains("error TS")
             || (has_colon_line_loc(t)
-                && (t.contains(": error ") || t.contains(": error:") || t.contains(": error[")))
+                && (t.contains(": error ")
+                    || t.contains(": error:")
+                    || t.contains(": error[")
+                    || t.contains(" - error: ")))
             || t.starts_with("(fail) "))
 }
 
@@ -886,8 +999,23 @@ pub(crate) fn print_completions(shell: &str) -> i32 {
             let _ = writeln!(stdout, "complete -c ztest -f -s V -l version");
             0
         }
+        "powershell" | "pwsh" => {
+            let quoted: Vec<String> = COMP_SUBS
+                .iter()
+                .chain(["--help", "--version"].iter())
+                .map(|s| format!("'{s}'"))
+                .collect();
+            let _ = writeln!(
+                stdout,
+                "Register-ArgumentCompleter -Native -CommandName ztest,ztest.exe -ScriptBlock {{\n  param($wordToComplete)\n  @({}) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}",
+                quoted.join(", ")
+            );
+            0
+        }
         other => {
-            eprintln!("ztest: unsupported shell `{other}` (expected bash, zsh, or fish)");
+            eprintln!(
+                "ztest: unsupported shell `{other}` (expected bash, zsh, fish, or powershell)"
+            );
             1
         }
     }
@@ -1082,10 +1210,135 @@ mod tests {
             "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad"
         ));
         assert!(is_critical_failure_signal("error: lifetime may not live long enough"));
+        assert!(is_critical_failure_signal("F821 Undefined name `foo`"));
+        assert!(is_critical_failure_signal("I001 [*] Import block is un-sorted or un-formatted"));
+        assert!(is_critical_failure_signal("pkg/mod.py:42:9: F821 Undefined name `foo`"));
+        assert!(is_critical_failure_signal(
+            "error[unresolved-reference]: Name `foo` used when not defined"
+        ));
+        assert!(is_critical_failure_signal("TypeError: expected str, got int"));
+        assert!(is_critical_failure_signal("src/app.py:12:4 - error: Cannot assign str to int"));
         assert!(!is_critical_failure_signal(
             "error: could not compile `zenpeek` (test \"x\") due to 1 previous error"
         ));
         assert!(!is_critical_failure_signal("--> tests/round1_formats_and_speed.rs:68:9"));
+
+        // Round 5: `ruff`/`ty`/`biome` code-frame gutter folding + labeled `ty` annotation preservation
+        let ruff_full = "\
+I001 [*] Import block is un-sorted or un-formatted
+ --> src/app.py:1:1
+  |
+1 | import sys, os
+  | ^^^^^^^^^^^^^^
+2 | x: int = \"bad\"
+  |
+help: Organize imports
+  |
+  - import sys, os
+1 + import os
+2 + import sys
+  |
+error[invalid-assignment]: Object of type `Literal[\"bad\"]` is not assignable to `int`
+ --> src/app.py:2:10
+  |
+2 | x: int = \"bad\"
+  |    ---   ^^^^^ Incompatible value of type `Literal[\"bad\"]`
+  |    |
+  |    Declared type
+Found 2 errors.
+[*] 1 fixable with `--fix`.
+";
+        let mut py_chk = StreamDistillEngine::new(RunnerKind::PythonCheck);
+        py_chk.feed_chunk(false, ruff_full.as_bytes());
+        let py_chk_out = py_chk.finish_and_format(1, "ruff", Duration::ZERO, None);
+        assert!(
+            py_chk_out.contains("I001 [*] Import block")
+                && py_chk_out.contains("--> src/app.py:1:1")
+                && py_chk_out.contains("help: Organize imports")
+                && py_chk_out.contains("error[invalid-assignment]:")
+                && py_chk_out.contains("Incompatible value of type")
+                && py_chk_out.contains("Declared type")
+                && !py_chk_out.contains("1 | import sys, os")
+                && !py_chk_out.contains("1 + import os")
+                && !py_chk_out.contains("fixable with `--fix`"),
+            "unexpected ruff/ty distillation:\n{py_chk_out}"
+        );
+
+        // Round 5: CLI option-value skipping & query/diff passthrough flags
+        assert!(!should_passthrough(
+            "ruff",
+            &os_vec(&["--config", "ruff.toml", "check", "src"]),
+            false,
+            false
+        ));
+        assert!(should_passthrough(
+            "ruff",
+            &os_vec(&["--config", "check", "format", "src"]),
+            false,
+            false
+        ));
+        assert!(!has_machine_or_interactive_flag(
+            "vitest",
+            &os_vec(&["-c", "vitest.config.ts", "run"])
+        ));
+        assert_eq!(
+            crate::cli::detect_runner("bun", &os_vec(&["x", "--bun", "vitest", "run"])),
+            RunnerKind::Vitest
+        );
+        for (tool, qargs) in [
+            ("ruff", &["check", "--diff"][..]),
+            ("ruff", &["check", "--show-files"]),
+            ("ruff", &["check", "--statistics"]),
+            ("ruff", &["rule", "F401"]),
+            ("oxlint", &["--print-config"]),
+            ("tsc", &["--showConfig"]),
+            ("tsc", &["--listFilesOnly"]),
+        ] {
+            assert!(
+                has_machine_or_interactive_flag(tool, &os_vec(qargs)),
+                "expected query/diff passthrough for {tool} {qargs:?}"
+            );
+        }
+
+        // Round 5: Nextest `( 1/38)` vs `(100/283)` target extraction + parameterized spaces
+        assert_eq!(
+            crate::distill::rust::extract_nextest_target_after_bracket(
+                "   0.015s] ( 1/38) zentest::cache_corruption chained_shims"
+            )
+            .as_deref(),
+            Some("chained_shims")
+        );
+        assert_eq!(
+            crate::distill::rust::extract_nextest_target_after_bracket(
+                "   2.875s] (124/283) zenfind-cli::shim round1::case(\"a b\")"
+            )
+            .as_deref(),
+            Some("round1::case(\"a b\")")
+        );
+
+        // Round 5: Jest passing `● Console` folded while failing `● Console` preserved
+        let jest_mixed_console = "\
+PASS src/noisy_ok.test.ts
+  ● Console
+    console.log
+      PASSING_NOISE_MUST_NOT_LEAK_123
+FAIL src/broken.test.ts
+  ● Console
+    console.log
+      FAILING_DIAG_CONSOLE_KEEP_999
+  ● broken suite › fails
+    expect(received).toBe(expected)
+Tests:       1 failed, 1 passed, 2 total
+";
+        let mut jest_eng = StreamDistillEngine::new(RunnerKind::Jest);
+        jest_eng.feed_chunk(false, jest_mixed_console.as_bytes());
+        let jest_out = jest_eng.finish_and_format(1, "jest", Duration::ZERO, None);
+        assert!(
+            !jest_out.contains("PASSING_NOISE_MUST_NOT_LEAK_123")
+                && jest_out.contains("FAILING_DIAG_CONSOLE_KEEP_999")
+                && jest_out.contains("broken suite › fails"),
+            "unexpected jest console distillation:\n{jest_out}"
+        );
         assert!(crate::stats::stats_disabled_by_env_values(Some("0"), None));
         assert!(crate::stats::stats_disabled_by_env_values(Some("false"), None));
         assert!(!crate::stats::stats_disabled_by_env_values(Some("1"), None));

@@ -687,7 +687,7 @@ pub(crate) fn user_config_dir() -> Option<PathBuf> {
         return Some(custom);
     }
     #[cfg(windows)]
-    if let Some(appdata) = env_path("APPDATA").filter(|p| p.is_absolute()) {
+    if let Some(appdata) = env_path("APPDATA").filter(|p| is_safe_cache_path(p)) {
         return Some(appdata.join("ztest"));
     }
     if let Some(xdg) = env_path("XDG_CONFIG_HOME").filter(|p| is_safe_cache_path(p)) {
@@ -755,7 +755,7 @@ fn resolved_cache_dirs() -> Option<&'static CacheDirs> {
                 check_owner(xdg.join("ztest"))?
             } else {
                 #[cfg(windows)]
-                if let Some(la) = env_path("LOCALAPPDATA").filter(|p| p.is_absolute()) {
+                if let Some(la) = env_path("LOCALAPPDATA").filter(|p| is_safe_cache_path(p)) {
                     let base = la.join("ztest");
                     let v1 = base.join("v1");
                     let runs = base.join("runs");

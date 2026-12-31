@@ -71,6 +71,8 @@ impl TestScratchDir {
         c.env_remove("ZTEST_SLOT_HELD");
         c.env_remove("ZTEST_SLOT_INJECTED");
         c.env_remove("ZTEST_NO_SINGLEFLIGHT");
+        c.env_remove("ZTEST_TELEMETRY");
+        c.env_remove("ZTEST_NO_STATS");
         c.env("ZTEST_CONFIG_DIR", self.root.join("ztest-config"));
         c.env_remove("CI");
         c

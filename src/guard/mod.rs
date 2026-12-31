@@ -76,6 +76,12 @@ fn activity_probe_delay(limit: Duration) -> Duration {
     (limit / 2).min(Duration::from_secs(5)).max(Duration::from_millis(100))
 }
 
+#[inline]
+fn is_transient_exec_busy(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ExecutableFileBusy
+        || (cfg!(windows) && err.raw_os_error() == Some(32))
+}
+
 /// Replaces the current `ztest` process via `execvp` on Unix (zero overhead, exact TTY/signal semantics)
 /// or spawns with inherited stdio on Windows (preserving full 32-bit exit codes!).
 pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::ffi::OsStr) -> ! {
@@ -95,7 +101,7 @@ pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::f
         }
         let mut err = cmd.exec();
         for wait_ms in [2u64, 4, 8, 16, 25, 40] {
-            if err.kind() != io::ErrorKind::ExecutableFileBusy {
+            if !is_transient_exec_busy(&err) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(wait_ms));
@@ -107,13 +113,22 @@ pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::f
 
     #[cfg(not(unix))]
     {
-        match cmd.status() {
+        let mut last_err = match cmd.status() {
             Ok(st) => std::process::exit(exit_code_from_status(st)),
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "ztest: spawn `{}` failed: {err}", bin.display());
-                std::process::exit(127);
+            Err(e) => e,
+        };
+        for wait_ms in [2u64, 4, 8, 16, 25, 40] {
+            if !is_transient_exec_busy(&last_err) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            match cmd.status() {
+                Ok(st) => std::process::exit(exit_code_from_status(st)),
+                Err(e) => last_err = e,
             }
         }
+        let _ = writeln!(io::stderr(), "ztest: spawn `{}` failed: {last_err}", bin.display());
+        std::process::exit(127);
     }
 }
 
@@ -187,7 +202,7 @@ where
         Err(mut e) => {
             let mut spawned = None;
             for wait_ms in [2u64, 4, 8, 16, 25, 40] {
-                if e.kind() != io::ErrorKind::ExecutableFileBusy {
+                if !is_transient_exec_busy(&e) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(wait_ms));

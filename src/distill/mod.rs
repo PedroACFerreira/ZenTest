@@ -92,6 +92,7 @@ pub(crate) struct DistillAccumulator {
     pub diag_line_count: usize,
     pub diag_line_hashes: FastU64Set,
     pub diag_capped: bool,
+    pub last_diag_blank: bool,
     pub failed_targets: Vec<String>,
     pub failed_target_set: HashSet<String>,
     pub warnings: WarningDeduper,
@@ -114,6 +115,14 @@ pub(crate) struct DistillAccumulator {
 
 impl DistillAccumulator {
     pub(crate) fn push_diag(&mut self, line: &str) {
+        if line.trim_ascii().is_empty() {
+            if self.diag_buf.is_empty() || self.last_diag_blank {
+                return;
+            }
+            self.last_diag_blank = true;
+        } else {
+            self.last_diag_blank = false;
+        }
         if self.diag_buf.len() < MAX_DIAG_BUFFER_BYTES {
             if self.diag_buf.capacity() == 0 {
                 self.diag_buf.reserve(4096);

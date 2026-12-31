@@ -103,6 +103,7 @@ const RUST_CFGS: Configs = Configs::named(&[
     "clippy.toml",
     ".clippy.toml",
     ".cargo/config.toml",
+    ".cargo/config",
 ]);
 const PY_CFGS: Configs = Configs::named(&[
     "pyproject.toml",

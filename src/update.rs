@@ -314,9 +314,7 @@ fn install_target() -> Res<PathBuf> {
         Some(dir) => dir.join(EXE),
         None => env::current_exe().map_err(|e| format!("cannot locate ztest: {e}"))?,
     };
-    #[cfg(unix)]
-    let exe = fs::canonicalize(&exe).unwrap_or(exe);
-    Ok(exe)
+    Ok(fs::canonicalize(&exe).map(sys::strip_windows_verbatim).unwrap_or(exe))
 }
 
 /// Case-insensitive, with `/` separators on every OS.

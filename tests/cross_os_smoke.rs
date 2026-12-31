@@ -118,6 +118,8 @@ fn cross_os_self_marker_cli_wrappers_slots_telemetry_and_exit_codes() {
             .env_remove("ZTEST_BYPASS")
             .env_remove("ZTEST_SEEN_BINS")
             .env_remove("ZTEST_SLOT_HELD")
+            .env_remove("ZTEST_TELEMETRY")
+            .env_remove("ZTEST_NO_STATS")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         children.push(c.spawn().expect("spawn shim"));

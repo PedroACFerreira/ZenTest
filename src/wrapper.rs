@@ -589,11 +589,18 @@ pub(crate) fn apply_child_wrapper_env(cmd: &mut std::process::Command, next_seen
 pub(crate) fn platform_shim_filename(tool: &str) -> String {
     #[cfg(windows)]
     {
-        if tool.len() > 4 && tool.as_bytes()[tool.len() - 4..].eq_ignore_ascii_case(b".exe") {
-            tool.to_string()
-        } else {
-            format!("{tool}.exe")
-        }
+        let stem = match tool.len().checked_sub(4).and_then(|n| tool.split_at_checked(n)) {
+            Some((s, ext))
+                if !s.is_empty()
+                    && [".exe", ".cmd", ".bat", ".com"]
+                        .iter()
+                        .any(|e| ext.eq_ignore_ascii_case(e)) =>
+            {
+                s
+            }
+            _ => tool,
+        };
+        format!("{stem}.exe")
     }
     #[cfg(not(windows))]
     {

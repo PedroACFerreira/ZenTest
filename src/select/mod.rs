@@ -47,6 +47,7 @@ pub(crate) const CHECKER_CONFIG_NAMES: &[&str] = &[
     "clippy.toml",
     ".clippy.toml",
     ".cargo/config.toml",
+    ".cargo/config",
     "pyproject.toml",
     "ruff.toml",
     ".ruff.toml",
@@ -500,7 +501,7 @@ impl RanTests {
             let clean = crate::simd::sanitize_line(line, true, &mut scratch);
             let Ok(text) = std::str::from_utf8(clean) else { continue };
             if let Some(name) = passed_test_name(kind, text.trim()) {
-                self.names.insert(name.to_string());
+                self.names.insert(name);
             }
         }
     }
@@ -515,31 +516,44 @@ impl RanTests {
     }
 }
 
-fn passed_test_name(kind: RunnerKind, line: &str) -> Option<&str> {
+fn passed_test_name(kind: RunnerKind, line: &str) -> Option<String> {
     match kind {
         RunnerKind::GoTest => line
             .strip_prefix("--- PASS: ")
             .or_else(|| line.strip_prefix("--- SKIP: "))
-            .map(|r| r.rsplit_once(" (").map_or(r, |(name, _)| name)),
+            .map(|r| r.rsplit_once(" (").map_or(r, |(name, _)| name).to_string()),
         RunnerKind::CargoTest => line
             .strip_prefix("test ")
             .and_then(|r| r.strip_suffix(" ... ok"))
-            .map(|n| rust_or_go_test_name(kind, n)),
+            .map(|n| rust_or_go_test_name(kind, n).to_string()),
         RunnerKind::CargoNextest => {
             let (status, rest) = line.split_once('[')?;
             (status.contains("PASS") || status.contains("FLAKY") || status.contains("LEAK"))
-                .then(|| rest.split_once(']').map(|(_, n)| rust_or_go_test_name(kind, n)))?
+                .then(|| crate::distill::rust::extract_nextest_target_after_bracket(rest))?
         }
         _ => None,
     }
 }
 
-/// The bare name a runner filters by: `cargo test` prints a ` - should panic` suffix, and nextest
-/// puts a counter and the binary first (`(3/9) my-crate parser::works`).
+/// The bare name a runner filters by: `cargo test` prints a ` - should panic` suffix, and legacy
+/// nextest entries may start with `(3/9) my-crate ` or `3/9) my-crate `.
 fn rust_or_go_test_name(kind: RunnerKind, recorded: &str) -> &str {
     match kind {
         RunnerKind::CargoTest => recorded.strip_suffix(" - should panic").unwrap_or(recorded),
-        RunnerKind::CargoNextest => recorded.split_whitespace().next_back().unwrap_or(recorded),
+        RunnerKind::CargoNextest => {
+            let mut s = recorded.trim();
+            if let Some((inside, tail)) = s.strip_prefix('(').unwrap_or(s).split_once(')')
+                && inside.contains('/')
+                && inside.trim().bytes().all(|b| b.is_ascii_digit() || b == b'/')
+            {
+                s = tail.trim();
+            }
+            if let Some((_, test_part)) = s.split_once(char::is_whitespace) {
+                test_part.trim()
+            } else {
+                s
+            }
+        }
         _ => recorded,
     }
 }
@@ -947,23 +961,369 @@ fn try_execute_suite(
     Some(overall_exit)
 }
 
-const NON_NARROWING_FLAGS: &[&str] = &[
-    "test",
-    "nextest",
-    "run",
-    "--",
-    "-q",
-    "--quiet",
-    "--tb=short",
-    "--no-header",
-    "--color=never",
-    "--no-color",
-    "--watchAll=false",
-    "./...",
-];
+fn is_at_worktree_root(ws: &WorkspaceIdentity) -> bool {
+    std::env::current_dir()
+        .ok()
+        .and_then(|c| fs::canonicalize(c).ok())
+        .map(crate::sys::strip_windows_verbatim)
+        .is_some_and(|c| c == ws.worktree_root)
+}
 
-fn has_narrowing_args(args: &[OsString]) -> bool {
-    args.iter().any(|a| !NON_NARROWING_FLAGS.contains(&a.to_string_lossy().as_ref()))
+fn is_full_suite_invocation(
+    kind: RunnerKind,
+    args: &[OsString],
+    worktree_root: &Path,
+    at_worktree_root: bool,
+) -> bool {
+    let dd_pos = args.iter().position(|a| a.to_str() == Some("--"));
+    let pre_dd = &args[..dd_pos.unwrap_or(args.len())];
+    let post_dd = dd_pos.map_or(&[][..], |p| &args[p + 1..]);
+
+    let has_cargo_ws = matches!(kind, RunnerKind::CargoTest | RunnerKind::CargoNextest)
+        && pre_dd.iter().any(|a| matches!(a.to_str(), Some("--workspace" | "--all")));
+    if !at_worktree_root && !has_cargo_ws {
+        return false;
+    }
+
+    match kind {
+        RunnerKind::CargoTest | RunnerKind::CargoNextest => {
+            if kind == RunnerKind::CargoTest && !has_cargo_ws {
+                // `cargo nextest run` defaults to the whole workspace, whereas `cargo test` in a
+                // hybrid `[workspace]` + `[package]` root (with no `default-members`) only tests
+                // the root package unless `--workspace` / `--all` is passed.
+                let manifest =
+                    fs::read_to_string(worktree_root.join("Cargo.toml")).unwrap_or_default();
+                let has = |k: &str| manifest.lines().any(|l| l.trim_start().starts_with(k));
+                if has("[workspace") && has("[package]") && !has("default-members") {
+                    return false;
+                }
+            }
+            let mut j = 0usize;
+            while j < post_dd.len() {
+                let Some(s) = post_dd[j].to_str() else { return false };
+                if matches!(s, "--color" | "--format" | "--test-threads" | "--shuffle-seed" | "-Z")
+                {
+                    j += 2;
+                } else if matches!(
+                    s,
+                    "--nocapture"
+                        | "--no-capture"
+                        | "--show-output"
+                        | "-q"
+                        | "--quiet"
+                        | "--report-time"
+                        | "--ensure-time"
+                        | "--shuffle"
+                ) || ["--color=", "--format=", "--test-threads=", "--shuffle-seed=", "-Z"]
+                    .iter()
+                    .any(|p| s.starts_with(p))
+                {
+                    j += 1;
+                } else {
+                    return false;
+                }
+            }
+            let mut i = 0usize;
+            while i < pre_dd.len() {
+                let Some(s) = pre_dd[i].to_str() else { return false };
+                if s.starts_with('+') || matches!(s, "test" | "t" | "nextest" | "run" | "r") {
+                    i += 1;
+                } else if matches!(
+                    s,
+                    "-j" | "--jobs"
+                        | "--build-jobs"
+                        | "--test-threads"
+                        | "-P"
+                        | "--profile"
+                        | "--cargo-profile"
+                        | "--target"
+                        | "--target-dir"
+                        | "--color"
+                        | "--message-format"
+                        | "--config"
+                        | "--config-file"
+                        | "--tool-config-file"
+                        | "-Z"
+                        | "--status-level"
+                        | "--final-status-level"
+                        | "--failure-output"
+                        | "--success-output"
+                        | "--retries"
+                        | "--flaky-result"
+                        | "--max-fail"
+                ) {
+                    i += 2;
+                } else if matches!(
+                    s,
+                    "-r" | "--release"
+                        | "--workspace"
+                        | "--all"
+                        | "--all-targets"
+                        | "--all-features"
+                        | "--locked"
+                        | "--frozen"
+                        | "--offline"
+                        | "--no-fail-fast"
+                        | "--fail-fast"
+                        | "-q"
+                        | "--quiet"
+                        | "--cargo-quiet"
+                        | "-v"
+                        | "-vv"
+                        | "--verbose"
+                        | "--cargo-verbose"
+                        | "--no-capture"
+                        | "--nocapture"
+                        | "--hide-progress-bar"
+                        | "--timings"
+                ) || [
+                    "--jobs=",
+                    "--build-jobs=",
+                    "--test-threads=",
+                    "--profile=",
+                    "--cargo-profile=",
+                    "--target=",
+                    "--target-dir=",
+                    "--color=",
+                    "--message-format=",
+                    "--config=",
+                    "--config-file=",
+                    "--tool-config-file=",
+                    "--status-level=",
+                    "--final-status-level=",
+                    "--failure-output=",
+                    "--success-output=",
+                    "--retries=",
+                    "--flaky-result=",
+                    "--max-fail=",
+                    "--timings=",
+                ]
+                .iter()
+                .any(|p| s.starts_with(p))
+                {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        RunnerKind::Pytest => {
+            if !post_dd.is_empty() {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < pre_dd.len() {
+                let Some(s) = pre_dd[i].to_str() else { return false };
+                if matches!(
+                    s,
+                    "-n" | "--numprocesses"
+                        | "--dist"
+                        | "--tb"
+                        | "--capture"
+                        | "--color"
+                        | "--maxfail"
+                        | "--durations"
+                        | "--durations-min"
+                        | "-W"
+                        | "--pythonwarnings"
+                        | "-o"
+                        | "--override-ini"
+                        | "--basetemp"
+                        | "--import-mode"
+                        | "--junitxml"
+                        | "--junit-xml"
+                        | "--log-cli-level"
+                        | "--log-level"
+                        | "-p"
+                ) {
+                    i += 2;
+                } else if matches!(
+                    s,
+                    "-q" | "-qq"
+                        | "--quiet"
+                        | "-v"
+                        | "-vv"
+                        | "-vvv"
+                        | "--verbose"
+                        | "-s"
+                        | "-x"
+                        | "--exitfirst"
+                        | "--ff"
+                        | "--failed-first"
+                        | "--no-header"
+                        | "--no-summary"
+                        | "--no-cov"
+                        | "--full-trace"
+                        | "--strict-markers"
+                        | "--strict-config"
+                        | "--disable-warnings"
+                        | "--disable-pytest-warnings"
+                ) || (s.starts_with("-r") && !s.starts_with("--"))
+                    || (s.starts_with("-n") && !s.starts_with("--") && s.len() > 2)
+                    || [
+                        "--tb=",
+                        "--capture=",
+                        "--color=",
+                        "--maxfail=",
+                        "--durations=",
+                        "--numprocesses=",
+                        "--dist=",
+                        "--cov",
+                        "--basetemp=",
+                        "--import-mode=",
+                        "--junitxml=",
+                        "--junit-xml=",
+                        "-W",
+                        "--log-",
+                    ]
+                    .iter()
+                    .any(|p| s.starts_with(p))
+                {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        RunnerKind::Unittest => {
+            post_dd.is_empty()
+                && pre_dd.iter().all(|a| {
+                    a.to_str().is_some_and(|s| {
+                        matches!(
+                            s,
+                            "-m" | "unittest"
+                                | "discover"
+                                | "-v"
+                                | "--verbose"
+                                | "-q"
+                                | "--quiet"
+                                | "-f"
+                                | "--failfast"
+                                | "-c"
+                                | "--catch"
+                                | "-b"
+                                | "--buffer"
+                        )
+                    })
+                })
+        }
+        RunnerKind::Vitest | RunnerKind::Jest => {
+            if !post_dd.is_empty() {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < pre_dd.len() {
+                let Some(s) = pre_dd[i].to_str() else { return false };
+                if matches!(
+                    s,
+                    "--reporter"
+                        | "--reporters"
+                        | "--maxWorkers"
+                        | "-w"
+                        | "--pool"
+                        | "--bail"
+                        | "--testTimeout"
+                        | "--hookTimeout"
+                ) {
+                    i += 2;
+                } else if matches!(
+                    s,
+                    "run"
+                        | "--watchAll=false"
+                        | "--no-watch"
+                        | "--watch=false"
+                        | "--ci"
+                        | "--color"
+                        | "--no-color"
+                        | "--runInBand"
+                        | "-i"
+                        | "--silent"
+                        | "--verbose"
+                        | "--passWithNoTests"
+                        | "--detectOpenHandles"
+                        | "--forceExit"
+                        | "--noStackTrace"
+                        | "--coverage"
+                ) || [
+                    "--color=",
+                    "--reporter=",
+                    "--reporters=",
+                    "--maxWorkers=",
+                    "--pool=",
+                    "--bail=",
+                    "--coverage.",
+                    "--coverage=",
+                ]
+                .iter()
+                .any(|p| s.starts_with(p))
+                {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        RunnerKind::GoTest => {
+            if !post_dd.is_empty() || !pre_dd.iter().any(|a| a.to_str() == Some("./...")) {
+                return false;
+            }
+            let mut i = 0usize;
+            while i < pre_dd.len() {
+                let Some(s) = pre_dd[i].to_str() else { return false };
+                if matches!(
+                    s,
+                    "-count"
+                        | "--count"
+                        | "-parallel"
+                        | "--parallel"
+                        | "-p"
+                        | "-timeout"
+                        | "--timeout"
+                        | "-coverprofile"
+                        | "--coverprofile"
+                        | "-covermode"
+                        | "--covermode"
+                        | "-vet"
+                        | "--vet"
+                        | "-shuffle"
+                        | "--shuffle"
+                ) {
+                    i += 2;
+                } else if matches!(
+                    s,
+                    "test" | "./..." | "-v" | "-race" | "-failfast" | "-cover" | "-fullpath"
+                ) || [
+                    "-count=",
+                    "--count=",
+                    "-parallel=",
+                    "--parallel=",
+                    "-p=",
+                    "-timeout=",
+                    "--timeout=",
+                    "-coverprofile=",
+                    "--coverprofile=",
+                    "-covermode=",
+                    "--covermode=",
+                    "-vet=",
+                    "--vet=",
+                    "-shuffle=",
+                    "--shuffle=",
+                ]
+                .iter()
+                .any(|p| s.starts_with(p))
+                {
+                    i += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Runs a typed command as is. `None` has the same meaning as in `try_execute_suite`.
@@ -1005,9 +1365,13 @@ fn run_explicit_distilled_scoped(
             return None;
         }
     }
-    if !out.coalesced {
+    let full = explicit_scope.is_empty()
+        && is_full_suite_invocation(kind, eff_args, &ws.worktree_root, is_at_worktree_root(ws));
+    if !out.coalesced
+        || (out.exit_code == 0 && full)
+        || (out.exit_code != 0 && !out.failed_targets.is_empty())
+    {
         let rtag = runner_tag_for(kind, eff_tool);
-        let full = explicit_scope.is_empty() && !has_narrowing_args(eff_args);
         let derived: Vec<String>;
         let scope_ref: &[String] = if !explicit_scope.is_empty() || full {
             explicit_scope
@@ -1015,7 +1379,8 @@ fn run_explicit_distilled_scoped(
             derived = eff_args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
             &derived
         };
-        persist_run_learnings(ws, &rtag, &out, changed_opt.unwrap_or(&[]), full, scope_ref);
+        let cofail_files = if out.coalesced { &[] } else { changed_opt.unwrap_or(&[]) };
+        persist_run_learnings(ws, &rtag, &out, cofail_files, full, scope_ref);
     }
     Some(out.exit_code)
 }
@@ -1047,27 +1412,33 @@ pub(crate) fn persist_wrapper_run_learnings(
     kind: RunnerKind,
     out: &DistillOutcome,
 ) {
-    if out.coalesced
-        || matches!(
-            kind,
-            RunnerKind::CargoCheck
-                | RunnerKind::PythonCheck
-                | RunnerKind::JsCheck
-                | RunnerKind::GoCheck
-                | RunnerKind::Generic
-        )
-    {
+    if matches!(
+        kind,
+        RunnerKind::CargoCheck
+            | RunnerKind::PythonCheck
+            | RunnerKind::JsCheck
+            | RunnerKind::GoCheck
+            | RunnerKind::Generic
+    ) {
         return;
     }
     let Some(ws) = WorkspaceIdentity::resolve(None) else { return };
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(tool_name, args);
+    let full =
+        is_full_suite_invocation(kind, eff_args, &ws.worktree_root, is_at_worktree_root(&ws));
+    if out.coalesced
+        && !(out.exit_code == 0 && full)
+        && !(out.exit_code != 0 && !out.failed_targets.is_empty())
+    {
+        return;
+    }
     let rtag = runner_tag_for(kind, eff_tool);
-    let changed =
-        match (ws.is_git && out.exit_code != 0).then(|| current_git_changes(&ws.worktree_root)) {
-            Some(GitChanges::Changed(c)) => c,
-            _ => Vec::new(),
-        };
-    let full = !has_narrowing_args(eff_args);
+    let changed = match (!out.coalesced && ws.is_git && out.exit_code != 0)
+        .then(|| current_git_changes(&ws.worktree_root))
+    {
+        Some(GitChanges::Changed(c)) => c,
+        _ => Vec::new(),
+    };
     let derived: Vec<String>;
     let scope_ref: &[String] = if full {
         &[]
@@ -2809,10 +3180,19 @@ impl Json {
     }
 }
 
-const SKIP_DIRS: &[&[u8]] = &[b"node_modules", b"venv", b"__pycache__", b"vendor"];
+const SKIP_DIRS: &[&[u8]] = &[
+    b"node_modules",
+    b"venv",
+    b"__pycache__",
+    b"vendor",
+    b"_runtime",
+    b"htmlcov",
+    b"test-results",
+    b"playwright-report",
+];
 
 /// Build output by convention, but also ordinary source folder names (`src/build/`).
-const OUTPUT_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage"];
+const OUTPUT_DIRS: &[&[u8]] = &[b"target", b"dist", b"build", b"coverage", b"out"];
 
 const WALKED_DOTFILES: &[&[u8]] = &[b".clippy.toml", b".ruff.toml", b".ty.toml", b".sqruff"];
 
@@ -2825,14 +3205,26 @@ fn is_dir_named(name: &[u8], names: &[&[u8]]) -> bool {
     }
 }
 
+#[inline]
+fn looks_like_tagged_build_or_venv_dir(name: &[u8]) -> bool {
+    name.starts_with(b"target")
+        || name.starts_with(b"build")
+        || name.starts_with(b"cmake-build")
+        || name.starts_with(b"venv")
+        || name.ends_with(b"venv")
+}
+
 /// Whether an `OUTPUT_DIRS` folder really holds output: it sits at the root or next to a package
 /// manifest, or its tool tagged it.
-fn is_output_dir(parent: &Path, name: &OsStr, at_root: bool) -> bool {
-    at_root
+fn is_output_dir(parent: &Path, name: &OsStr, nb: &[u8], at_root: bool) -> bool {
+    (at_root && is_dir_named(nb, OUTPUT_DIRS) && nb != b"out")
         || parent.join(name).join("CACHEDIR.TAG").is_file()
-        || ["Cargo.toml", "package.json", "pyproject.toml", "setup.py"]
-            .iter()
-            .any(|m| parent.join(m).is_file())
+        || parent.join(name).join("pyvenv.cfg").is_file()
+        || (is_dir_named(nb, OUTPUT_DIRS)
+            && nb != b"out"
+            && ["Cargo.toml", "package.json", "pyproject.toml", "setup.py"]
+                .iter()
+                .any(|m| parent.join(m).is_file()))
 }
 
 /// Zero-extra-`stat` source & config tree walker: filters filenames BEFORE `ent.metadata()` (`fstatat`)
@@ -2857,9 +3249,9 @@ pub(crate) fn walk_source_files_with_meta(root: &Path) -> Vec<(String, fs::Metad
                 || WALKED_DOTFILES.contains(&nb) || fname.to_str().is_some_and(is_js_tool_config);
             if (nb.starts_with(b".") && !is_root_cargo_dir && !is_walked_dotfile())
                 || is_dir_named(nb, SKIP_DIRS)
-                || (is_dir_named(nb, OUTPUT_DIRS)
-                    && is_output_dir(&dir, &fname, rel_prefix.is_empty()))
-                || (in_cargo_home && nb != b"config.toml")
+                || ((is_dir_named(nb, OUTPUT_DIRS) || looks_like_tagged_build_or_venv_dir(nb))
+                    && is_output_dir(&dir, &fname, nb, rel_prefix.is_empty()))
+                || (in_cargo_home && nb != b"config.toml" && nb != b"config")
             {
                 continue;
             }
