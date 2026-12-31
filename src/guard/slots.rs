@@ -79,8 +79,17 @@ fn unslotted(active_peers: usize) -> SlotAcquire {
     SlotAcquire::Granted(ConcurrencySlotLease { _file: None, active_peers, nested_bypass: false })
 }
 
+fn current_slot_session_tag() -> String {
+    match cache_v1_dir_ref() {
+        Some(p) => format!("{:016x}", crate::auth::fast_hash64(p.as_os_str().as_encoded_bytes())),
+        None => "1".to_string(),
+    }
+}
+
 pub(crate) fn acquire_execution_slot() -> SlotAcquire {
-    if env::var_os(SLOT_HELD_ENV).is_some_and(|v| v == "1") {
+    let cur_tag = current_slot_session_tag();
+    let same_cache = env::var("ZTEST_OUTER_CACHE_TAG").map_or(true, |t| t == cur_tag);
+    if same_cache && env::var_os(SLOT_HELD_ENV).is_some_and(|v| v == "1") {
         return SlotAcquire::Granted(ConcurrencySlotLease {
             _file: None,
             active_peers: 1,
@@ -158,6 +167,7 @@ pub(crate) fn acquire_execution_slot() -> SlotAcquire {
 impl ConcurrencySlotLease {
     pub(crate) fn apply_to_command(&self, cmd: &mut Command) {
         cmd.env(SLOT_HELD_ENV, "1");
+        cmd.env("ZTEST_OUTER_CACHE_TAG", current_slot_session_tag());
         if self.nested_bypass {
             return;
         }

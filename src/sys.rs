@@ -332,6 +332,28 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
             .any(|p| name.starts_with(p.as_bytes()))
         }
     }
+    #[cfg(target_os = "netbsd")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = path;
+        unsafe {
+            let mut sfs: libc::statvfs = std::mem::zeroed();
+            if libc::fstatvfs(file.as_raw_fd(), &mut sfs) != 0 {
+                return false;
+            }
+            let raw: &[u8] = core::slice::from_raw_parts(
+                sfs.f_fstypename.as_ptr().cast::<u8>(),
+                sfs.f_fstypename.len(),
+            );
+            let name = &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())];
+            ![
+                "nfs", "smbfs", "cifs", "afp", "puffs", "fuse", "webdav", "virtiofs", "vboxsf",
+                "lustre", "gpfs",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p.as_bytes()))
+        }
+    }
     #[cfg(windows)]
     {
         let _ = file;
@@ -344,6 +366,7 @@ pub(crate) fn is_local_mmap_safe_fs(file: &File, path: &Path) -> bool {
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
+        target_os = "netbsd",
         target_os = "dragonfly",
         windows
     )))]

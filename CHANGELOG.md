@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.5 (2026-12-31)
+
+- **Multi-branch project hub telemetry attribution, NetBSD mmap parity, and overflow stats invariants:** Repositories organized under an enclosing project hub such as `<Project>/dev`, `<Project>/main`, or `<Project>/integration` (and their linked worktrees) now attribute to `<Project>` rather than `dev` or non-`origin` backup remotes; NetBSD local filesystems use `fstatvfs` for lock-free mmap telemetry parity with Linux, macOS, Windows, FreeBSD, and OpenBSD; overflow project entries in `ztest --stats` preserve exact automatic-shim versus explicit-run totals; and Fish shell completions include `-h`/`--help` and `-V`/`--version`.
+- **Self-hosting isolated-cache shim immunity and `ETXTBSY` exec resilience:** `ZTEST_SLOT_HELD` and nested wrapper reentry detection now scope to the active cache root so isolated `ZTEST_CACHE_DIR` test harnesses behave identically even when invoked inside an outer shimmed `cargo-nextest` or `pytest` session, and Unix child spawn/exec paths automatically retry transient `ETXTBSY` (`ExecutableFileBusy`) races.
+
 ## 0.1.4 (2026-12-31)
 
 - **200x lower wrapper CPU on large repositories and desktop-friendly runner thread caps:** Sub-20ms standalone linters (`ruff`, `ty`, `oxlint`, `biome`, `flake8`) and mutating `--fix` / `--write` runs skip worktree singleflight stamping; uncontested singleflight runs skip post-run tree re-walks and disk writes unless a concurrent follower is actively waiting; worktree stamping skips hidden dot-caches and nested Cargo workspace `target` directories with an 8,192-file ceiling; shim backup lookup probes slots 0 and 1 directly before scanning directories; warm `ztest check` caches `rustc -vV` stamps across runs without spawning subprocesses; and workstation concurrency slots reserve 25% of logical threads for desktop responsiveness while capping uncontested runs to physical core counts.

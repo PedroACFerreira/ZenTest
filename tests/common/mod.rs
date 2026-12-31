@@ -67,6 +67,9 @@ impl TestScratchDir {
         c.env_remove("ZTEST_RAW");
         c.env_remove("ZTEST_BYPASS");
         c.env_remove("ZTEST_SEEN_BINS");
+        c.env_remove("ZTEST_OUTER_CACHE_TAG");
+        c.env_remove("ZTEST_SLOT_HELD");
+        c.env_remove("ZTEST_SLOT_INJECTED");
         c.env_remove("ZTEST_NO_SINGLEFLIGHT");
         c.env("ZTEST_CONFIG_DIR", self.root.join("ztest-config"));
         c.env_remove("CI");
@@ -93,12 +96,15 @@ pub fn write_executable(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).expect("create parent dir");
     }
-    fs::write(path, content).expect("write script");
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let stage = path.with_extension(format!("tmp-exe-{}-{seq}", std::process::id()));
+    fs::write(&stage, content).expect("write script");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).expect("chmod +x");
     }
+    fs::rename(&stage, path).expect("atomic rename executable");
 }
 
 pub fn prepend_path(bin_dir: &Path) -> String {

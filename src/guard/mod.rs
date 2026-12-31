@@ -93,7 +93,14 @@ pub(crate) fn direct_exec_tool(bin: &Path, args: &[OsString], seen_bins: &std::f
         unsafe {
             let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         }
-        let err = cmd.exec();
+        let mut err = cmd.exec();
+        for wait_ms in [2u64, 4, 8, 16, 25, 40] {
+            if err.kind() != io::ErrorKind::ExecutableFileBusy {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(wait_ms));
+            err = cmd.exec();
+        }
         let _ = writeln!(io::stderr(), "ztest: exec `{}` failed: {err}", bin.display());
         std::process::exit(127);
     }
@@ -175,7 +182,29 @@ where
     slot_lease.apply_to_command(&mut cmd);
     orphan::configure_isolated_process_group(&mut cmd);
 
-    let mut child = cmd.spawn()?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(mut e) => {
+            let mut spawned = None;
+            for wait_ms in [2u64, 4, 8, 16, 25, 40] {
+                if e.kind() != io::ErrorKind::ExecutableFileBusy {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                match cmd.spawn() {
+                    Ok(c) => {
+                        spawned = Some(c);
+                        break;
+                    }
+                    Err(ne) => e = ne,
+                }
+            }
+            match spawned {
+                Some(c) => c,
+                None => return Err(e),
+            }
+        }
+    };
     let child_pid = child.id();
     let tree_guard = orphan::ChildTreeGuard::attach(&child);
     orphan::register_active_child(child_pid);

@@ -714,11 +714,16 @@ fn round1_wrapper_singleflight_quick_failed_and_check_soundness() {
     fs::create_dir_all(&dir_b).unwrap();
     fs::create_dir_all(&dir_sys).unwrap();
 
-    // Copy ztest to two distinct inodes (simulating two different installations / Windows copied shims)
+    // Copy ztest to two distinct inodes via atomic stage+rename so multi-threaded `cargo test`
+    // siblings calling `fork()` never inherit a writable FD on the target path (`ETXTBSY`)!
     let zcopy_a = dir_a.join("ztest-copy-a");
     let zcopy_b = dir_b.join("pytest");
-    fs::copy(&zbin, &zcopy_a).unwrap();
-    fs::copy(&zbin, &zcopy_b).unwrap();
+    let zstage_a = dir_a.join(".ztest-copy-a.stage");
+    let zstage_b = dir_b.join(".pytest.stage");
+    fs::copy(&zbin, &zstage_a).unwrap();
+    fs::copy(&zbin, &zstage_b).unwrap();
+    fs::rename(&zstage_a, &zcopy_a).unwrap();
+    fs::rename(&zstage_b, &zcopy_b).unwrap();
 
     // User had a custom `pytest` in `dir_a` backed up by `--shims`, while `dir_sys` has an older system `pytest`
     write_executable(
@@ -738,13 +743,20 @@ fn round1_wrapper_singleflight_quick_failed_and_check_soundness() {
         dir_sys.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let ver_out = std::process::Command::new(dir_a.join("pytest"))
+    let mut ver_cmd = std::process::Command::new(dir_a.join("pytest"));
+    ver_cmd
         .arg("--version")
         .env("PATH", &path_ab)
         .env("ZTEST_CACHE_DIR", &scratch.cache_dir)
-        .env_remove("ZTEST_SEEN_BINS")
-        .output()
-        .unwrap();
+        .env_remove("ZTEST_SEEN_BINS");
+    let ver_out = loop {
+        match ver_cmd.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => break other.unwrap(),
+        }
+    };
     assert!(ver_out.status.success(), "copied ztest shims must not loop: {:?}", ver_out);
     assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "USER_PYTEST_9");
 

@@ -64,6 +64,13 @@ fn win_strip_exe_for_shim_stem(name: &OsStr) -> Option<OsString> {
     (!stem.is_empty() && ext.eq_ignore_ascii_case(".exe")).then(|| OsString::from(stem))
 }
 
+fn current_cache_session_tag() -> String {
+    match cache_v1_dir_ref() {
+        Some(p) => format!("{:016x}", crate::auth::fast_hash64(p.as_os_str().as_encoded_bytes())),
+        None => "none".to_string(),
+    }
+}
+
 pub(crate) fn resolve_real_tool_os(tool_name: &OsStr) -> Result<ResolvedTool, String> {
     let (prior_hops, seen) = parse_seen_bins(env::var_os(SEEN_BINS_ENV).as_deref());
     if prior_hops >= MAX_WRAPPER_HOPS {
@@ -72,11 +79,18 @@ pub(crate) fn resolve_real_tool_os(tool_name: &OsStr) -> Result<ResolvedTool, St
             tool_name.to_string_lossy()
         ));
     }
+    let same_cache_session =
+        env::var("ZTEST_OUTER_CACHE_TAG").map_or(true, |t| t == current_cache_session_tag());
     let resolved = |path: PathBuf, meta: fs::Metadata| {
         let mut chain = seen.clone();
         chain.push(std::path::absolute(&path).unwrap_or_else(|_| path.clone()));
         let next_seen = encode_seen_bins(prior_hops + 1, &chain);
-        ResolvedTool { path, meta, next_seen, nested_reentry: prior_hops >= 1 }
+        ResolvedTool {
+            path,
+            meta,
+            next_seen,
+            nested_reentry: prior_hops >= 1 && same_cache_session,
+        }
     };
 
     let req_path = Path::new(tool_name);
@@ -565,8 +579,10 @@ pub(crate) fn apply_child_wrapper_env(cmd: &mut std::process::Command, next_seen
     }
     if next_seen.is_empty() {
         cmd.env_remove(SEEN_BINS_ENV);
+        cmd.env_remove("ZTEST_OUTER_CACHE_TAG");
     } else {
         cmd.env(SEEN_BINS_ENV, next_seen);
+        cmd.env("ZTEST_OUTER_CACHE_TAG", current_cache_session_tag());
     }
 }
 

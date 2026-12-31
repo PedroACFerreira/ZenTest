@@ -437,7 +437,7 @@ fn spawn_detached_update(exe: &Path, cwd: &Path) -> io::Result<()> {
                 unsafe { SetHandleInformation(h, 1, 1) };
             }
         }
-        return res;
+        res
     }
     #[cfg(not(windows))]
     cmd.spawn().map(drop)

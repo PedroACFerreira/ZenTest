@@ -873,6 +873,8 @@ pub(crate) fn print_completions(shell: &str) -> i32 {
             for sub in COMP_SUBS {
                 let _ = writeln!(stdout, "complete -c ztest -f -a '{sub}'");
             }
+            let _ = writeln!(stdout, "complete -c ztest -f -s h -l help");
+            let _ = writeln!(stdout, "complete -c ztest -f -s V -l version");
             0
         }
         other => {
@@ -1067,5 +1069,36 @@ mod tests {
         assert!(is_critical_failure_signal("WARNING: DATA RACE"));
         assert!(is_critical_failure_signal("● auth › rejects expired token"));
         assert!(!is_critical_failure_signal("● Console"));
+        assert!(is_critical_failure_signal(
+            "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad"
+        ));
+
+        // Project hub `<HubName>/dev` + `<HubName>/worktrees/feat-a` (with non-origin backup remote)
+        // must both attribute to `HubName` rather than `dev` or `grokdocker`!
+        let hub_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("hub-test-{}", std::process::id()))
+            .join("CanvasHub");
+        let dev_dir = hub_root.join("dev");
+        let git_dir = dev_dir.join(".git");
+        let wt_git_dir = git_dir.join("worktrees").join("feat-a");
+        let wt_dir = hub_root.join("worktrees").join("feat-a");
+        let _ = fs::create_dir_all(&wt_git_dir);
+        let _ = fs::create_dir_all(&wt_dir);
+        let _ = fs::write(git_dir.join("HEAD"), "ref: refs/heads/dev\n");
+        let _ = fs::write(wt_git_dir.join("HEAD"), "ref: refs/heads/feat-a\n");
+        let _ = fs::write(
+            git_dir.join("config"),
+            "[remote \"windows-source\"]\n\turl = /mnt/backup/CanvasOld\n",
+        );
+        let _ = fs::write(dev_dir.join("package.json"), "{\"name\":\"grokdocker\"}\n");
+        let _ = fs::write(wt_git_dir.join("commondir"), "../..\n");
+        let _ = fs::write(wt_dir.join(".git"), format!("gitdir: {}\n", wt_git_dir.display()));
+
+        let id_dev = crate::cache::resolve_project_identity_from(&dev_dir);
+        let id_wt = crate::cache::resolve_project_identity_from(&wt_dir);
+        let _ = fs::remove_dir_all(hub_root.parent().unwrap());
+        assert_eq!(id_dev.as_ref().map(|(_, n)| n.as_str()), Some("CanvasHub"));
+        assert_eq!(id_dev, id_wt);
     }
 }

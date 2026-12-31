@@ -148,14 +148,35 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         .unwrap_or("root");
 
     let in_scratch = is_ephemeral_scratch_path(&root);
+    // 1. Canonical `[remote "origin"]` wins for scratch clones and generic branch/checkout folders.
     if (in_scratch || is_generic_checkout_dirname(raw_name))
         && let Some((_, ref common_dir)) = git_dirs
-        && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir)
+        && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir, false)
     {
         return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
     }
 
     if is_generic_checkout_dirname(raw_name) {
+        // 2. Outside scratch, a multi-branch project hub like `<Project>/dev` or `<Project>/main`
+        //    (e.g. `.../Canvas/dev` + `.../Canvas/worktrees/*`) gets its enclosing hub folder name!
+        if !in_scratch
+            && let Some(parent_name) = root
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && !is_generic_parent_dirname(s))
+        {
+            let hash = fast_hash64(root.as_os_str().as_encoded_bytes()).max(2);
+            return Some((hash, truncate_utf8(parent_name, 31)));
+        }
+        // 3. Inside scratch (or if parent is generic like `/repos/main`), try any non-origin git remote,
+        //    then package manifest name, then parent folder name.
+        if in_scratch
+            && let Some((_, ref common_dir)) = git_dirs
+            && let Some((origin_hash, origin_name)) = resolve_git_origin_identity(common_dir, true)
+        {
+            return Some((origin_hash.max(2), truncate_utf8(&origin_name, 31)));
+        }
         if let Some(pkg_name) =
             resolve_manifest_project_name(&root).filter(|n| !is_generic_checkout_dirname(n))
         {
@@ -212,6 +233,16 @@ fn is_generic_checkout_dirname(name: &str) -> bool {
             | "clone"
             | "main"
             | "master"
+            | "dev"
+            | "develop"
+            | "integration"
+            | "staging"
+            | "prod"
+            | "production"
+            | "trunk"
+            | "default"
+            | "primary"
+            | "tree"
             | "head"
             | "src"
             | "app"
@@ -226,11 +257,27 @@ fn is_generic_parent_dirname(name: &str) -> bool {
     is_generic_checkout_dirname(name)
         || matches!(
             name.to_ascii_lowercase().as_str(),
-            "tmp" | "temp" | "scratch" | "worktrees" | "repos" | "clones" | "cache" | "runs"
+            "tmp"
+                | "temp"
+                | "scratch"
+                | "worktrees"
+                | "repos"
+                | "clones"
+                | "cache"
+                | "runs"
+                | "desktop"
+                | "documents"
+                | "downloads"
+                | "home"
+                | "users"
+                | "projects"
+                | "personal_projects"
+                | "random"
+                | "_parked"
         )
 }
 
-fn resolve_git_origin_identity(common_dir: &Path) -> Option<(u64, String)> {
+fn resolve_git_origin_identity(common_dir: &Path, allow_any_remote: bool) -> Option<(u64, String)> {
     let cfg = fs::read_to_string(common_dir.join("config")).ok()?;
     let mut in_origin = false;
     let mut in_any_remote = false;
@@ -240,7 +287,7 @@ fn resolve_git_origin_identity(common_dir: &Path) -> Option<(u64, String)> {
         let line = raw_line.trim();
         if line.starts_with('[') && line.ends_with(']') {
             in_origin = line == "[remote \"origin\"]";
-            in_any_remote = line.starts_with("[remote \"");
+            in_any_remote = allow_any_remote && line.starts_with("[remote \"");
             continue;
         }
         if (in_origin || in_any_remote)

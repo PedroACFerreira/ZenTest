@@ -736,6 +736,9 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
             };
             let avg_overhead_us =
                 c[IDX_WRAPPER_OVERHEAD_US].checked_div(c[IDX_RUNS_TOTAL]).unwrap_or(0);
+            let sum_proj_shim: u64 = s.projects.iter().map(|p| p.shim_runs).sum();
+            let overflow_shim = s.shim_runs.saturating_sub(sum_proj_shim).min(s.overflow_runs);
+            let overflow_exp = s.overflow_runs.saturating_sub(overflow_shim);
             let mut out = String::with_capacity(1024);
             if json {
                 let mut pct_s = String::with_capacity(8);
@@ -776,8 +779,7 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                     }
                     let _ = write!(
                         by_proj_json,
-                        "{{\"project\":\"other\",\"runs\":{},\"explicit_runs\":{},\"shim_runs\":0,\"saved_bytes\":{},\"est_tokens_saved\":{}}}",
-                        s.overflow_runs,
+                        "{{\"project\":\"other\",\"runs\":{},\"explicit_runs\":{overflow_exp},\"shim_runs\":{overflow_shim},\"saved_bytes\":{},\"est_tokens_saved\":{}}}",
                         s.overflow_runs,
                         s.overflow_saved,
                         s.overflow_saved / 4
@@ -880,7 +882,12 @@ pub(crate) fn run_stats_cli(cmd: StatsCmd) -> i32 {
                         if !s.projects.is_empty() {
                             out.push_str(", ");
                         }
-                        let _ = write!(out, "other {}", s.overflow_runs);
+                        let _ = write!(
+                            out,
+                            "other {} ({overflow_shim} auto / {overflow_exp} explicit, ~{} tok)",
+                            s.overflow_runs,
+                            crate::distill::format_thousands(s.overflow_saved / 4)
+                        );
                     }
                     out.push('\n');
                 }
