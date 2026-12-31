@@ -912,7 +912,8 @@ fn enforce_runs_ring_budget_inner(
         let nb = fname.as_encoded_bytes();
         let is_log = nb.ends_with(b".log");
         let is_tmp = crate::sys::contains_subslice(nb, b".tmp.");
-        if !is_log && !is_tmp {
+        let is_worktree_ptr = nb.starts_with(b"latest.");
+        if !is_log && !is_tmp && !is_worktree_ptr {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&p) else { continue };
@@ -920,6 +921,13 @@ fn enforce_runs_ring_budget_inner(
             continue;
         }
         let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if is_worktree_ptr {
+            if mtime < ttl_cutoff && fs::remove_file(&p).is_ok() {
+                removed += 1;
+                reclaimed += meta.len();
+            }
+            continue;
+        }
         if is_tmp {
             if now.duration_since(mtime).unwrap_or_default() > Duration::from_secs(300)
                 && let Ok(tf) = open_private_rw(&p, false)
@@ -1317,12 +1325,9 @@ impl StreamDistillEngine {
                     if p == 1 { "" } else { "s" }
                 );
             } else if let Some(ref fixed) = self.acc.fixed_note {
-                let _ = writeln!(
-                    out,
-                    "PASS {label}: all checks passed ({fixed}) in {secs_str}s{warn_note}"
-                );
+                let _ = writeln!(out, "PASS {label} ({fixed}) in {secs_str}s{warn_note}");
             } else {
-                let _ = writeln!(out, "PASS {label}: all checks passed in {secs_str}s{warn_note}");
+                let _ = writeln!(out, "PASS {label} ({secs_str}s){warn_note}");
             }
             return out;
         }

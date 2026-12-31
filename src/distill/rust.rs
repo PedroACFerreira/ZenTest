@@ -489,7 +489,12 @@ impl RustParser {
                 acc.push_diag(line);
                 return;
             }
-            if trimmed.starts_with("error: test failed, to rerun pass ") && acc.has_diag() {
+            if (trimmed.starts_with("error: test failed, to rerun pass ")
+                || (trimmed.starts_with("error: command `")
+                    && trimmed.contains("--message-format=json-render-diagnostics"))
+                || trimmed.trim_ascii_end() == "error: build failed")
+                && acc.has_diag()
+            {
                 acc.folded_lines += 1;
                 return;
             }
@@ -503,6 +508,15 @@ impl RustParser {
             acc.flush_stack();
             self.state = State::CompilerError;
             acc.push_diag(line);
+            return;
+        }
+        if matches!(b0, b'F' | b'S')
+            && matches!(self.state, State::CompilerError | State::Normal)
+            && (trimmed.starts_with("For more information about this error, try ")
+                || trimmed.starts_with("Some errors have detailed explanations: "))
+            && acc.has_diag()
+        {
+            acc.folded_lines += 1;
             return;
         }
         if b0 == b'e'
@@ -532,7 +546,14 @@ impl RustParser {
         }
 
         match self.state {
-            State::CompilerError | State::CustomBuildFailure | State::LibtestFailures => {
+            State::CompilerError => {
+                if is_foldable_rustc_error_gutter(trimmed) {
+                    acc.folded_lines += 1;
+                } else {
+                    acc.push_diag_with_stack_filter(line, self.kind);
+                }
+            }
+            State::CustomBuildFailure | State::LibtestFailures => {
                 acc.push_diag_with_stack_filter(line, self.kind);
             }
             State::NextestFailure => {
@@ -907,6 +928,22 @@ fn is_rustc_snippet_continuation(line: &str) -> bool {
     line.is_empty()
         || line.starts_with(' ')
         || is_unambiguous_rustc_gutter_nonempty(line.trim_ascii_start())
+}
+
+/// Folds zero-information gutter lines inside `rustc` error blocks:
+/// bare `|` spacers and unlabeled `+`/`~` suggestion underline rows (e.g. `| ++++++++++`),
+/// while preserving all `^` error carets, labels, source lines, `note:`, and `help:` lines.
+#[inline]
+fn is_foldable_rustc_error_gutter(trimmed: &str) -> bool {
+    let t = trimmed.trim_ascii_end();
+    if t == "|" {
+        return true;
+    }
+    if let Some(after_pipe) = t.strip_prefix('|') {
+        let inner = after_pipe.trim_ascii();
+        return !inner.is_empty() && inner.bytes().all(|b| matches!(b, b' ' | b'\t' | b'+' | b'~'));
+    }
+    false
 }
 
 fn parse_libtest_counts(rest: &str) -> (usize, usize, usize) {

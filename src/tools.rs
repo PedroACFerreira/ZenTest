@@ -352,7 +352,7 @@ fn audit_log_bytes(
             if is_explicit_test_failure_line(t) {
                 saw_explicit_test_fail = true;
             }
-            if is_critical_failure_signal(t) {
+            if is_critical_failure_signal(t, kind) {
                 critical_lines.push(t.to_string());
             }
         }
@@ -389,6 +389,7 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         || has("short test summary info")
         || has("=== warnings summary ===")
         || has("docs.pytest.org")
+        || head.lines().chain(tail_str.lines()).any(|l| is_pytest_quiet_progress_line(l.trim()))
     {
         RunnerKind::Pytest
     } else if has("=== RUN ") || has("--- FAIL:") || has("ok  \t") || has("FAIL\t") {
@@ -403,10 +404,19 @@ fn infer_runner_from_raw(raw: &[u8]) -> RunnerKind {
         || head.starts_with("(fail) ")
     {
         RunnerKind::Vitest
-    } else if has("PASS [") || has("FAIL [") || has("Summary [") {
+    } else if has("PASS [")
+        || has("FAIL [")
+        || has("Summary [")
+        || has("--message-format=json-render-diagnostics")
+    {
         RunnerKind::CargoNextest
-    } else if ["running ", "error[E", "Compiling ", "test result: "].iter().any(|k| has(k)) {
+    } else if ["running ", "error[E", "Compiling ", "test result: ", "error: could not compile "]
+        .iter()
+        .any(|k| has(k))
+    {
         RunnerKind::CargoTest
+    } else if has("Checking ") && (has("Finished ") || has("warning:")) {
+        RunnerKind::CargoCheck
     } else if [
         ": warning eslint(",
         ": warning typescript(",
@@ -453,7 +463,7 @@ fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
         if !(t.contains(": warning ") || t.contains(": warning:")) || t.contains(": error") {
             all_lines_are_checker_warnings = false;
         }
-        if is_critical_failure_signal(t)
+        if is_critical_failure_signal(t, RunnerKind::Generic)
             || is_explicit_test_failure_line(t)
             || t.starts_with("test result: FAILED.")
             || t.starts_with("FAIL\t")
@@ -497,8 +507,33 @@ fn infer_exit_code_from_raw(raw: &[u8]) -> i32 {
             || t == "Found 0 errors."
             || t == "Found 0 warnings and 0 errors"
             || t.starts_with("Finished ")
+            || is_pytest_quiet_pass_done_line(t)
     });
     if saw_passing_banner { 0 } else { 1 }
+}
+
+fn is_pytest_quiet_progress_line(t: &str) -> bool {
+    let Some(lb) = t.rfind('[') else { return false };
+    let pct = &t[lb..];
+    if !pct.ends_with("%]") || pct.len() < 4 {
+        return false;
+    }
+    let inner = pct[1..pct.len() - 2].trim();
+    if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let before = t[..lb].trim_end();
+    let dots = before
+        .rsplit_once(' ')
+        .filter(|(lhs, _)| lhs.ends_with(".py") || lhs.contains('/'))
+        .map_or(before, |(_, d)| d);
+    !dots.is_empty() && dots.bytes().all(|b| matches!(b, b'.' | b's' | b'x' | b'X' | b'F' | b'E'))
+}
+
+fn is_pytest_quiet_pass_done_line(t: &str) -> bool {
+    t.ends_with("[100%]")
+        && is_pytest_quiet_progress_line(t)
+        && !t[..t.len() - 6].contains(['F', 'E'])
 }
 
 fn is_explicit_test_failure_line(t: &str) -> bool {
@@ -510,9 +545,48 @@ fn is_explicit_test_failure_line(t: &str) -> bool {
         || t.starts_with("(fail) ")
 }
 
-fn has_colon_line_loc(t: &str) -> bool {
-    let Some((_before, after)) = t.split_once(':') else { return false };
-    after.as_bytes().first().is_some_and(u8::is_ascii_digit)
+/// Matches `<path>:<line>[:<col>]: error...` or `<path>:<line>[:<col>] - error: ...` (`pyright`),
+/// rejecting timestamped log prefixes like Kubernetes `klog` (`E1231 03:14:23.921917 ... error: ...`).
+fn is_file_line_error_diagnostic(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    // Handle Windows drive letter (`C:\path\file.ts:12:4: error...`)
+    let search_from = if bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        3
+    } else {
+        0
+    };
+    let Some(rel_colon) = t[search_from..].find(':') else {
+        return false;
+    };
+    let colon = search_from + rel_colon;
+    let file_part = &t[..colon];
+    if file_part.is_empty()
+        || file_part.contains(' ')
+        || file_part.contains('\t')
+        || !(file_part.contains('.') || file_part.contains('/') || file_part.contains('\\'))
+    {
+        return false;
+    }
+    let after_file = &t[colon + 1..];
+    let line_digits = after_file.bytes().take_while(u8::is_ascii_digit).count();
+    if line_digits == 0 {
+        return false;
+    }
+    let mut rest = &after_file[line_digits..];
+    if let Some(after_col_colon) = rest.strip_prefix(':') {
+        let col_digits = after_col_colon.bytes().take_while(u8::is_ascii_digit).count();
+        if col_digits > 0 {
+            rest = &after_col_colon[col_digits..];
+        }
+    }
+    rest.starts_with(": error ")
+        || rest.starts_with(": error:")
+        || rest.starts_with(": error[")
+        || rest.starts_with(" - error: ")
 }
 
 fn is_folded_cargo_wrapper_error(t: &str) -> bool {
@@ -576,7 +650,7 @@ fn is_python_exception_headline(t: &str) -> bool {
     PY_EXCS.iter().any(|p| t.starts_with(p))
 }
 
-fn is_critical_failure_signal(t: &str) -> bool {
+fn is_critical_failure_signal(t: &str, kind: RunnerKind) -> bool {
     !t.is_empty()
         && t.len() <= 8_192
         && ((t.starts_with("error[") && t.contains("]:"))
@@ -594,15 +668,12 @@ fn is_critical_failure_signal(t: &str) -> bool {
             || t.starts_with("WARNING: DATA RACE")
             || (t.starts_with("● ") && t != "● Console")
             || is_python_exception_headline(t)
-            || is_ruff_or_flake8_headline(t)
+            || (matches!(kind, RunnerKind::PythonCheck | RunnerKind::Generic)
+                && is_ruff_or_flake8_headline(t))
             || t.starts_with("× ")
             || t.starts_with("✖ ")
             || t.contains("error TS")
-            || (has_colon_line_loc(t)
-                && (t.contains(": error ")
-                    || t.contains(": error:")
-                    || t.contains(": error[")
-                    || t.contains(" - error: ")))
+            || is_file_line_error_diagnostic(t)
             || t.starts_with("(fail) "))
 }
 
@@ -1201,27 +1272,79 @@ mod tests {
         ));
         assert!(!has_machine_or_interactive_flag("jest", &os_vec(&["-w", "4"])));
         assert!(has_machine_or_interactive_flag("vitest", &os_vec(&["-w"])));
-        assert!(is_critical_failure_signal("FAILED tests/test_syntax.py - SyntaxError"));
-        assert!(is_critical_failure_signal("ERROR tests/test_setup.py::test_db - RuntimeError"));
-        assert!(is_critical_failure_signal("WARNING: DATA RACE"));
-        assert!(is_critical_failure_signal("● auth › rejects expired token"));
-        assert!(!is_critical_failure_signal("● Console"));
+        assert_eq!(
+            crate::cli::detect_runner("env", &os_vec(&["CGO_ENABLED=0", "go", "test", "./..."])),
+            RunnerKind::GoTest
+        );
+        assert_eq!(
+            crate::cli::detect_runner("env", &os_vec(&["FOO=1", "uv", "run", "pytest", "-q"])),
+            RunnerKind::Pytest
+        );
+        assert_eq!(
+            crate::cli::detect_runner("uvx", &os_vec(&["--from", "ruff", "ruff", "check", "."])),
+            RunnerKind::PythonCheck
+        );
+        assert_eq!(
+            crate::cli::detect_runner("uv", &os_vec(&["tool", "run", "ty", "check"])),
+            RunnerKind::PythonCheck
+        );
         assert!(is_critical_failure_signal(
-            "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad"
+            "FAILED tests/test_syntax.py - SyntaxError",
+            RunnerKind::Pytest
         ));
-        assert!(is_critical_failure_signal("error: lifetime may not live long enough"));
-        assert!(is_critical_failure_signal("F821 Undefined name `foo`"));
-        assert!(is_critical_failure_signal("I001 [*] Import block is un-sorted or un-formatted"));
-        assert!(is_critical_failure_signal("pkg/mod.py:42:9: F821 Undefined name `foo`"));
         assert!(is_critical_failure_signal(
-            "error[unresolved-reference]: Name `foo` used when not defined"
+            "ERROR tests/test_setup.py::test_db - RuntimeError",
+            RunnerKind::Pytest
         ));
-        assert!(is_critical_failure_signal("TypeError: expected str, got int"));
-        assert!(is_critical_failure_signal("src/app.py:12:4 - error: Cannot assign str to int"));
+        assert!(is_critical_failure_signal("WARNING: DATA RACE", RunnerKind::GoTest));
+        assert!(is_critical_failure_signal("● auth › rejects expired token", RunnerKind::Vitest));
+        assert!(!is_critical_failure_signal("● Console", RunnerKind::Vitest));
+        assert!(is_critical_failure_signal(
+            "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad",
+            RunnerKind::JsCheck
+        ));
+        assert!(is_critical_failure_signal(
+            r"C:\repo\src\app.ts:12:4: error eslint(no-undef): bad",
+            RunnerKind::JsCheck
+        ));
+        assert!(is_critical_failure_signal(
+            "error: lifetime may not live long enough",
+            RunnerKind::CargoTest
+        ));
+        assert!(is_critical_failure_signal("F821 Undefined name `foo`", RunnerKind::PythonCheck));
+        assert!(is_critical_failure_signal(
+            "I001 [*] Import block is un-sorted or un-formatted",
+            RunnerKind::PythonCheck
+        ));
+        assert!(is_critical_failure_signal(
+            "pkg/mod.py:42:9: F821 Undefined name `foo`",
+            RunnerKind::PythonCheck
+        ));
+        assert!(is_critical_failure_signal(
+            "error[unresolved-reference]: Name `foo` used when not defined",
+            RunnerKind::PythonCheck
+        ));
+        assert!(is_critical_failure_signal("TypeError: expected str, got int", RunnerKind::Pytest));
+        assert!(is_critical_failure_signal(
+            "src/app.py:12:4 - error: Cannot assign str to int",
+            RunnerKind::PythonCheck
+        ));
         assert!(!is_critical_failure_signal(
-            "error: could not compile `zenpeek` (test \"x\") due to 1 previous error"
+            "E1231 03:14:23.921917 3889890 controllerserver.go:349] failed to get source volume, error: error parsing volume id",
+            RunnerKind::GoTest
         ));
-        assert!(!is_critical_failure_signal("--> tests/round1_formats_and_speed.rs:68:9"));
+        assert!(!is_critical_failure_signal(
+            "E1231 03:14:23.921917 3889890 controllerserver.go:349] failed to get source volume, error: error parsing volume id",
+            RunnerKind::Generic
+        ));
+        assert!(!is_critical_failure_signal(
+            "error: could not compile `zenpeek` (test \"x\") due to 1 previous error",
+            RunnerKind::CargoTest
+        ));
+        assert!(!is_critical_failure_signal(
+            "--> tests/round1_formats_and_speed.rs:68:9",
+            RunnerKind::CargoTest
+        ));
 
         // Round 5: `ruff`/`ty`/`biome` code-frame gutter folding + labeled `ty` annotation preservation
         let ruff_full = "\

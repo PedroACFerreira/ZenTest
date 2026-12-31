@@ -807,7 +807,14 @@ fn append_failed_target_args(kind: RunnerKind, targets: &[String], out: &mut Vec
             let eff = if leaf.is_empty() { targets } else { &leaf };
             let joined = eff.iter().map(|t| format_go_run_pattern(t)).collect::<Vec<_>>().join("|");
             // `-v` names each test that ran; without it a pattern matching nothing looks like a pass.
-            out.extend(["./...".into(), "-v".into(), "-run".into(), OsString::from(joined)]);
+            // Preserve any explicit package target the caller passed (`ztest failed go test ./pkg/blob`).
+            if !has_explicit_go_package_arg(out) {
+                out.push("./...".into());
+            }
+            if !out.iter().any(|a| a == "-v" || a == "-test.v") {
+                out.push("-v".into());
+            }
+            out.extend(["-run".into(), OsString::from(joined)]);
         }
         RunnerKind::Vitest | RunnerKind::Jest => {
             let (mut files, mut names) = (Vec::new(), Vec::new());
@@ -834,6 +841,64 @@ fn append_failed_target_args(kind: RunnerKind, targets: &[String], out: &mut Vec
         }
         _ => {}
     }
+}
+
+fn has_explicit_go_package_arg(args: &[OsString]) -> bool {
+    const GO_VALUE_FLAGS: &[&str] = &[
+        "-run",
+        "-bench",
+        "-fuzz",
+        "-skip",
+        "-count",
+        "-cpu",
+        "-parallel",
+        "-p",
+        "-timeout",
+        "-tags",
+        "-ldflags",
+        "-gcflags",
+        "-asmflags",
+        "-mod",
+        "-modfile",
+        "-o",
+        "-covermode",
+        "-coverpkg",
+        "-coverprofile",
+        "-cpuprofile",
+        "-memprofile",
+        "-blockprofile",
+        "-mutexprofile",
+        "-trace",
+        "-outputdir",
+        "-exec",
+        "-vet",
+    ];
+    let mut saw_test = false;
+    let mut skip_next = false;
+    for a in args {
+        let s = a.to_string_lossy();
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !saw_test {
+            if s == "test" {
+                saw_test = true;
+            }
+            continue;
+        }
+        if s == "--" {
+            break;
+        }
+        if s.starts_with('-') {
+            if !s.contains('=') && GO_VALUE_FLAGS.contains(&s.as_ref()) {
+                skip_next = true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn execute_suite(
@@ -1463,9 +1528,14 @@ pub(crate) fn persist_wrapper_run_learnings(
         return;
     }
     let Some(ws) = WorkspaceIdentity::resolve(None) else { return };
+    let launcher_scoped = launcher_narrows_scope(tool_name, args);
     let (eff_tool, eff_args) = unwrap_polyglot_launcher(tool_name, args);
-    let full =
-        is_full_suite_invocation(kind, eff_args, &ws.worktree_root, is_at_worktree_root(&ws));
+    let full = is_full_suite_invocation(
+        kind,
+        eff_args,
+        &ws.worktree_root,
+        !launcher_scoped && is_at_worktree_root(&ws),
+    );
     if out.coalesced
         && !(out.exit_code == 0 && full)
         && !(out.exit_code != 0 && !out.failed_targets.is_empty())
@@ -1487,6 +1557,80 @@ pub(crate) fn persist_wrapper_run_learnings(
         &derived
     };
     persist_run_learnings(&ws, &rtag, out, &changed, full, scope_ref);
+}
+
+#[inline]
+fn launcher_narrows_scope(tool_name: &str, args: &[OsString]) -> bool {
+    let base = crate::cli::tool_basename(tool_name);
+    if !matches!(
+        base.to_ascii_lowercase().as_str(),
+        "uv" | "uvx" | "pnpm" | "yarn" | "npm" | "bun" | "env"
+    ) {
+        return false;
+    }
+    const SCOPING_FLAGS: &[&str] = &[
+        "--directory",
+        "--project",
+        "--package",
+        "-C",
+        "--dir",
+        "--cwd",
+        "--filter",
+        "-F",
+        "--workspace",
+        "-w",
+        "--chdir",
+    ];
+    const OTHER_VAL_FLAGS: &[&str] = &[
+        "--cache-dir",
+        "--config-file",
+        "-c",
+        "--color",
+        "--python",
+        "-p",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--from",
+        "--index",
+        "--index-url",
+        "-i",
+        "--env-file",
+        "-u",
+        "--unset",
+        "--argv0",
+        "-a",
+    ];
+    let mut skip_next = false;
+    for a in args {
+        let Some(s) = a.to_str() else {
+            skip_next = false;
+            continue;
+        };
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if s == "--" {
+            break;
+        }
+        let flag = s.split('=').next().unwrap_or(s);
+        if SCOPING_FLAGS.contains(&flag) {
+            return true;
+        }
+        if !s.contains('=') && OTHER_VAL_FLAGS.contains(&s) {
+            skip_next = true;
+            continue;
+        }
+        // Stop once we reach the inner tool name itself so inner runner flags (e.g. `vitest -w`) don't trigger!
+        if !s.starts_with('-')
+            && !s.contains('=')
+            && !matches!(s, "run" | "exec" | "dlx" | "x" | "tool")
+        {
+            break;
+        }
+    }
+    false
 }
 
 #[inline]

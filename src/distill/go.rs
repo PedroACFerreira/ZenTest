@@ -98,11 +98,45 @@ impl TestBuffer {
         self.head.len() + self.omitted + self.tail.len()
     }
 
-    fn flush_and_deactivate(&mut self, acc: &mut DistillAccumulator, total_arena: &mut usize) {
+    fn flush_and_deactivate(
+        &mut self,
+        omit_run_header: bool,
+        acc: &mut DistillAccumulator,
+        total_arena: &mut usize,
+    ) {
         *total_arena = total_arena.saturating_sub(self.buffered_bytes());
         self.active = false;
         self.paused = false;
-        for l in self.head.drain(..) {
+        let has_go_test_loc = self
+            .head
+            .iter()
+            .chain(self.tail.iter())
+            .any(|l| (l.starts_with("    ") || l.starts_with('\t')) && l.contains(".go:"));
+        let info_count = if has_go_test_loc {
+            self.head
+                .iter()
+                .chain(self.tail.iter())
+                .filter(|l| is_klog_info_line(l.trim_ascii()))
+                .count()
+        } else {
+            0
+        };
+        let fold_klog_info = info_count > 2;
+        let mut seen_info = 0usize;
+        let mut folded_info = 0usize;
+
+        for (i, l) in self.head.drain(..).enumerate() {
+            if i == 0 && omit_run_header && l.starts_with("=== RUN ") {
+                acc.folded_lines += 1;
+                continue;
+            }
+            if fold_klog_info && is_klog_info_line(l.trim_ascii()) {
+                seen_info += 1;
+                if seen_info > 1 {
+                    folded_info += 1;
+                    continue;
+                }
+            }
             acc.push_diag(&l);
         }
         if self.omitted > 0 {
@@ -111,7 +145,18 @@ impl TestBuffer {
             self.omitted = 0;
         }
         for l in self.tail.drain(..) {
+            if fold_klog_info && is_klog_info_line(l.trim_ascii()) {
+                seen_info += 1;
+                if seen_info > 1 {
+                    folded_info += 1;
+                    continue;
+                }
+            }
             acc.push_diag(&l);
+        }
+        if folded_info > 0 {
+            acc.push_diag(&format!("    ... [{folded_info} info log lines folded]"));
+            acc.folded_lines += folded_info;
         }
         self.head_bytes = 0;
         self.tail_bytes = 0;
@@ -204,7 +249,7 @@ impl GoParser {
                 let name = self.slots[idx].name.clone();
                 self.by_name.remove(&name);
                 acc.record_failed_target(&name);
-                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.slots[idx].flush_and_deactivate(false, acc, &mut self.total_arena_bytes);
                 self.free_slots.push(idx);
             }
         }
@@ -331,7 +376,7 @@ impl LanguageParser for GoParser {
         if let Some(rest) = trimmed.strip_prefix("--- FAIL: ") {
             let name = extract_go_result_test_name(rest);
             if let Some(idx) = self.by_name.remove(name) {
-                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.slots[idx].flush_and_deactivate(true, acc, &mut self.total_arena_bytes);
                 self.free_slots.push(idx);
             }
             self.in_post_fail_detail = true;
@@ -396,7 +441,7 @@ impl LanguageParser for GoParser {
                 let name = self.slots[idx].name.clone();
                 self.by_name.remove(&name);
                 acc.record_failed_target(&name);
-                self.slots[idx].flush_and_deactivate(acc, &mut self.total_arena_bytes);
+                self.slots[idx].flush_and_deactivate(false, acc, &mut self.total_arena_bytes);
                 self.free_slots.push(idx);
             }
             acc.push_diag_with_stack_filter(line, self.kind);
@@ -408,10 +453,14 @@ impl LanguageParser for GoParser {
             return;
         }
 
-        // In non-`-v` `go test`, multi-line `t.Errorf` and `testify` diffs appear right after `--- FAIL:`!
+        // In non-`-v` `go test`, multi-line `t.Errorf` and `testify` diffs appear right after `--- FAIL:`
+        // and are always indented (` ` or `\t`); an unindented line starts subsequent test/package output.
         if self.in_post_fail_detail {
-            acc.push_diag(line);
-            return;
+            if line.is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+                acc.push_diag(line);
+                return;
+            }
+            self.in_post_fail_detail = false;
         }
 
         // Buffer `t.Log` / `fmt.Println` output under the currently active `-v` test in O(1) via slot index!
@@ -426,7 +475,13 @@ impl LanguageParser for GoParser {
             acc.push_diag(line);
             return;
         }
-        if trimmed.starts_with("coverage: ") && trimmed.ends_with(" of statements") {
+        if (trimmed.starts_with("coverage: ") && trimmed.ends_with(" of statements"))
+            || trimmed.starts_with("go: downloading ")
+        {
+            acc.folded_lines += 1;
+            return;
+        }
+        if is_glog_or_klog_line(trimmed) && acc.has_diag() {
             acc.folded_lines += 1;
             return;
         }
@@ -442,8 +497,44 @@ impl LanguageParser for GoParser {
         } else {
             self.flush_all_active_as_failed(acc);
         }
+        if acc.failed > 0 && acc.has_diag() && !acc.crash_tail.is_empty() {
+            let mut removed_klog = 0usize;
+            acc.crash_tail.retain(|l| {
+                if is_glog_or_klog_line(l.trim_ascii()) {
+                    removed_klog += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_klog > 0 {
+                acc.folded_lines += removed_klog;
+                acc.crash_tail_bytes = acc.crash_tail.iter().map(String::len).sum();
+            }
+        }
         acc.flush_stack();
     }
+}
+
+/// Matches `glog` / Kubernetes `klog` prefixes (`[IWEF]MMDD HH:MM:SS.uuuuuu ...`).
+#[inline]
+fn is_glog_or_klog_line(trimmed: &str) -> bool {
+    let b = trimmed.as_bytes();
+    b.len() >= 15
+        && matches!(b[0], b'I' | b'W' | b'E' | b'F')
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5] == b' '
+        && b[6..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b':'
+        && b[9..11].iter().all(u8::is_ascii_digit)
+        && b[11] == b':'
+        && b[12..14].iter().all(u8::is_ascii_digit)
+        && b[14] == b'.'
+}
+
+#[inline]
+fn is_klog_info_line(trimmed: &str) -> bool {
+    trimmed.starts_with('I') && is_glog_or_klog_line(trimmed)
 }
 
 /// Result lines that end a `-race` report whose closing separator never arrived.

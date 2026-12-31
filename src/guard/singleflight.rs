@@ -83,6 +83,7 @@ impl SingleflightLeader {
             let followers_waiting = self
                 .want_path
                 .as_deref()
+                .filter(|wp| fs::symlink_metadata(wp).is_ok())
                 .and_then(|wp| open_private_rw(wp, false).ok())
                 .is_some_and(|wf| wf.try_lock().is_err());
 
@@ -438,6 +439,13 @@ const EPHEMERAL_EXACT: &[&[u8]] = &[
     b"NUM_JOBS",
     b"CMAKE_BUILD_PARALLEL_LEVEL",
     b"MAKEFLAGS",
+    b"MFLAGS",
+    b"CARGO_MAKEFLAGS",
+    b"MAKELEVEL",
+    b"MAKE_TERMOUT",
+    b"MAKE_TERMERR",
+    b"COLUMNS",
+    b"LINES",
 ];
 
 const EPHEMERAL_PREFIXES: &[&[u8]] = &[
@@ -765,7 +773,7 @@ fn maybe_prune_stale_flights(dir: &Path) {
                 kept_flights.push((mt, m.len(), p));
             }
         } else if (nb.ends_with(b".lock") || nb.ends_with(b".want"))
-            && age > Duration::from_secs(86_400)
+            && age > Duration::from_secs(3_600)
             && let Ok(lf) = open_private_rw(&p, false)
             && lf.try_lock().is_ok()
             && same_handle_and_path(&lf, &p)

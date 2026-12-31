@@ -393,6 +393,26 @@ fn resolve_manifest_project_name(root: &Path) -> Option<String> {
             }
         }
     }
+    if let Ok(txt) = fs::read_to_string(root.join("go.mod")) {
+        for raw in txt.lines().take(40) {
+            let line = raw.split("//").next().unwrap_or(raw).trim();
+            if let Some(rest) = line.strip_prefix("module ") {
+                let mut mod_path = rest.trim().trim_matches('"').trim_end_matches('/');
+                // Strip Go major-version module suffix (`/v2`, `/v3`, ...).
+                if let Some((prefix, last)) = mod_path.rsplit_once('/')
+                    && let Some(ver) = last.strip_prefix('v')
+                    && !ver.is_empty()
+                    && ver.bytes().all(|b| b.is_ascii_digit())
+                {
+                    mod_path = prefix;
+                }
+                let short = mod_path.rsplit('/').next().unwrap_or(mod_path);
+                if !short.is_empty() && !is_generic_checkout_dirname(short) {
+                    return Some(short.to_string());
+                }
+            }
+        }
+    }
     None
 }
 
@@ -1258,7 +1278,28 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
     let (cc, cb) = count_dir(&root.join("check"));
     let (fc, fb) = count_dir(&root.join("cofail"));
     let (sc, sb) = count_dir(&root.join("state"));
-    let (rc, rb) = count_dir(runs);
+    let (_, sfb) = count_dir(&root.join("singleflight"));
+    let (rc, rb) = {
+        let (mut c, mut b) = (0usize, 0u64);
+        if let Ok(rd) = fs::read_dir(runs) {
+            for ent in rd.flatten() {
+                let fname = ent.file_name();
+                let nb = fname.as_encoded_bytes();
+                if is_lock_sidecar(nb) {
+                    continue;
+                }
+                if let Ok(m) = ent.metadata()
+                    && m.is_file()
+                {
+                    b += m.len();
+                    if nb.ends_with(b".log") {
+                        c += 1;
+                    }
+                }
+            }
+        }
+        (c, b)
+    };
     Some(CacheSummary {
         root,
         index_files: ic,
@@ -1266,13 +1307,59 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
         cofail_files: fc,
         state_files: sc,
         run_logs: rc,
-        total_bytes: ib + cb + fb + sb + rb,
+        total_bytes: ib + cb + fb + sb + sfb + rb,
     })
 }
 
 #[cold]
 pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
-    runs_dir_ref().map_or((0, 0), crate::distill::enforce_runs_ring_budget)
+    let (mut removed, mut bytes) =
+        runs_dir_ref().map_or((0, 0), crate::distill::enforce_runs_ring_budget);
+    if let Some(root) = cache_v1_dir_ref() {
+        let now = std::time::SystemTime::now();
+        for (sub, lock_ttl_secs) in [
+            ("singleflight", 3_600u64),
+            ("index", 86_400),
+            ("check", 86_400),
+            ("cofail", 86_400),
+            ("state", 86_400),
+        ] {
+            let Ok(rd) = fs::read_dir(root.join(sub)) else { continue };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let fname = ent.file_name();
+                let nb = fname.as_encoded_bytes();
+                if nb.starts_with(b".") {
+                    continue;
+                }
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                if !m.file_type().is_file() {
+                    continue;
+                }
+                let age = now
+                    .duration_since(m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH))
+                    .unwrap_or_default();
+                let is_flight_or_tmp =
+                    nb.ends_with(b".flight") || crate::sys::contains_subslice(nb, b".tmp.");
+                let is_lock_or_want = nb.ends_with(b".lock") || nb.ends_with(b".want");
+                if is_flight_or_tmp && age > std::time::Duration::from_secs(300) {
+                    if fs::remove_file(&p).is_ok() {
+                        removed += 1;
+                        bytes += m.len();
+                    }
+                } else if is_lock_or_want
+                    && age > std::time::Duration::from_secs(lock_ttl_secs)
+                    && let Ok(lf) = crate::sys::open_private_rw(&p, false)
+                    && lf.try_lock().is_ok()
+                    && fs::remove_file(&p).is_ok()
+                {
+                    removed += 1;
+                    bytes += m.len();
+                }
+            }
+        }
+    }
+    (removed, bytes)
 }
 
 #[cold]

@@ -366,6 +366,9 @@ fn unwrap_uv_launcher<'a>(base: &'a str, args: &'a [OsString]) -> (&'a str, &'a 
         } else if s == "run" {
             i += 1;
             break;
+        } else if s == "tool" && args.get(i + 1).and_then(|x| x.to_str()) == Some("run") {
+            i += 2;
+            break;
         } else {
             return (base, args);
         }
@@ -442,9 +445,79 @@ pub(crate) fn unwrap_polyglot_launcher<'a>(
     base: &'a str,
     args: &'a [OsString],
 ) -> (&'a str, &'a [OsString]) {
+    let (mut cur_base, mut cur_args) = (base, args);
+    for _ in 0..2 {
+        let (next_base, next_args) = unwrap_polyglot_launcher_once(cur_base, cur_args);
+        if std::ptr::eq(next_base, cur_base) && next_args.len() == cur_args.len() {
+            break;
+        }
+        cur_base = next_base;
+        cur_args = next_args;
+    }
+    (cur_base, cur_args)
+}
+
+fn unwrap_env_launcher<'a>(base: &'a str, args: &'a [OsString]) -> (&'a str, &'a [OsString]) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return (base, args);
+        };
+        if s == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(s, "-0" | "--null" | "-S" | "--split-string")
+            || s.starts_with("-S")
+            || s.starts_with("--split-string=")
+        {
+            return (base, args);
+        }
+        if matches!(s, "-u" | "--unset" | "-C" | "--chdir" | "--argv0" | "-a") {
+            i += 2;
+        } else if s.starts_with('-') || (s.contains('=') && !s.starts_with('=')) {
+            i += 1;
+        } else {
+            return (tool_basename(s), &args[i + 1..]);
+        }
+    }
+    if let Some(inner) = args.get(i).and_then(|x| x.to_str()) {
+        (tool_basename(inner), &args[i + 1..])
+    } else {
+        (base, args)
+    }
+}
+
+fn unwrap_polyglot_launcher_once<'a>(
+    base: &'a str,
+    args: &'a [OsString],
+) -> (&'a str, &'a [OsString]) {
     let mut lb = [0u8; 32];
     match lower_ascii_stack(base, &mut lb) {
+        "env" => unwrap_env_launcher(base, args),
         "uv" => unwrap_uv_launcher(base, args),
+        "uvx" => scan_flag_prefixed_inner(
+            args,
+            0,
+            &[
+                "--from",
+                "--with",
+                "-w",
+                "--with-editable",
+                "--with-requirements",
+                "--python",
+                "-p",
+                "--index",
+                "--index-url",
+                "-i",
+                "--directory",
+                "--cache-dir",
+                "--config-file",
+                "-c",
+                "--color",
+            ],
+        )
+        .unwrap_or((base, args)),
         "npx" | "pnpx" | "bunx" if !has_npx_shell_call(args) => {
             scan_flag_prefixed_inner(args, 0, &["-p", "--package"]).unwrap_or((base, args))
         }

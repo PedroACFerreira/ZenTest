@@ -141,9 +141,9 @@ impl PythonParser {
         }
 
         acc.push_diag(&hdr);
-        for l in self.cur_block_lines.drain(..) {
-            acc.push_diag_with_stack_filter(&l, self.kind);
-        }
+        let skip_setup_trim = self.cur_block_has_captured || self.cur_block_nested;
+        emit_trimmed_pytest_block_lines(&self.cur_block_lines, skip_setup_trim, self.kind, acc);
+        self.cur_block_lines.clear();
         self.cur_block_bytes = 0;
         acc.flush_stack();
     }
@@ -515,7 +515,11 @@ impl PythonParser {
             acc.folded_lines += 1;
             return;
         }
-        if t.starts_with("[*] ") && t.contains(" fixable with ") {
+        if (t.starts_with("[*] ") && t.contains(" fixable with "))
+            || (t.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && t.contains("unsafe fix")
+                && t.contains("--unsafe-fixes"))
+        {
             self.in_checker_code_frame = false;
             acc.folded_lines += 1;
             return;
@@ -644,6 +648,81 @@ impl PythonParser {
     }
 }
 
+/// Folds long pytest function-body setup spans (`>= 7` source lines) immediately preceding a
+/// `>   ...` failure pointer line while keeping the `def ...` signature, the 3 lines immediately
+/// above `>   ...`, and 100% of `>   ...`, `E   ...`, carets, and `<file>.py:<line>:` lines.
+fn emit_trimmed_pytest_block_lines(
+    lines: &[String],
+    skip_setup_trim: bool,
+    kind: RunnerKind,
+    acc: &mut DistillAccumulator,
+) {
+    if skip_setup_trim || lines.len() < 9 {
+        for l in lines {
+            acc.push_diag_with_stack_filter(l, kind);
+        }
+        return;
+    }
+    let is_py_source_ctx = |l: &str| -> bool {
+        let t = l.trim_ascii();
+        if t.is_empty() {
+            return true;
+        }
+        l.starts_with("    ")
+            && !t.starts_with("File \"")
+            && !t.starts_with("Traceback ")
+            && !t.starts_with("During handling ")
+            && !t.starts_with("The above exception ")
+            && !t.starts_with("_ _ ")
+            && !t.starts_with("--- ")
+            && !t.starts_with("=== ")
+    };
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        if is_py_source_ctx(&lines[idx]) {
+            let start = idx;
+            let mut non_empty = 0usize;
+            let mut first_non_empty = None;
+            while idx < lines.len() && is_py_source_ctx(&lines[idx]) {
+                if !lines[idx].trim_ascii().is_empty() {
+                    if first_non_empty.is_none() {
+                        first_non_empty = Some(idx);
+                    }
+                    non_empty += 1;
+                }
+                idx += 1;
+            }
+            let hit_fail_ptr = idx < lines.len()
+                && (lines[idx].starts_with(">   ") || lines[idx].trim_ascii() == ">");
+            if hit_fail_ptr
+                && non_empty >= 7
+                && let Some(fne) = first_non_empty
+                && idx >= 3
+                && (idx - 3) >= fne + 4
+            {
+                let tail_start = idx - 3;
+                let folded = tail_start - (fne + 1);
+                for l in &lines[start..=fne] {
+                    acc.push_diag_with_stack_filter(l, kind);
+                }
+                acc.push_diag(&format!("    ... [{folded} setup lines folded]"));
+                acc.folded_lines += folded;
+                for l in &lines[tail_start..idx] {
+                    acc.push_diag_with_stack_filter(l, kind);
+                }
+                continue;
+            }
+            for l in &lines[start..idx] {
+                acc.push_diag_with_stack_filter(l, kind);
+            }
+            continue;
+        }
+        acc.push_diag_with_stack_filter(&lines[idx], kind);
+        idx += 1;
+    }
+}
+
 /// Extracts `(terminal_py_loc_line, normalized_e_lines)` for lossless root-cause deduplication.
 /// Only returns `Some` when the block ends with a clear `<path>.py:<line>: <Error>` anchor AND
 /// has at least one `E   ...` exception line, ensuring distinct assertion values never collide.
@@ -719,7 +798,9 @@ fn is_foldable_checker_frame_line(line: &str, t: &str) -> bool {
         return true;
     }
     if let Some(after_pipe) = t.strip_prefix('|') {
-        return after_pipe.bytes().all(|b| matches!(b, b' ' | b'\t' | b'^' | b'-' | b'~' | b'|'));
+        return after_pipe
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'^' | b'-' | b'~' | b'|' | b'_'));
     }
     let digits = t.bytes().take_while(u8::is_ascii_digit).count();
     if digits > 0 {

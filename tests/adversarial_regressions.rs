@@ -489,3 +489,382 @@ exit 1
         "expected relative + multiline + transitive conftest chain to select test_routes.py, got '{recorded}'"
     );
 }
+
+#[test]
+fn telemetry_round10_go_klog_rustc_frames_ruff_pytest_setup_and_singleflight() {
+    let scratch = TestScratchDir::new("zt_round10_telemetry");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    let path_env = common::prepend_path(&bin_dir);
+
+    // 1. Non-`-v` Go test with Kubernetes `klog` (`I1231`/`E1231`) chatter before AND after `--- FAIL:`!
+    // Must fold passing `klog` lines, keep `--- FAIL:` + indented test details, and pass `ztest --verify`!
+    write_executable(
+        &bin_dir.join("go"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+go: downloading sigs.k8s.io/cloud-provider-azure v1.30.0
+I1231 03:14:20.111111 3889890 controllerserver.go:101] passing_before_info_noise
+E1231 03:14:21.222222 3889890 controllerserver.go:349] failed to get source volume, error: error parsing volume id
+--- FAIL: TestNodeStageVolume (0.04s)
+    controllerserver_test.go:2038: expected nil error, got rpc error: code = Internal
+    controllerserver_test.go:2039: stage volume failed
+I1231 03:14:22.333333 3889890 nodeserver.go:88] trailing_passing_test_info_spam
+E1231 03:14:23.921917 3889890 controllerserver.go:349] trailing_passing_test_error_spam, error: error parsing id
+FAIL
+EOF
+printf 'FAIL\tsigs.k8s.io/blob-csi-driver/pkg/blob\t0.412s\n'
+exit 1
+"#,
+    );
+
+    let go_r = Command::new(ztest_bin())
+        .args(["run", "go", "test", "./pkg/blob"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(go_r.status.code(), Some(1));
+    let go_s = String::from_utf8_lossy(&go_r.stdout);
+    assert!(go_s.contains("--- FAIL: TestNodeStageVolume"), "{go_s}");
+    assert!(go_s.contains("controllerserver_test.go:2038:"), "{go_s}");
+    assert!(!go_s.contains("go: downloading "), "module download leaked: {go_s}");
+    assert!(!go_s.contains("passing_before_info_noise"), "pre-fail klog leaked: {go_s}");
+    assert!(!go_s.contains("trailing_passing_test_info_spam"), "post-fail klog leaked: {go_s}");
+    assert!(!go_s.contains("trailing_passing_test_error_spam"), "post-fail klog leaked: {go_s}");
+
+    // Uncontested run must create ZERO `.want` files in `v1/singleflight`!
+    let sf_dir = cache_dir.join("v1/singleflight");
+    if sf_dir.exists() {
+        let want_count = fs::read_dir(&sf_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".want"))
+            .count();
+        assert_eq!(want_count, 0, "uncontested run must not create .want files");
+    }
+
+    // 2. Verbose `go test -v` omits duplicate `=== RUN` right above `--- FAIL:` and folds `klog.Info` floods
+    // while keeping `E`/`W` `klog` lines and `.go:` assertions!
+    write_executable(
+        &bin_dir.join("go"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+=== RUN   TestDriverMount
+I1231 03:14:01.000001 111 driver.go:80] info_one_kept
+I1231 03:14:01.000002 111 driver.go:81] info_two_folded
+I1231 03:14:01.000003 111 driver.go:82] info_three_folded
+I1231 03:14:01.000004 111 driver.go:83] info_four_folded
+E1231 03:14:01.000005 111 driver.go:90] klog_err_inside_failing_test_kept
+    driver_test.go:55: mount failed: permission denied
+--- FAIL: TestDriverMount (0.01s)
+FAIL
+EOF
+printf 'FAIL\tsigs.k8s.io/blob-csi-driver/pkg/blob\t0.020s\n'
+exit 1
+"#,
+    );
+    let gov_r = Command::new(ztest_bin())
+        .args(["run", "go", "test", "-v", "./pkg/blob"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let gov_s = String::from_utf8_lossy(&gov_r.stdout);
+    assert!(!gov_s.contains("=== RUN   TestDriverMount"), "redundant === RUN leaked: {gov_s}");
+    assert!(gov_s.contains("--- FAIL: TestDriverMount"), "{gov_s}");
+    assert!(gov_s.contains("info_one_kept"), "{gov_s}");
+    assert!(!gov_s.contains("info_four_folded"), "excess klog.Info not folded: {gov_s}");
+    assert!(gov_s.contains("klog_err_inside_failing_test_kept"), "{gov_s}");
+    assert!(gov_s.contains("driver_test.go:55: mount failed"), "{gov_s}");
+
+    // 3. Rust compiler error gutter & nextest `json-render-diagnostics` wrapper folding!
+    write_executable(
+        &bin_dir.join("cargo"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF' >&2
+   Compiling demo v0.1.0 (/repo)
+error[E0308]: mismatched types
+  --> src/lib.rs:42:20
+   |
+42 |     let ok: bool = Some(1);
+   |             ----   ^^^^^^^ expected `bool`, found `Option<{integer}>`
+   |
+help: use `Option::is_some` to test if the `Option` has a value
+   |
+42 |     let ok: bool = Some(1).is_some();
+   |                           ++++++++++
+
+For more information about this error, try `rustc --explain E0308`.
+error: could not compile `demo` (lib test) due to 1 previous error
+error: command `/usr/bin/cargo test --no-run --message-format=json-render-diagnostics` exited with code 101
+EOF
+exit 101
+"#,
+    );
+    let rs_r = Command::new(ztest_bin())
+        .args(["run", "cargo", "nextest", "run"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rs_s = String::from_utf8_lossy(&rs_r.stdout);
+    assert!(rs_s.contains("error[E0308]: mismatched types"), "{rs_s}");
+    assert!(rs_s.contains("--> src/lib.rs:42:20"), "{rs_s}");
+    assert!(rs_s.contains("expected `bool`, found `Option<{integer}>`"), "{rs_s}");
+    assert!(rs_s.contains("Some(1).is_some()"), "{rs_s}");
+    assert!(!rs_s.contains("++++++++++"), "suggestion plus-row not folded: {rs_s}");
+    assert!(!rs_s.contains("rustc --explain"), "explain footer not folded: {rs_s}");
+    assert!(!rs_s.contains("json-render-diagnostics"), "nextest wrapper error not folded: {rs_s}");
+
+    // 4. Ruff multiline `| _____^` span connectors + `unsafe fix` footer + compact `PASS ruff` (`<= 19 B`)!
+    write_executable(
+        &bin_dir.join("ruff"),
+        r#"#!/usr/bin/env bash
+if [ "$2" = "clean.py" ]; then
+  echo 'All checks passed!'
+  exit 0
+fi
+cat <<'EOF'
+F841 Local variable `x` is assigned to but never used
+  --> pkg/a.py:10:5
+   |
+10 |       x = (
+   |  _____^
+11 | |         1 + 2
+12 | |     )
+   | |_____^
+   |
+help: Remove assignment to unused variable `x`
+Found 1 error.
+No fixes available (1 hidden fix can be enabled with the `--unsafe-fixes` option).
+1 unsafe fix available with `--fix --unsafe-fixes`.
+EOF
+exit 1
+"#,
+    );
+    let rf_clean = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "clean.py"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(rf_clean.status.code(), Some(0));
+    assert!(
+        rf_clean.stdout.len() <= 19,
+        "clean ruff summary should not expand past `All checks passed!\\n` (19B), got {}B: {:?}",
+        rf_clean.stdout.len(),
+        String::from_utf8_lossy(&rf_clean.stdout)
+    );
+
+    let rf_fail = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "pkg/a.py"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rf_s = String::from_utf8_lossy(&rf_fail.stdout);
+    assert!(rf_s.contains("F841 Local variable `x`"), "{rf_s}");
+    assert!(rf_s.contains("--> pkg/a.py:10:5"), "{rf_s}");
+    assert!(!rf_s.contains("_____^"), "multiline connector not folded: {rf_s}");
+    assert!(!rf_s.contains("1 unsafe fix available"), "unsafe fix footer not folded: {rf_s}");
+
+    // 5. Pytest long function-body setup folding (`>= 7` lines above `>   assert ...`) + `--verify --all`!
+    write_executable(
+        &bin_dir.join("pytest"),
+        r#"#!/usr/bin/env bash
+if [ "$1" = "-q" ]; then
+  echo '.                                                                        [100%]'
+  exit 0
+fi
+cat <<'EOF'
+============================= test session starts ==============================
+collected 1 item
+tests/test_big.py F                                                      [100%]
+=================================== FAILURES ===================================
+______________________________ test_long_setup _________________________________
+
+    def test_long_setup():
+        s1 = 1
+        s2 = 2
+        s3 = 3
+        s4 = 4
+        s5 = 5
+        s6 = 6
+        s7 = 7
+        s8 = 8
+        near_1 = 9
+        near_2 = 10
+        near_3 = s1 + near_2
+>       assert near_3 == 999
+E       assert 11 == 999
+
+tests/test_big.py:16: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_big.py::test_long_setup - assert 11 == 999
+============================== 1 failed in 0.02s ===============================
+EOF
+exit 1
+"#,
+    );
+    let py_fail = Command::new(ztest_bin())
+        .args(["run", "pytest"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let py_s = String::from_utf8_lossy(&py_fail.stdout);
+    assert!(py_s.contains("def test_long_setup():"), "{py_s}");
+    assert!(py_s.contains("setup lines folded]"), "expected setup lines folded: {py_s}");
+    assert!(!py_s.contains("s4 = 4"), "middle setup line should be folded: {py_s}");
+    assert!(py_s.contains("near_3 = s1 + near_2"), "{py_s}");
+    assert!(py_s.contains(">       assert near_3 == 999"), "{py_s}");
+    assert!(py_s.contains("E       assert 11 == 999"), "{py_s}");
+
+    let py_q = Command::new(ztest_bin())
+        .args(["run", "pytest", "-q"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(py_q.status.code(), Some(0));
+
+    // Verify ALL logs captured in this test (`go`, `go -v`, `cargo nextest`, `ruff`, `pytest`, `pytest -q`)!
+    let ver = Command::new(ztest_bin())
+        .args(["--verify", "--all"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        ver.status.success(),
+        "ztest --verify --all failed: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+
+    // 6. Round 11: `go.mod` manifest project name attribution (`repo/` scratch folder) AND
+    // `ztest failed go test ./pkg/blob` preserves explicit `./pkg/blob` without appending `./...`!
+    let go_scratch_repo = scratch.path().join("repo");
+    fs::create_dir_all(go_scratch_repo.join("pkg/blob")).unwrap();
+    fs::write(go_scratch_repo.join("go.mod"), "module sigs.k8s.io/blob-csi-driver/v2\n\ngo 1.22\n")
+        .unwrap();
+    let go_argv_log = scratch.path().join("go_argv.txt");
+    write_executable(
+        &bin_dir.join("go"),
+        &format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" > '{}'
+if echo "$*" | grep -q -- '-run'; then
+  echo '=== RUN   TestScopedOnly'
+  echo '--- PASS: TestScopedOnly (0.00s)'
+  echo 'PASS'
+  printf 'ok  \tsigs.k8s.io/blob-csi-driver/v2/pkg/blob\t0.001s\n'
+  exit 0
+fi
+echo '--- FAIL: TestScopedOnly (0.01s)'
+echo '    scoped_test.go:9: boom'
+echo 'FAIL'
+printf 'FAIL\tsigs.k8s.io/blob-csi-driver/v2/pkg/blob\t0.010s\n'
+exit 1
+"#,
+            go_argv_log.display()
+        ),
+    );
+    let _ = Command::new(ztest_bin())
+        .args(["--stats", "--enable"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let _ = Command::new(ztest_bin())
+        .args(["run", "go", "test", "./pkg/blob"])
+        .current_dir(&go_scratch_repo)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let gf = Command::new(ztest_bin())
+        .args(["failed", "go", "test", "./pkg/blob"])
+        .current_dir(&go_scratch_repo)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(gf.status.code(), Some(0));
+    let recorded_go_argv = fs::read_to_string(&go_argv_log).unwrap_or_default();
+    assert!(
+        recorded_go_argv.contains("./pkg/blob") && !recorded_go_argv.contains("./..."),
+        "explicit `ztest failed go test ./pkg/blob` must not widen to `./...`, got: {recorded_go_argv}"
+    );
+    let stats_out = Command::new(ztest_bin())
+        .arg("--stats")
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let stats_s = String::from_utf8_lossy(&stats_out.stdout);
+    assert!(
+        stats_s.contains("blob-csi-driver"),
+        "expected go.mod module name `blob-csi-driver` in --stats, got:\n{stats_s}"
+    );
+
+    // 7. Round 12: `uv --directory packages/sub run pytest` from repo root must NOT wipe out
+    // recorded `.ztfail` failures from other packages in the monorepo!
+    let mono = scratch.path().join("uv_mono");
+    fs::create_dir_all(mono.join("packages/sub")).unwrap();
+    fs::create_dir_all(mono.join("tests")).unwrap();
+    fs::write(mono.join("pyproject.toml"), "[project]\nname = \"uvmono\"\n").unwrap();
+    fs::write(mono.join("tests/test_root.py"), "def test_r(): assert False\n").unwrap();
+    Command::new("git").args(["init", "-q"]).current_dir(&mono).status().unwrap();
+    write_executable(
+        &bin_dir.join("uv"),
+        r#"#!/usr/bin/env bash
+if echo "$*" | grep -q -- '--directory'; then
+  echo '=== test session starts ==='
+  echo '=== 1 passed in 0.01s ==='
+  exit 0
+fi
+echo '=== test session starts ==='
+echo '=== short test summary info ==='
+echo 'FAILED tests/test_root.py::test_r - AssertionError'
+echo '=== 1 failed in 0.01s ==='
+exit 1
+"#,
+    );
+    let _ = Command::new(ztest_bin())
+        .args(["run", "uv", "run", "pytest", "tests/test_root.py"])
+        .current_dir(&mono)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    // Passing `--directory packages/sub` run from repo root must NOT wipe `tests/test_root.py::test_r`!
+    let sub_ok = Command::new(ztest_bin())
+        .args([
+            "run",
+            "uv",
+            "--cache-dir",
+            "/var/empty",
+            "--directory",
+            "packages/sub",
+            "run",
+            "pytest",
+        ])
+        .current_dir(&mono)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(sub_ok.status.code(), Some(0));
+    let zf_after = Command::new(ztest_bin())
+        .args(["failed", "uv", "run", "pytest"])
+        .current_dir(&mono)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        zf_after.status.code(),
+        Some(1),
+        "`uv --directory sub run pytest` must not clear root `.ztfail` target"
+    );
+}
