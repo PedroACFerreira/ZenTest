@@ -1705,3 +1705,144 @@ exit 1
         "exit-zero `ty` warnings must attach `pkg/a.py:126:2` and dedup `[2 -> 1]`, got:\n{wzs}"
     );
 }
+
+#[test]
+fn round19_pytest_collect_importerror_ruff_up012_scratch_stats_and_root_v1_gc() {
+    let scratch = TestScratchDir::new("r19_telemetry");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    let mktemp_dir = scratch.path().join("o3bz");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(&mktemp_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("pytest"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+==================================== ERRORS ====================================
+_______________ ERROR collecting tests/test_recently_deleted.py ________________
+ImportError while importing test module '/abs/repo/tests/test_recently_deleted.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib64/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_recently_deleted.py:12: in <module>
+    import grokbox_trash
+E   ModuleNotFoundError: No module named 'grokbox_trash'
+=========================== short test summary info ============================
+ERROR tests/test_recently_deleted.py
+!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!!
+1 error in 0.12s
+EOF
+exit 2
+"#,
+    );
+
+    write_executable(
+        &bin_dir.join("ruff"),
+        r#"#!/usr/bin/env bash
+if [[ "$2" == "--pass" ]]; then
+  echo "All checks passed!"
+  exit 0
+fi
+cat <<'EOF'
+UP012 [*] Unnecessary UTF-8 `encoding` argument to `encode`
+   --> scripts/step1_2_snapshot_reclaim.py:474:44
+    |
+474 |         chain = "sha256:" + hashlib.sha256(f"{chain} {diff_id}".encode("utf-8")).hexdigest()
+    |                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+help: Remove unnecessary `encoding` argument
+    |
+    -         chain = "sha256:" + hashlib.sha256(f"{chain} {diff_id}".encode("utf-8")).hexdigest()
+474 +         chain = "sha256:" + hashlib.sha256(f"{chain} {diff_id}".encode()).hexdigest()
+    |
+
+Found 1 error.
+[*] 1 fixable with `--fix`.
+EOF
+exit 1
+"#,
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+    let py_out = Command::new(ztest_bin())
+        .args(["run", "pytest"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let pys = String::from_utf8_lossy(&py_out.stdout);
+    assert!(
+        pys.contains("ERROR collecting tests/test_recently_deleted.py")
+            && pys.contains("tests/test_recently_deleted.py:12: in <module>")
+            && pys.contains("E   ModuleNotFoundError: No module named 'grokbox_trash'")
+            && !pys.contains("ImportError while importing test module "),
+        "expected redundant `ImportError while importing test module` wrapper folded under `ERROR collecting`, got:\n{pys}"
+    );
+
+    let rf_out = Command::new(ztest_bin())
+        .args(["run", "ruff", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rfs = String::from_utf8_lossy(&rf_out.stdout);
+    assert!(
+        rfs.contains("UP012 [*] Unnecessary UTF-8 `encoding` argument to `encode`")
+            && rfs.contains("--> scripts/step1_2_snapshot_reclaim.py:474:44")
+            && !rfs.contains("help: Remove unnecessary `encoding` argument"),
+        "expected UP012 redundant `help: Remove unnecessary \\`encoding\\` argument` folded, got:\n{rfs}"
+    );
+
+    // Non-git manifestless temp directory (`o3bz` inside TMPDIR/scratch) rolls into `(scratch)` in `--stats`!
+    assert!(
+        Command::new(ztest_bin())
+            .args(["--stats", "--enable"])
+            .env("ZTEST_CACHE_DIR", &cache_dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "--pass"])
+        .current_dir(&mktemp_dir)
+        .env("PATH", &path_env)
+        .env("TMPDIR", scratch.path())
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .env_remove("ZTEST_TELEMETRY")
+        .env_remove("ZTEST_NO_STATS")
+        .output()
+        .unwrap();
+    let st_out = Command::new(ztest_bin())
+        .arg("--stats")
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let sts = String::from_utf8_lossy(&st_out.stdout);
+    assert!(
+        sts.contains("(scratch) 1") && !sts.contains("o3bz"),
+        "non-git manifestless scratch dir `o3bz` must roll into `(scratch)`, got:\n{sts}"
+    );
+
+    // Orphaned root-level `v1/*.zt*` blobs from pre-subdirectory releases are swept by `--gc` while `stats.bin` stays intact!
+    let v1_dir = cache_dir.join("v1");
+    fs::create_dir_all(&v1_dir).unwrap();
+    let orphan_cofail = v1_dir.join("02fcfa76dba88b1c.ztcofail");
+    let orphan_fail = v1_dir.join("0f8cd76bbbb697b1.ztfail");
+    fs::write(&orphan_cofail, b"legacy-root-cofail").unwrap();
+    fs::write(&orphan_fail, b"legacy-root-fail").unwrap();
+    let gc_out = Command::new(ztest_bin())
+        .args(["--cache", "--gc"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    assert!(
+        !orphan_cofail.exists() && !orphan_fail.exists(),
+        "expected orphaned root `v1/*.zt*` blobs swept by `--gc`"
+    );
+}

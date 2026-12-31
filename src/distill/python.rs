@@ -331,8 +331,11 @@ impl LanguageParser for PythonParser {
         match self.section {
             PySection::FailuresOrErrors => {
                 if !self.in_captured_call
-                    && trimmed
+                    && (trimmed
                         == "Hint: make sure your test modules/packages have valid Python names."
+                        || (self.cur_block_name.starts_with("ERROR collecting ")
+                            && trimmed.starts_with("ImportError while importing test module '")
+                            && trimmed.ends_with("'.")))
                 {
                     acc.folded_lines += 1;
                     return;
@@ -860,18 +863,10 @@ fn is_redundant_ruff_help(headline: &str, is_autofix: bool, t: &str) -> bool {
         return false;
     }
     if is_autofix && let Some(rest) = t.strip_prefix("help: Remove ") {
-        if let Some((_, sym)) = rest.rsplit_once('`')
-            && sym.is_empty()
-            && let Some(open) = rest[..rest.len() - 1].rfind('`')
-        {
-            let quoted = &rest[open..];
-            if quoted.len() >= 3 && headline.contains(quoted) {
-                return true;
-            }
+        if all_backtick_spans_in_headline(rest, headline) {
+            return true;
         }
-        if (rest.starts_with("unused `noqa`") && headline.contains("`noqa`"))
-            || (rest.len() >= 4 && headline.contains(rest))
-        {
+        if rest.len() >= 4 && headline.contains(rest) {
             return true;
         }
     }
@@ -883,6 +878,28 @@ fn is_redundant_ruff_help(headline: &str, is_autofix: bool, t: &str) -> bool {
         return rest.len() >= 4 && headline.contains(rest);
     }
     false
+}
+
+fn all_backtick_spans_in_headline(rest: &str, headline: &str) -> bool {
+    let low = rest.to_ascii_lowercase();
+    if low.contains("instead") || low.contains("with ") || low.contains("replace") {
+        return false;
+    }
+    let mut rem = rest;
+    let mut found_any = false;
+    while let Some(open) = rem.find('`') {
+        let after_open = &rem[open + 1..];
+        let Some(close) = after_open.find('`') else {
+            return false;
+        };
+        let quoted = &rem[open..open + 1 + close + 1];
+        if quoted.len() < 3 || !headline.contains(quoted) {
+            return false;
+        }
+        found_any = true;
+        rem = &after_open[close + 1..];
+    }
+    found_any
 }
 
 /// Folds long pytest function-body setup spans (`>= 7` source lines) immediately preceding a

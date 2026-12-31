@@ -182,7 +182,10 @@ pub(crate) fn resolve_project_identity_from(cwd: &Path) -> Option<(u64, String)>
         return resolve_project_identity_from(hub_dir);
     }
 
-    if git_dirs.is_none() && is_ide_ephemeral_workspace(&root) {
+    if git_dirs.is_none()
+        && (is_ide_ephemeral_workspace(&root)
+            || (in_scratch && resolve_manifest_project_name(&root).is_none()))
+    {
         let scratch_hash = fast_hash64(b"ztest:ephemeral-scratch").max(2);
         return Some((scratch_hash, "(scratch)".to_string()));
     }
@@ -1429,6 +1432,25 @@ pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
                 }
             }
         }
+        if let Ok(rd) = fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let fname = ent.file_name();
+                let nb = fname.as_encoded_bytes();
+                let is_orphan_root_blob = expected_signed_blob_magic(nb).is_some()
+                    || nb
+                        .strip_suffix(b".lock")
+                        .is_some_and(|stem| expected_signed_blob_magic(stem).is_some());
+                if is_orphan_root_blob
+                    && let Ok(m) = fs::symlink_metadata(&p)
+                    && m.file_type().is_file()
+                    && fs::remove_file(&p).is_ok()
+                {
+                    removed += 1;
+                    bytes += m.len();
+                }
+            }
+        }
     }
     (removed, bytes)
 }
@@ -1440,6 +1462,22 @@ pub(crate) fn clear_all_caches() -> (usize, u64) {
     if let Some(root) = cache_v1_dir_ref() {
         for sub in ["index", "check", "cofail", "state", "singleflight"] {
             dirs.push(root.join(sub));
+        }
+        if let Ok(rd) = fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let nb = ent.file_name();
+                let nb = nb.as_encoded_bytes();
+                if expected_signed_blob_magic(nb).is_none() {
+                    continue;
+                }
+                let p = ent.path();
+                if fs::symlink_metadata(&p).is_ok_and(|m| {
+                    let sz = m.len();
+                    m.file_type().is_file() && fs::remove_file(&p).inspect(|_| bytes += sz).is_ok()
+                }) {
+                    files += 1;
+                }
+            }
         }
     }
     if let Some(runs) = runs_dir_ref() {
