@@ -1,6 +1,6 @@
 //! Lossless-on-failure streaming parser for Python (`pytest`, `pytest-xdist`, `unittest`, `ruff`, `ty`, `pyright`).
 
-use super::{DistillAccumulator, LanguageParser};
+use super::{DistillAccumulator, FastU64Set, LanguageParser};
 use crate::cli::RunnerKind;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +54,10 @@ pub(crate) struct PythonParser {
     cur_checker_is_autofix: bool,
     cur_frame_emitted_subline: bool,
     last_emitted_ruff_headline: String,
+    last_emitted_ruff_code: String,
+    seen_exact_ruff_headlines: FastU64Set,
+    /// `(rule_code, first_headline_hash, is_single_variant)`
+    seen_ruff_code_state: Vec<(String, u64, bool)>,
     seen_checker_rule_helps: Vec<u64>,
 }
 
@@ -98,6 +102,9 @@ impl PythonParser {
             cur_checker_is_autofix: false,
             cur_frame_emitted_subline: false,
             last_emitted_ruff_headline: String::new(),
+            last_emitted_ruff_code: String::new(),
+            seen_exact_ruff_headlines: FastU64Set::default(),
+            seen_ruff_code_state: Vec::new(),
             seen_checker_rule_helps: Vec::new(),
         }
     }
@@ -686,13 +693,13 @@ impl PythonParser {
                 }
                 self.cur_frame_emitted_subline = true;
                 acc.push_diag(&def_hdr);
-                acc.push_diag(line);
+                push_normalized_checker_loc(line, t, loc, acc);
                 return;
             }
             if self.cur_checker_primary_loc.is_empty() {
                 self.cur_checker_primary_loc.push_str(loc);
             }
-            acc.push_diag(line);
+            push_normalized_checker_loc(line, t, loc, acc);
             return;
         }
         if !self.in_checker_warning_block
@@ -795,11 +802,57 @@ impl PythonParser {
                     acc.folded_lines += 1;
                     return;
                 }
+                let th = crate::auth::fast_hash64(t.as_bytes());
+                if code == "E501" && self.seen_exact_ruff_headlines.contains(&th) {
+                    if self.last_emitted_ruff_code == "E501" {
+                        self.last_emitted_ruff_headline.clear();
+                        self.last_emitted_ruff_headline.push_str(t);
+                        acc.folded_lines += 1;
+                        return;
+                    }
+                    self.cur_frame_emitted_subline = false;
+                    self.last_emitted_ruff_headline.clear();
+                    self.last_emitted_ruff_headline.push_str(t);
+                    self.last_emitted_ruff_code.clear();
+                    self.last_emitted_ruff_code.push_str("E501");
+                    acc.push_diag("E501:");
+                    return;
+                }
+                if code != "E501" {
+                    if let Some((_, first_h, is_single)) =
+                        self.seen_ruff_code_state.iter_mut().find(|(c, _, _)| c == code)
+                    {
+                        if *first_h != th {
+                            *is_single = false;
+                        } else if *is_single {
+                            self.cur_frame_emitted_subline = false;
+                            self.last_emitted_ruff_headline.clear();
+                            self.last_emitted_ruff_headline.push_str(t);
+                            self.last_emitted_ruff_code.clear();
+                            self.last_emitted_ruff_code.push_str(code);
+                            let short = if is_autofix {
+                                format!("{code} [*]:")
+                            } else {
+                                format!("{code}:")
+                            };
+                            acc.push_diag(&short);
+                            return;
+                        }
+                    } else if self.seen_ruff_code_state.len() < 256 {
+                        self.seen_ruff_code_state.push((code.to_string(), th, true));
+                    }
+                }
+                if self.seen_exact_ruff_headlines.len() < 4096 {
+                    self.seen_exact_ruff_headlines.insert(th);
+                }
                 self.cur_frame_emitted_subline = false;
                 self.last_emitted_ruff_headline.clear();
                 self.last_emitted_ruff_headline.push_str(t);
+                self.last_emitted_ruff_code.clear();
+                self.last_emitted_ruff_code.push_str(code);
             } else if t.starts_with("error[") && t.contains("]: ") {
                 self.checker_error_count += 1;
+                self.last_emitted_ruff_code.clear();
                 if !self.cur_frame_emitted_subline && self.last_emitted_ruff_headline == t {
                     acc.folded_lines += 1;
                     return;
@@ -810,6 +863,7 @@ impl PythonParser {
             } else {
                 self.cur_frame_emitted_subline = false;
                 self.last_emitted_ruff_headline.clear();
+                self.last_emitted_ruff_code.clear();
                 if t.starts_with("error[")
                     || t.starts_with("error:")
                     || t.contains(": error:")
@@ -955,6 +1009,19 @@ fn is_full_stmt_caret_underline(prev_line: &str, caret_len: usize) -> bool {
     }
     let code_part = pt.split("  #").next().unwrap_or(pt).trim_ascii_end();
     !code_part.is_empty() && caret_len >= code_part.len()
+}
+
+#[inline]
+fn push_normalized_checker_loc(line: &str, t: &str, loc: &str, acc: &mut DistillAccumulator) {
+    if t.starts_with("--> ") {
+        if line.starts_with("  --> ") && !line[6..].starts_with(' ') {
+            acc.push_diag(line);
+        } else {
+            acc.push_diag(&format!("  --> {loc}"));
+        }
+    } else {
+        acc.push_diag(line);
+    }
 }
 
 fn split_ruff_rule_headline(t: &str) -> Option<(&str, bool)> {

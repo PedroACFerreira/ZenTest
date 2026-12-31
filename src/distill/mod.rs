@@ -79,7 +79,7 @@ impl Hasher for IdentityU64Hasher {
     }
 }
 
-type FastU64Set = HashSet<u64, BuildHasherDefault<IdentityU64Hasher>>;
+pub(crate) type FastU64Set = HashSet<u64, BuildHasherDefault<IdentityU64Hasher>>;
 
 #[derive(Default)]
 pub(crate) struct DistillAccumulator {
@@ -717,7 +717,7 @@ pub(crate) trait LanguageParser {
 
 enum ParserImpl {
     Rust(rust::RustParser),
-    Python(python::PythonParser),
+    Python(Box<python::PythonParser>),
     Js(js::JsParser),
     Go(go::GoParser),
     Generic(GenericParser),
@@ -1229,7 +1229,7 @@ impl StreamDistillEngine {
                 ParserImpl::Rust(rust::RustParser::new(kind))
             }
             RunnerKind::Pytest | RunnerKind::Unittest | RunnerKind::PythonCheck => {
-                ParserImpl::Python(python::PythonParser::new(kind))
+                ParserImpl::Python(Box::new(python::PythonParser::new(kind)))
             }
             RunnerKind::Vitest | RunnerKind::Jest | RunnerKind::JsCheck => {
                 ParserImpl::Js(js::JsParser::new(kind))
@@ -1258,7 +1258,7 @@ impl StreamDistillEngine {
                 feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk)
             }
             ParserImpl::Python(p) => {
-                feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk)
+                feed_chunk_typed(p.as_mut(), acc, partial, line_scratch, is_stderr, chunk)
             }
             ParserImpl::Js(p) => feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk),
             ParserImpl::Go(p) => feed_chunk_typed(p, acc, partial, line_scratch, is_stderr, chunk),
@@ -1444,9 +1444,10 @@ impl StreamDistillEngine {
         let total_folded = (self.acc.folded_lines + self.acc.warnings.folded_duplicates()) as u64;
         if let Some(id) = run_id {
             if total_folded > 2 || (total_folded > 0 && self.acc.warnings.folded_duplicates() > 0) {
+                let folded_kind = if self.acc.passed > 0 { "passing lines" } else { "lines" };
                 let _ = writeln!(
                     out,
-                    "[ztest: {} passing lines folded | raw: ztest log {id}]",
+                    "[ztest: {} {folded_kind} folded | raw: ztest log {id}]",
                     format_thousands(total_folded)
                 );
             } else if self.acc.diag_capped || self.acc.passthrough_omitted > 0 {

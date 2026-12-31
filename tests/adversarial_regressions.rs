@@ -2171,3 +2171,141 @@ exit 1
         "expected 5/5 captured logs verified, got:\n{s_ver}"
     );
 }
+
+#[test]
+fn round22_interleaved_ruff_backrefs_e501_cascades_and_trailer_wording() {
+    let scratch = TestScratchDir::new("r22_ruff_interleaved_e501");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("ruff"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+I001 [*] Import block is un-sorted or un-formatted
+    --> app/a.py:1009:1
+     |
+1009 | import sys, os
+     | ^^^^^^^^^^^^^^
+     |
+help: Organize imports
+
+BLE001 Do not catch blind exception: `Exception`
+    --> app/a.py:1040:12
+     |
+1040 |     except Exception:
+     |            ^^^^^^^^^
+     |
+
+I001 [*] Import block is un-sorted or un-formatted
+ --> app/b.py:3:1
+  |
+3 | import re
+  | ^^^^^^^^^
+  |
+help: Organize imports
+
+BLE001 Do not catch blind exception: `Exception`
+    --> app/b.py:1200:12
+     |
+1200 |     except Exception:
+     |            ^^^^^^^^^
+     |
+
+BLE001 Do not catch blind exception: `Exception`
+    --> app/b.py:1250:12
+     |
+1250 |     except Exception:
+     |            ^^^^^^^^^
+     |
+
+UP006 [*] Use `dict` instead of `Dict` for type annotation
+  --> app/b.py:10:5
+   |
+10 | x: Dict[str, int]
+   |    ^^^^
+   |
+
+UP006 [*] Use `list` instead of `List` for type annotation
+  --> app/b.py:11:5
+   |
+11 | y: List[str]
+   |    ^^^^
+   |
+
+UP006 [*] Use `dict` instead of `Dict` for type annotation
+  --> app/b.py:12:5
+   |
+12 | z: Dict[str, str]
+   |    ^^^^
+   |
+
+E501 Line too long (92 > 88)
+  --> app/c.py:10:89
+   |
+10 | x = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+   |                                                                                         ^^^^
+   |
+
+E501 Line too long (105 > 88)
+  --> app/c.py:20:89
+   |
+20 | y = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+   |                                                                                         ^^^^^^^^^^^^^^^^^
+   |
+
+E501 Line too long (92 > 88)
+  --> app/c.py:30:89
+   |
+30 | z = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+   |                                                                                         ^^^^
+   |
+
+Found 11 errors.
+[*] 5 fixable with the `--fix` option.
+EOF
+exit 1
+"#,
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "."])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        // Single-variant interleaved rules print full prose once, then `<CODE>:` / `<CODE> [*]:`
+        s.matches("I001 [*] Import block is un-sorted or un-formatted").count() == 1
+            && s.contains("\nI001 [*]:\n  --> app/b.py:3:1\n")
+            && s.matches("help: Organize imports").count() == 1
+            && s.matches("BLE001 Do not catch blind exception: `Exception`").count() == 1
+            && s.contains("\nBLE001:\n  --> app/b.py:1200:12\n  --> app/b.py:1250:12\n")
+            // Multi-variant rules (`dict` vs `list`) keep full disambiguating headline when interleaved
+            && s.matches("UP006 [*] Use `dict` instead of `Dict` for type annotation").count() == 2
+            && s.matches("UP006 [*] Use `list` instead of `List` for type annotation").count() == 1
+            // Already-seen `E501` lengths collapse into consecutive `-->` spans
+            && s.matches("E501 Line too long (92 > 88)").count() == 1
+            && s.contains("  --> app/c.py:30:89")
+            // Uniform 2-space `  -->` indentation and non-passing trailer wording
+            && !s.contains("    --> ")
+            && s.contains("lines folded | raw: ztest log ")
+            && !s.contains("passing lines folded"),
+        "expected compact interleaved Ruff back-refs, E501 dedup, 2-space `-->`, and `lines folded` trailer, got:\n{s}"
+    );
+
+    let out_ver = Command::new(ztest_bin())
+        .args(["--verify", "--all"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out_ver.status.success(),
+        "`ztest --verify --all` failed:\n{}",
+        String::from_utf8_lossy(&out_ver.stderr)
+    );
+}
