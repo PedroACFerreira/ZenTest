@@ -188,7 +188,7 @@ pub(crate) fn detect_runner(tool_name: &str, args: &[OsString]) -> RunnerKind {
         "cargo" => classify_cargo(eff_args),
         "cargo-clippy" | "clippy-driver" => RunnerKind::CargoCheck,
         "cargo-nextest" | "nextest" => RunnerKind::CargoNextest,
-        "pytest" | "py.test" => RunnerKind::Pytest,
+        s if is_pytest_exe(s) => RunnerKind::Pytest,
         "ruff" | "ty" => {
             if matches!(
                 first_positional_skipping_values(eff_args, RUFF_TY_PRE_SUB_VAL_FLAGS),
@@ -702,6 +702,17 @@ fn py_mod_to_kind(m: &str) -> RunnerKind {
     }
 }
 
+#[inline]
+fn is_pytest_exe(s: &str) -> bool {
+    if matches!(s, "pytest" | "py.test") {
+        return true;
+    }
+    if let Some(suf) = s.strip_prefix("pytest-").or_else(|| s.strip_prefix("pytest")) {
+        return !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    false
+}
+
 fn classify_python_dash_m(args: &[OsString]) -> RunnerKind {
     let mut i = 0usize;
     while i < args.len() {
@@ -904,7 +915,7 @@ pub(crate) fn has_machine_or_interactive_flag(tool_name: &str, args: &[OsString]
     let (raw_eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
     let mut lb = [0u8; 32];
     let eff_tool = lower_ascii_stack(raw_eff_tool, &mut lb);
-    let is_pytest = matches!(eff_tool, "pytest" | "py.test")
+    let is_pytest = is_pytest_exe(eff_tool)
         || (is_python_exe(eff_tool) && classify_python_dash_m(eff_args) == RunnerKind::Pytest);
     let is_checker_tool = matches!(
         eff_tool,
@@ -1310,12 +1321,32 @@ fn parse_log_args(rest: &[OsString]) -> Result<Action, String> {
 fn parse_wrapper_args(rest: &[OsString]) -> Result<(Option<PathBuf>, Vec<String>), String> {
     let (mut dir, mut tools, mut i) = (None, Vec::new(), 0);
     while i < rest.len() {
-        match rest[i].to_str().unwrap_or("") {
+        let cur = rest[i].to_str().unwrap_or("");
+        match cur {
             "--dir" => {
                 i += 1;
                 dir = Some(PathBuf::from(
                     rest.get(i).ok_or_else(|| "expected directory after `--dir`".to_string())?,
                 ));
+            }
+            "--tools" => {
+                i += 1;
+                let csv = rest
+                    .get(i)
+                    .and_then(|x| x.to_str())
+                    .ok_or_else(|| "expected tool list after `--tools`".to_string())?;
+                for t in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    tools.push(t.to_string());
+                }
+            }
+            _ if cur.starts_with("--dir=") => {
+                dir = Some(PathBuf::from(&cur["--dir=".len()..]));
+            }
+            _ if cur.starts_with("--tools=") => {
+                for t in cur["--tools=".len()..].split(',').map(str::trim).filter(|t| !t.is_empty())
+                {
+                    tools.push(t.to_string());
+                }
             }
             s if !s.starts_with('-') => tools.push(s.to_string()),
             other => return Err(format!("unknown wrapper option `{other}`")),

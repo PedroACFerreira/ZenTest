@@ -125,34 +125,57 @@ impl TestBuffer {
         let mut seen_info = 0usize;
         let mut folded_info = 0usize;
 
+        let mut all_lines = Vec::with_capacity(self.head.len() + self.tail.len() + 1);
         for (i, l) in self.head.drain(..).enumerate() {
             if i == 0 && omit_run_header && l.starts_with("=== RUN ") {
                 acc.folded_lines += 1;
                 continue;
             }
-            if fold_klog_info && is_klog_info_line(l.trim_ascii()) {
-                seen_info += 1;
-                if seen_info > 1 {
-                    folded_info += 1;
-                    continue;
-                }
-            }
-            acc.push_diag(&l);
+            all_lines.push((false, l));
         }
-        if self.omitted > 0 {
-            acc.push_diag(&format!("    ... [{} test log lines omitted]", self.omitted));
-            acc.folded_lines += self.omitted;
+        let omitted_marker_idx = if self.omitted > 0 {
+            let n = self.omitted;
             self.omitted = 0;
-        }
+            acc.folded_lines += n;
+            all_lines.push((true, format!("    ... [{n} test log lines omitted]")));
+            Some(all_lines.len() - 1)
+        } else {
+            None
+        };
         for l in self.tail.drain(..) {
-            if fold_klog_info && is_klog_info_line(l.trim_ascii()) {
+            all_lines.push((false, l));
+        }
+
+        for idx in 0..all_lines.len() {
+            if Some(idx) == omitted_marker_idx {
+                acc.push_diag(&all_lines[idx].1);
+                continue;
+            }
+            let l = &all_lines[idx].1;
+            let t = l.trim_ascii();
+            if fold_klog_info && is_klog_info_line(t) {
                 seen_info += 1;
                 if seen_info > 1 {
                     folded_info += 1;
                     continue;
                 }
             }
-            acc.push_diag(&l);
+            if is_testify_redundant_test_line(l, t, &self.name) {
+                acc.folded_lines += 1;
+                continue;
+            }
+            if idx + 1 < all_lines.len()
+                && !all_lines[idx + 1].0
+                && is_empty_go_loc_duplicated_by_error_trace(
+                    l,
+                    t,
+                    all_lines[idx + 1].1.trim_ascii(),
+                )
+            {
+                acc.folded_lines += 1;
+                continue;
+            }
+            acc.push_diag(l);
         }
         if folded_info > 0 {
             acc.push_diag(&format!("    ... [{folded_info} info log lines folded]"));
@@ -186,6 +209,8 @@ pub(crate) struct GoParser {
     total_arena_bytes: usize,
     in_panic_or_build_err: bool,
     in_post_fail_detail: bool,
+    last_failed_name: String,
+    pending_post_fail_loc: Option<String>,
     in_race_report: bool,
 }
 
@@ -200,6 +225,8 @@ impl GoParser {
             total_arena_bytes: 0,
             in_panic_or_build_err: false,
             in_post_fail_detail: false,
+            last_failed_name: String::new(),
+            pending_post_fail_loc: None,
             in_race_report: false,
         }
     }
@@ -291,6 +318,13 @@ impl LanguageParser for GoParser {
         }
 
         let trimmed = line.trim_ascii();
+        if let Some(prev) = self.pending_post_fail_loc.take() {
+            if is_empty_go_loc_duplicated_by_error_trace(&prev, prev.trim_ascii(), trimmed) {
+                acc.folded_lines += 1;
+            } else {
+                acc.push_diag(&prev);
+            }
+        }
 
         // Go `-race` report (`==================`, `WARNING: DATA RACE`, ..., `==================`).
         // Only the WARNING line opens a report, so a lone separator never swallows counts or targets.
@@ -380,6 +414,8 @@ impl LanguageParser for GoParser {
                 self.free_slots.push(idx);
             }
             self.in_post_fail_detail = true;
+            self.last_failed_name.clear();
+            self.last_failed_name.push_str(name);
             acc.failed += 1;
             acc.saw_structured_summary = true;
             acc.record_failed_target(name);
@@ -420,7 +456,10 @@ impl LanguageParser for GoParser {
             self.in_panic_or_build_err = false;
             self.flush_all_active_as_failed(acc);
             acc.saw_structured_summary = true;
-            if line.starts_with("FAIL\t") {
+            if line.starts_with("FAIL\t")
+                && !((line.ends_with("[build failed]") || line.ends_with("[setup failed]"))
+                    && acc.has_diag())
+            {
                 acc.push_diag(line);
             } else {
                 acc.folded_lines += 1;
@@ -457,6 +496,14 @@ impl LanguageParser for GoParser {
         // and are always indented (` ` or `\t`); an unindented line starts subsequent test/package output.
         if self.in_post_fail_detail {
             if line.is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+                if is_testify_redundant_test_line(line, trimmed, &self.last_failed_name) {
+                    acc.folded_lines += 1;
+                    return;
+                }
+                if line.starts_with("    ") && trimmed.ends_with(':') && trimmed.contains(".go:") {
+                    self.pending_post_fail_loc = Some(line.to_string());
+                    return;
+                }
                 acc.push_diag(line);
                 return;
             }
@@ -489,6 +536,9 @@ impl LanguageParser for GoParser {
     }
 
     fn finish(&mut self, exit_code: i32, acc: &mut DistillAccumulator) {
+        if let Some(prev) = self.pending_post_fail_loc.take() {
+            acc.push_diag(&prev);
+        }
         if self.kind == RunnerKind::GoCheck {
             acc.saw_structured_summary = true;
         }
@@ -535,6 +585,42 @@ fn is_glog_or_klog_line(trimmed: &str) -> bool {
 #[inline]
 fn is_klog_info_line(trimmed: &str) -> bool {
     trimmed.starts_with('I') && is_glog_or_klog_line(trimmed)
+}
+
+/// Folds `stretchr/testify`'s `\tTest:       \t<TestName>` line when `<TestName>` literally matches
+/// the failing Go test name already emitted on `--- FAIL: <TestName>`.
+#[inline]
+fn is_testify_redundant_test_line(line: &str, trimmed: &str, expected_test_name: &str) -> bool {
+    !expected_test_name.is_empty()
+        && (line.starts_with(' ') || line.starts_with('\t'))
+        && trimmed.strip_prefix("Test:").is_some_and(|rest| rest.trim_ascii() == expected_test_name)
+}
+
+/// Folds Go's empty `    <basename>.go:<line>:` header stub when the very next line is a `testify`
+/// `Error Trace:` line ending in the exact same `<basename>.go:<line>` with its full path.
+#[inline]
+fn is_empty_go_loc_duplicated_by_error_trace(
+    line: &str,
+    trimmed: &str,
+    next_trimmed: &str,
+) -> bool {
+    if !(line.starts_with("    ") || line.starts_with('\t')) {
+        return false;
+    }
+    let Some(loc_no_colon) = trimmed.strip_suffix(':') else {
+        return false;
+    };
+    if loc_no_colon.contains([' ', '\t']) || !loc_no_colon.contains(".go:") {
+        return false;
+    }
+    let Some(trace_rhs) = next_trimmed.strip_prefix("Error Trace:") else {
+        return false;
+    };
+    let trace_path = trace_rhs.trim_ascii();
+    let Some(prefix) = trace_path.strip_suffix(loc_no_colon) else {
+        return false;
+    };
+    prefix.is_empty() || prefix.ends_with(['/', '\\'])
 }
 
 /// Result lines that end a `-race` report whose closing separator never arrived.

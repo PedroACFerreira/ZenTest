@@ -868,3 +868,500 @@ exit 1
         "`uv --directory sub run pytest` must not clear root `.ztfail` target"
     );
 }
+
+#[test]
+fn round15_16_fleet_telemetry_distill_monorepo_check_nextest_spaces_and_gc() {
+    let scratch = TestScratchDir::new("r15-16-telemetry");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{sys_path}", bin_dir.display());
+
+    // 1. Ruff `[*] ` redundant `help: Remove ...` folding vs informative `help:` preservation
+    write_executable(
+        &bin_dir.join("ruff"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+F401 [*] `scrapers.doc_sources.v2_portals.digitalnz_v2_r5_meta.norm_token` imported but unused
+  --> src/a.py:12:40
+   |
+12 | from scrapers.doc_sources.v2_portals.digitalnz_v2_r5_meta import norm_token
+   |                                                                  ^^^^^^^^^^
+   |
+help: Remove unused import: `scrapers.doc_sources.v2_portals.digitalnz_v2_r5_meta.norm_token`
+
+UP035 [*] `typing.List` is deprecated, use `list` instead
+  --> src/a.py:13:1
+   |
+13 | from typing import List
+   | ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+help: Import from `collections.abc` instead
+
+Found 2 errors.
+[*] 2 fixable with the `--fix` option.
+EOF
+exit 1
+"#,
+    );
+    let ruff_out = Command::new(ztest_bin())
+        .args(["run", "ruff", "check", "src/a.py"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rs = String::from_utf8_lossy(&ruff_out.stdout);
+    assert!(
+        rs.contains("F401 [*] `scrapers.doc_sources.v2_portals.digitalnz_v2_r5_meta.norm_token`")
+            && !rs.contains("help: Remove unused import:")
+            && rs.contains("help: Import from `collections.abc` instead"),
+        "expected redundant Remove help folded and informative help preserved, got:\n{rs}"
+    );
+
+    // 2. `uvx ruff check` distills via PythonCheck, while `uvx unknown-cli` passes through byte-for-byte
+    write_executable(
+        &bin_dir.join("uvx"),
+        r#"#!/usr/bin/env bash
+if [[ "$1" == "ruff" ]]; then
+  echo "All checks passed!"
+  exit 0
+fi
+printf 'RAW_UVX_TOOL:%s\n' "$*"
+"#,
+    );
+    let uvx_ruff = Command::new(ztest_bin())
+        .args(["run", "uvx", "ruff", "check", "."])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&uvx_ruff.stdout).starts_with("PASS "));
+    let wrapper_dir = scratch.path().join("wrappers");
+    let wrap_install = Command::new(ztest_bin())
+        .args(["install-wrappers", "--dir"])
+        .arg(&wrapper_dir)
+        .arg("--tools")
+        .arg("uvx,pytest-3.13")
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(wrap_install.status.success());
+    assert!(
+        wrapper_dir.join("pytest-3.13").exists()
+            && !wrapper_dir.join("pytest-3.ztest-stage").exists(),
+        "dotted wrapper name `pytest-3.13` must preserve full filename without clobbering extension"
+    );
+    let wrap_path = format!("{}:{path_env}", wrapper_dir.display());
+    let uvx_other = Command::new(wrapper_dir.join("uvx"))
+        .args(["cowsay", "hi"])
+        .env("PATH", &wrap_path)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&uvx_other.stdout), "RAW_UVX_TOOL:cowsay hi\n");
+
+    // 3. Pytest >9 identical root-cause cascade collapse, `_ _ _ _` folding, multi-line `def` sig,
+    // `importlib` collection frame folding, and sub-expr vs full-stmt PEP-657 caret handling
+    write_executable(
+        &bin_dir.join("pytest"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+=== test session starts ===
+collected 15 items
+=== ERRORS ===
+____________ ERROR collecting tests/test_bad_import.py _____________
+ImportError while importing test module '/repo/tests/test_bad_import.py'.
+Hint: make sure your test modules/packages have valid Python names.
+Traceback:
+/usr/lib64/python3.14/importlib/__init__.py:88: in import_module
+    return _bootstrap._gcd_import(name[level:], package, level)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/test_bad_import.py:4: in <module>
+    from missing_pkg import thing  # noqa: F401
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E   ModuleNotFoundError: No module named 'missing_pkg'
+=== FAILURES ===
+________________________ test_multiline_sig ________________________
+
+    def test_multiline_sig(
+        fixture_alpha: int,
+        fixture_beta: str,
+    ) -> None:
+        a = 1
+        b = 2
+        c = 3
+        d = 4
+        e = 5
+        f = 6
+        g = 7
+>       assert (a + b) == (f + g)
+E       assert 3 == 13
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _
+helper.py:9: in check_sub
+    return left.val + right.val
+                      ^^^^^^^^^
+E   AttributeError: 'NoneType' object has no attribute 'val'
+EOF
+for i in $(seq 1 14); do
+cat <<EOF
+________________________ test_dup_${i} ________________________
+
+    def test_dup_${i}():
+        x = 1
+        y = 2
+        z = 3
+>       assert shared_helper() == 42
+E       AssertionError: shared root cause boom
+
+tests/test_dup.py:50: AssertionError
+EOF
+done
+cat <<'EOF'
+=== short test summary info ===
+ERROR tests/test_bad_import.py
+FAILED tests/test_sig.py::test_multiline_sig - AttributeError
+EOF
+for i in $(seq 1 14); do
+  echo "FAILED tests/test_dup.py::test_dup_${i} - AssertionError"
+done
+echo "!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!"
+echo "=== 15 failed, 1 error in 0.12s ==="
+exit 1
+"#,
+    );
+    let py_out = Command::new(ztest_bin())
+        .args(["run", "pytest"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let ps = String::from_utf8_lossy(&py_out.stdout);
+    assert!(
+        ps.contains("fixture_beta: str,")
+            && ps.contains(") -> None:")
+            && ps.contains("setup lines folded]")
+            && !ps.contains("_ _ _ _ _ _ _ _ _ _")
+            && !ps.contains("importlib/__init__.py:88: in import_module")
+            && !ps.contains("Hint: make sure your test modules/packages")
+            && !ps.contains("    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n")
+            && ps.contains("                      ^^^^^^^^^")
+            && ps.contains("[+4 more tests failed with same root cause as test_dup_1 -> tests/test_dup.py:50: AssertionError]")
+            && ps.contains("FAILED tests/test_dup.py::test_dup_14"),
+        "unexpected pytest Round 15/16 distillation:\n{ps}"
+    );
+
+    // 4. `cargo nextest` `stdout ───` outer libtest envelope strip + space-containing test names in `.ztfail`
+    // + `rustc` per-file `ImportHelp` and global `DefinedHereNote` deduplication
+    let mono_rs = scratch.path().join("mono_rs");
+    fs::create_dir_all(mono_rs.join("core/src")).unwrap();
+    fs::write(
+        mono_rs.join("core/Cargo.toml"),
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(mono_rs.join("core/src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+    Command::new("git").args(["init", "-q"]).current_dir(&mono_rs).status().unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "t@example.com"])
+        .current_dir(&mono_rs)
+        .status()
+        .unwrap();
+    Command::new("git").args(["config", "user.name", "T"]).current_dir(&mono_rs).status().unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&mono_rs).status().unwrap();
+    Command::new("git")
+        .args(["commit", "-qm", "init nested rust monorepo"])
+        .current_dir(&mono_rs)
+        .status()
+        .unwrap();
+
+    let cargo_log = scratch.path().join("cargo_argv.log");
+    write_executable(
+        &bin_dir.join("cargo"),
+        &format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> '{}'
+if [[ "$1" == "clippy" ]]; then
+  echo "    Checking core v0.1.0"
+  echo "    Finished \`dev\` profile [unoptimized + debuginfo] target(s) in 0.01s"
+  exit 0
+fi
+if [[ "$1" == "check" ]]; then
+  cat <<'EOF'
+error[E0433]: cannot find type `Command` in this scope
+  --> tests/a.rs:10:13
+   |
+10 |     let _ = Command::new("ls");
+   |             ^^^^^^^ use of undeclared type `Command`
+   |
+help: consider importing this struct
+   |
+ 1 + use std::process::Command;
+   |
+
+error[E0433]: cannot find type `Command` in this scope
+  --> tests/a.rs:20:13
+   |
+20 |     let _ = Command::new("pwd");
+   |             ^^^^^^^ use of undeclared type `Command`
+   |
+help: consider importing this struct
+   |
+ 1 + use std::process::Command;
+   |
+
+error[E0433]: cannot find type `Command` in this scope
+  --> tests/b.rs:5:13
+   |
+ 5 |     let _ = Command::new("id");
+   |             ^^^^^^^ use of undeclared type `Command`
+   |
+help: consider importing this struct
+   |
+ 1 + use std::process::Command;
+   |
+
+error[E0308]: mismatched types
+  --> tests/a.rs:30:12
+   |
+30 |     helper(None);
+   |     ------ ^^^^ expected `bool`, found `Option<_>`
+note: function defined here
+  --> src/lib.rs:48:8
+   |
+48 | pub fn helper(flag: bool) {{}}
+   |        ^^^^^^
+
+error[E0308]: mismatched types
+  --> tests/b.rs:31:12
+   |
+31 |     helper(None);
+   |     ------ ^^^^ expected `bool`, found `Option<_>`
+note: function defined here
+  --> src/lib.rs:48:8
+   |
+48 | pub fn helper(flag: bool) {{}}
+   |        ^^^^^^
+
+For more information about an error, try `rustc --explain E0308`.
+error: could not compile `core` due to 5 previous errors
+EOF
+  exit 101
+fi
+if [[ "$1" == "nextest" ]]; then
+  if echo "$*" | grep -q -- "queries/join.slt :: inner join"; then
+    echo "     Summary [   0.004s] 1 test run: 1 passed, 0 skipped"
+    exit 0
+  fi
+  cat <<'EOF'
+        FAIL [   0.012s] ( 1/2) core::slt queries/join.slt :: inner join
+  stdout ───
+
+    running 1 test
+    user diagnostic line: row mismatch on key=7
+    test queries/join.slt :: inner join ... FAILED
+
+    failures:
+
+    failures:
+        queries/join.slt :: inner join
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+  stderr ───
+    thread 'main' panicked at tests/slt.rs:14:5:
+    slt failed
+     Summary [   0.012s] 1/2 tests run: 0 passed, 1 failed, 0 skipped
+EOF
+  exit 100
+fi
+exit 0
+"#,
+            cargo_log.display()
+        ),
+    );
+    write_executable(&bin_dir.join("cargo-nextest"), "#!/usr/bin/env bash\nexit 0\n");
+
+    // 4a. `rustc` sub-block dedup: `1 + use std::process::Command;` emitted TWICE (once for `tests/a.rs`,
+    // once for `tests/b.rs`, NOT 3 times!), and `src/lib.rs:48:8` emitted ONCE across the whole run!
+    let rc_out = Command::new(ztest_bin())
+        .args(["run", "cargo", "check"])
+        .current_dir(&mono_rs)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let rcs = String::from_utf8_lossy(&rc_out.stdout);
+    assert_eq!(
+        rcs.matches("use std::process::Command;").count(),
+        2,
+        "expected per-file ImportHelp emitted once for tests/a.rs and once for tests/b.rs:\n{rcs}"
+    );
+    assert_eq!(
+        rcs.matches("--> src/lib.rs:48:8").count(),
+        1,
+        "expected DefinedHereNote `--> src/lib.rs:48:8` emitted once across run:\n{rcs}"
+    );
+    assert!(!rcs.contains("For more information about an error"));
+
+    // 4b. `cargo nextest` space-containing custom-harness test name + `stdout ───` wrapper strip
+    let nx_fail = Command::new(ztest_bin())
+        .args(["test"])
+        .current_dir(&mono_rs)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let nxs = String::from_utf8_lossy(&nx_fail.stdout);
+    assert!(
+        nxs.contains("user diagnostic line: row mismatch on key=7")
+            && !nxs.contains("running 1 test")
+            && !nxs.contains("test result: FAILED. 0 passed; 1 failed"),
+        "expected outer libtest envelope stripped around user stdout:\n{nxs}"
+    );
+    let nx_rerun = Command::new(ztest_bin())
+        .args(["failed"])
+        .current_dir(&mono_rs)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        nx_rerun.status.code(),
+        Some(0),
+        "`ztest failed` must pass full space-containing nextest target `queries/join.slt :: inner join`, stdout:\n{}",
+        String::from_utf8_lossy(&nx_rerun.stdout)
+    );
+
+    // 4c. `ztest check` discovers nested `core/Cargo.toml` in monorepo with no root `Cargo.toml`
+    let chk1 = Command::new(ztest_bin())
+        .args(["check"])
+        .current_dir(&mono_rs)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert_eq!(chk1.status.code(), Some(0));
+    let logged_cargo = fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        logged_cargo.contains("clippy --manifest-path") && logged_cargo.contains("core/Cargo.toml"),
+        "expected `ztest check` to run clippy on nested `core/Cargo.toml`, got:\n{logged_cargo}"
+    );
+
+    // 4d. `ztest quick` narrows `--test alpha` inside nested `core/tests/` when only `core/tests/alpha.rs` changes
+    fs::create_dir_all(mono_rs.join("core/tests")).unwrap();
+    fs::write(mono_rs.join("core/tests/alpha.rs"), "#[test] fn a() {}\n").unwrap();
+    fs::write(mono_rs.join("core/tests/beta.rs"), "#[test] fn b() {}\n").unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&mono_rs).status().unwrap();
+    Command::new("git")
+        .args(["commit", "-qm", "add nested integration tests"])
+        .current_dir(&mono_rs)
+        .status()
+        .unwrap();
+    fs::write(mono_rs.join("core/tests/alpha.rs"), "#[test] fn a() { assert_eq!(1, 1); }\n")
+        .unwrap();
+    let _ = fs::write(&cargo_log, "");
+    let _ = Command::new(ztest_bin())
+        .args(["quick"])
+        .current_dir(&mono_rs)
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let quick_logged = fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        quick_logged.contains("--test alpha") && !quick_logged.contains("--test beta"),
+        "expected `ztest quick` on nested monorepo to narrow to `--test alpha`, got:\n{quick_logged}"
+    );
+
+    // 5. Go `stretchr/testify` redundant `Test:` + empty `<base>.go:<line>:` stub + `[build failed]` folding
+    write_executable(
+        &bin_dir.join("go"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF'
+# example.com/pkg/broken
+pkg/broken/bad.go:9:2: undefined: missingSym
+FAIL	example.com/pkg/broken [build failed]
+=== RUN   TestSuiteWidget
+--- FAIL: TestSuiteWidget (0.01s)
+    widget_test.go:44: 
+        	Error Trace:	/work/pkg/ok/widget_test.go:44
+        	Error:      	Not equal: 1 != 2
+        	Test:       	TestSuiteWidget
+FAIL
+FAIL	example.com/pkg/ok	0.012s
+EOF
+exit 1
+"#,
+    );
+    let go_out = Command::new(ztest_bin())
+        .args(["run", "go", "test", "./..."])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let gs = String::from_utf8_lossy(&go_out.stdout);
+    assert!(
+        gs.contains("pkg/broken/bad.go:9:2: undefined: missingSym")
+            && !gs.contains("[build failed]")
+            && gs.contains("Error Trace:\t/work/pkg/ok/widget_test.go:44")
+            && !gs.contains("widget_test.go:44: \n")
+            && !gs.contains("Test:       \tTestSuiteWidget"),
+        "unexpected Go testify/[build failed] distillation:\n{gs}"
+    );
+
+    // 6. `oxlint` per-site `help:` warning dedup + short-failure trailer omission
+    write_executable(
+        &bin_dir.join("oxlint"),
+        r#"#!/usr/bin/env bash
+if [[ "$1" == "--fail-short" ]]; then
+  echo "src/x.ts:3:5: error eslint(no-debugger): `debugger` statement is not allowed"
+  echo "Found 0 warnings and 1 error."
+  exit 1
+fi
+echo "src/a.ts:10:5: warning unicorn(prefer-set-has): `ALLOWED_A` should be a `Set` help: Replace `ALLOWED_A.includes(x)` with `ALLOWED_A.has(x)`"
+echo "src/b.ts:22:9: warning unicorn(prefer-set-has): `ALLOWED_A` should be a `Set` help: Replace `ALLOWED_A.includes(y)` with `ALLOWED_A.has(y)`"
+echo "Found 2 warnings and 0 errors."
+exit 0
+"#,
+    );
+    let ox_pass = Command::new(ztest_bin())
+        .args(["run", "oxlint"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let oxs = String::from_utf8_lossy(&ox_pass.stdout);
+    assert!(
+        oxs.contains("[x2] warning unicorn(prefer-set-has):") && !oxs.contains("help: Replace"),
+        "expected per-site `help:` stripped so repeated rule collapses into [x2], got:\n{oxs}"
+    );
+    let ox_short_fail = Command::new(ztest_bin())
+        .args(["run", "oxlint", "--fail-short"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let oxfs = String::from_utf8_lossy(&ox_short_fail.stdout);
+    assert!(
+        !oxfs.contains("[ztest:"),
+        "1-error failure with <=2 folded lines must omit 50B `[ztest: ...]` trailer:\n{oxfs}"
+    );
+
+    // 7. `ztest --cache --gc` sweeps legacy `FORMAT_VERSION = 2` / corrupt `.ztfail` blobs immediately
+    let state_dir = cache_dir.join("v1/state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let legacy_blob = state_dir.join("deadbeef00000000.rust.ztfail");
+    fs::write(&legacy_blob, b"ZTESTF\x02\x00legacy-v2-payload-bytes-0123456789abcdef").unwrap();
+    assert!(legacy_blob.exists());
+    let gc_out = Command::new(ztest_bin())
+        .args(["--cache", "--gc"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(gc_out.status.success());
+    assert!(
+        !legacy_blob.exists(),
+        "`ztest --cache --gc` must sweep unreadable / legacy FORMAT_VERSION < 3 `.ztfail` blobs"
+    );
+}

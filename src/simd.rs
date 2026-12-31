@@ -46,7 +46,7 @@ fn x86_simd_level() -> u8 {
     detected
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline(always)]
 unsafe fn neon_nibble_mask(eq: core::arch::aarch64::uint8x16_t) -> u64 {
     use core::arch::aarch64::*;
@@ -79,27 +79,59 @@ pub(crate) fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
         }
         unsafe { find_byte_sse2(buf, needle) }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         unsafe { find_byte_neon(buf, needle) }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         buf.iter().position(|&b| b == needle)
     }
 }
 
-/// Finds the last occurrence of `needle` in `buf` (SIMD reverse scan on `x86_64`).
+/// Finds the last occurrence of `needle` in `buf` (SIMD reverse scan on `x86_64` & `aarch64`).
 #[inline(always)]
 pub(crate) fn rfind_byte(buf: &[u8], needle: u8) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
         unsafe { rfind_byte_sse2(buf, needle) }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        unsafe { rfind_byte_neon(buf, needle) }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         buf.iter().rposition(|&b| b == needle)
     }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+unsafe fn rfind_byte_neon(buf: &[u8], needle: u8) -> Option<usize> {
+    use core::arch::aarch64::*;
+    let vn = unsafe { vdupq_n_u8(needle) };
+    let ptr = buf.as_ptr();
+    let mut end = buf.len();
+    while end >= 16 {
+        let off = end - 16;
+        let m = unsafe { neon_nibble_mask(vceqq_u8(vld1q_u8(ptr.add(off)), vn)) };
+        if m != 0 {
+            return Some(off + 15 - ((m.leading_zeros() >> 2) as usize));
+        }
+        end = off;
+    }
+    if buf.len() >= 16 && end > 0 {
+        let m = unsafe { neon_nibble_mask(vceqq_u8(vld1q_u8(ptr), vn)) };
+        return (m != 0).then(|| 15 - ((m.leading_zeros() >> 2) as usize));
+    }
+    buf[..end].iter().rposition(|&b| b == needle)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -211,7 +243,7 @@ unsafe fn find_byte_sse2(buf: &[u8], needle: u8) -> Option<usize> {
     buf[off..].iter().position(|&b| b == needle).map(|r| off + r)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline]
 unsafe fn find_byte_neon(buf: &[u8], needle: u8) -> Option<usize> {
     use core::arch::aarch64::*;
@@ -248,11 +280,14 @@ pub(crate) fn first_control_byte(line: &[u8]) -> Option<usize> {
         }
         unsafe { first_control_sse2(line) }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         unsafe { first_control_neon(line) }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         first_control_scalar(line)
     }
@@ -366,7 +401,7 @@ unsafe fn first_control_sse2(line: &[u8]) -> Option<usize> {
     first_control_scalar(&line[off..]).map(|r| off + r)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 #[inline]
 unsafe fn first_control_neon(line: &[u8]) -> Option<usize> {
     use core::arch::aarch64::*;
@@ -384,6 +419,16 @@ unsafe fn first_control_neon(line: &[u8]) -> Option<usize> {
             return Some(off + ((m.trailing_zeros() >> 2) as usize));
         }
         off += 16;
+    }
+    if line.len() >= 16 && off < line.len() {
+        let tail_off = line.len() - 16;
+        let v = unsafe { vld1q_u8(line.as_ptr().add(tail_off)) };
+        let m = unsafe {
+            let a = vorrq_u8(vceqq_u8(v, vesc), vceqq_u8(v, vcr));
+            let b = vorrq_u8(vceqq_u8(v, vbs), vceqq_u8(v, vbel));
+            neon_nibble_mask(vorrq_u8(a, b))
+        };
+        return (m != 0).then(|| tail_off + ((m.trailing_zeros() >> 2) as usize));
     }
     first_control_scalar(&line[off..]).map(|r| off + r)
 }
@@ -611,7 +656,7 @@ fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
         }
         bytes[i..].iter().all(|&b| b < 0x80)
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         use core::arch::aarch64::*;
         let (len, ptr) = (bytes.len(), bytes.as_ptr());
@@ -622,9 +667,15 @@ fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
             }
             i += 16;
         }
+        if len >= 16 && i < len {
+            return unsafe { vmaxvq_u8(vld1q_u8(ptr.add(len - 16))) } < 0x80;
+        }
         bytes[i..].iter().all(|&b| b < 0x80)
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         let (chunks, rem) = bytes.as_chunks::<8>();
         chunks.iter().all(|ch| (u64::from_ne_bytes(*ch) & 0x8080_8080_8080_8080) == 0)
@@ -988,11 +1039,14 @@ pub(crate) fn scan_lines_batch(
         }
         unsafe { scan_lines_batch_sse2(window, out) }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         unsafe { scan_lines_batch_neon(window, out) }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         scan_lines_batch_scalar(window, out)
     }
@@ -1160,7 +1214,7 @@ unsafe fn scan_lines_batch_sse2(
     finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 unsafe fn scan_lines_batch_neon(
     window: &[u8],
     out: &mut [LineDesc; LINE_BATCH_CAP],
@@ -1241,7 +1295,10 @@ unsafe fn scan_lines_batch_neon(
     finish_batch_scalar_tail(window, off, count, line_start, line_first_ctl, line_flags, out)
 }
 
-#[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(
+    any(target_arch = "x86_64", all(target_arch = "aarch64", target_endian = "little")),
+    allow(dead_code)
+)]
 fn scan_lines_batch_scalar(window: &[u8], out: &mut [LineDesc; LINE_BATCH_CAP]) -> (usize, usize) {
     finish_batch_scalar_tail(window, 0, 0, 0, NO_CTL, 0, out)
 }

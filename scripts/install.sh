@@ -150,7 +150,7 @@ restore_or_remove_skill() {
 
 if [[ "$MODE" == "uninstall" ]]; then
   echo "Uninstalling ZenTest from $INSTALL_DIR ..."
-  for tool in pytest uv vitest jest nextest cargo-nextest cargo go ruff ty oxlint; do
+  for tool in pytest uv uvx vitest jest nextest cargo-nextest cargo go ruff ty oxlint; do
     restore_or_remove_shim "$tool"
   done
   for skill in \

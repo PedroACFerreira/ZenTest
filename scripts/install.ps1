@@ -76,7 +76,7 @@ function Remove-Binary([string]$Path) {
 function Remove-RetiredBinaries {
     if (-not (Test-Path -LiteralPath $InstallDir)) { return }
     Get-ChildItem -LiteralPath $InstallDir -Force |
-        Where-Object { $_.Name -match '^(ztest|pytest|uv|vitest|jest|nextest|cargo-nextest|cargo|go|ruff|ty|oxlint)\.exe\.retire\.[0-9.]+$' } |
+        Where-Object { $_.Name -match '^(ztest|pytest|uv|uvx|vitest|jest|nextest|cargo-nextest|cargo|go|ruff|ty|oxlint)\.exe\.retire\.[0-9.]+$' } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -102,7 +102,7 @@ function Add-UserPathEntry([string]$Dir) {
 }
 
 if ($Uninstall) {
-    foreach ($tool in @("pytest.exe", "uv.exe", "vitest.exe", "jest.exe", "nextest.exe", "cargo-nextest.exe", "cargo.exe", "go.exe", "ruff.exe", "ty.exe", "oxlint.exe")) {
+    foreach ($tool in @("pytest.exe", "uv.exe", "uvx.exe", "vitest.exe", "jest.exe", "nextest.exe", "cargo-nextest.exe", "cargo.exe", "go.exe", "ruff.exe", "ty.exe", "oxlint.exe")) {
         $target = Join-Path $InstallDir $tool
         if ((Test-Path -LiteralPath $target) -and -not (Test-ZtestBinary $target)) { continue }
         $backup = Get-LatestBackup $target

@@ -37,11 +37,14 @@ pub(crate) struct PythonParser {
     cur_block_has_captured: bool,
     cur_block_nested: bool,
     cur_block_overflowed: bool,
-    /// `(hash, loc_line, joined_e_lines, first_test_name)`
-    seen_root_causes: Vec<(u64, String, String, String)>,
+    /// `(hash, loc_line, joined_e_lines, first_test_name, dup_count, overflow_unflushed)`
+    seen_root_causes: Vec<(u64, String, String, String, usize, usize)>,
     checker_warn_exemplars: Vec<String>,
     in_checker_code_frame: bool,
+    cur_checker_headline: String,
 }
+
+const MAX_INLINE_DUP_ONE_LINERS: usize = 9;
 
 impl PythonParser {
     pub(crate) fn new(kind: RunnerKind) -> Self {
@@ -69,6 +72,18 @@ impl PythonParser {
             seen_root_causes: Vec::new(),
             checker_warn_exemplars: Vec::new(),
             in_checker_code_frame: false,
+            cur_checker_headline: String::new(),
+        }
+    }
+
+    fn flush_root_cause_overflows(&mut self, acc: &mut DistillAccumulator) {
+        for (_, loc_line, _, first_name, _, overflow) in &mut self.seen_root_causes {
+            if *overflow > 0 {
+                acc.push_diag(&format!(
+                    "... [+{overflow} more tests failed with same root cause as {first_name} -> {loc_line}]"
+                ));
+                *overflow = 0;
+            }
         }
     }
 
@@ -120,23 +135,36 @@ impl PythonParser {
             sig_bytes.push(0xff);
             sig_bytes.extend_from_slice(e_joined.as_bytes());
             let h = crate::auth::fast_hash64(&sig_bytes);
-            if let Some((_, _, _, first_name)) = self
+            if let Some((_, _, _, first_name, dup_count, overflow)) = self
                 .seen_root_causes
-                .iter()
-                .find(|(eh, eloc, ee, _)| *eh == h && eloc == &loc_line && ee == &e_joined)
+                .iter_mut()
+                .find(|(eh, eloc, ee, _, _, _)| *eh == h && eloc == &loc_line && ee == &e_joined)
             {
                 let folded = self.cur_block_lines.len();
                 self.cur_block_lines.clear();
                 self.cur_block_bytes = 0;
                 acc.folded_lines += folded;
-                acc.push_diag(&format!(
-                    "___ {} ___ [same failure as {first_name} -> {loc_line}]",
-                    self.cur_block_name
-                ));
+                *dup_count += 1;
+                if *dup_count <= MAX_INLINE_DUP_ONE_LINERS {
+                    acc.push_diag(&format!(
+                        "___ {} ___ [same failure as {first_name} -> {loc_line}]",
+                        self.cur_block_name
+                    ));
+                } else {
+                    *overflow += 1;
+                    acc.folded_lines += 1;
+                }
                 return;
             }
             if self.seen_root_causes.len() < MAX_ROOT_CAUSE_SIGS {
-                self.seen_root_causes.push((h, loc_line, e_joined, self.cur_block_name.clone()));
+                self.seen_root_causes.push((
+                    h,
+                    loc_line,
+                    e_joined,
+                    self.cur_block_name.clone(),
+                    0,
+                    0,
+                ));
             }
         }
 
@@ -231,6 +259,7 @@ impl LanguageParser for PythonParser {
             if inner == "short test summary info" {
                 self.flush_pending_warning(acc);
                 self.flush_failure_block(acc);
+                self.flush_root_cause_overflows(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
                 self.section = PySection::ShortSummary;
@@ -240,6 +269,7 @@ impl LanguageParser for PythonParser {
             if inner == "FAILURES" || inner == "ERRORS" {
                 self.flush_pending_warning(acc);
                 self.flush_failure_block(acc);
+                self.flush_root_cause_overflows(acc);
                 self.in_captured_call = false;
                 self.nested_session_depth = 0;
                 self.section = PySection::FailuresOrErrors;
@@ -253,6 +283,7 @@ impl LanguageParser for PythonParser {
                 }
                 if inner == "warnings summary" {
                     self.flush_failure_block(acc);
+                    self.flush_root_cause_overflows(acc);
                     self.section = PySection::Warnings;
                     acc.folded_lines += 1;
                     return;
@@ -261,6 +292,7 @@ impl LanguageParser for PythonParser {
                     && self.section != PySection::FailuresOrErrors
                 {
                     self.flush_failure_block(acc);
+                    self.flush_root_cause_overflows(acc);
                     self.section = PySection::SessionOrProgress;
                     acc.saw_structured_summary = true;
                     acc.folded_lines += 1;
@@ -268,6 +300,7 @@ impl LanguageParser for PythonParser {
                 }
                 if parse_pytest_final_banner(inner, acc) {
                     self.flush_failure_block(acc);
+                    self.flush_root_cause_overflows(acc);
                     self.section = PySection::SessionOrProgress;
                     acc.folded_lines += 1;
                     return;
@@ -433,6 +466,7 @@ impl LanguageParser for PythonParser {
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
         self.flush_pending_warning(acc);
         self.flush_failure_block(acc);
+        self.flush_root_cause_overflows(acc);
         if self.kind == RunnerKind::PythonCheck {
             acc.saw_structured_summary = true;
         }
@@ -536,12 +570,15 @@ impl PythonParser {
             return;
         }
         if self.in_checker_code_frame {
-            if is_foldable_checker_frame_line(line, t) {
+            if is_foldable_checker_frame_line(line, t)
+                || is_redundant_ruff_remove_help(&self.cur_checker_headline, t)
+            {
                 acc.folded_lines += 1;
                 return;
             }
             if !t.starts_with('|') && !t.starts_with("help:") && !t.starts_with("note:") {
                 self.in_checker_code_frame = false;
+                self.cur_checker_headline.clear();
             }
         }
         if (t.starts_with("warning:") || t.contains(": warning:")) && !t.contains(": error") {
@@ -551,6 +588,12 @@ impl PythonParser {
                 acc.folded_lines += 1;
             }
             return;
+        }
+        if !self.in_checker_code_frame {
+            self.cur_checker_headline.clear();
+            if is_ruff_autofix_headline(t) {
+                self.cur_checker_headline.push_str(t);
+            }
         }
         acc.push_diag(line);
     }
@@ -648,8 +691,56 @@ impl PythonParser {
     }
 }
 
+fn is_pytest_underscore_divider(t: &str) -> bool {
+    t.len() >= 20 && t.contains("_ _") && t.bytes().all(|b| b == b'_' || b == b' ')
+}
+
+#[inline]
+fn is_pure_caret_underline(t: &str) -> bool {
+    t.len() >= 8 && t.bytes().all(|b| b == b'^')
+}
+
+#[inline]
+fn is_full_stmt_caret_underline(prev_line: &str, caret_len: usize) -> bool {
+    let pt = prev_line.trim_ascii();
+    if pt.is_empty() || pt.starts_with('E') || pt.starts_with('>') {
+        return false;
+    }
+    let code_part = pt.split("  #").next().unwrap_or(pt).trim_ascii_end();
+    !code_part.is_empty() && caret_len >= code_part.len()
+}
+
+fn is_ruff_autofix_headline(t: &str) -> bool {
+    let up = t.bytes().take_while(u8::is_ascii_uppercase).count();
+    if !(1..=6).contains(&up) {
+        return false;
+    }
+    let dig = t[up..].bytes().take_while(u8::is_ascii_digit).count();
+    (3..=4).contains(&dig) && t[up + dig..].starts_with(" [*] ")
+}
+
+/// Folds Ruff `help: Remove ...` lines whose backticked target already appeared verbatim in the
+/// preceding `[*] ` auto-fixable headline (e.g. `F401 [*] \`pkg.sym\` imported but unused` followed
+/// by `help: Remove unused import: \`pkg.sym\``), while keeping `help:` lines that suggest new code.
+fn is_redundant_ruff_remove_help(headline: &str, t: &str) -> bool {
+    if headline.is_empty() {
+        return false;
+    }
+    let Some(rest) = t.strip_prefix("help: Remove ") else {
+        return false;
+    };
+    if let Some((_, sym)) = rest.rsplit_once('`')
+        && sym.is_empty()
+        && let Some(open) = rest[..rest.len() - 1].rfind('`')
+    {
+        let quoted = &rest[open..];
+        return quoted.len() >= 3 && headline.contains(quoted);
+    }
+    rest.starts_with("unused `noqa`") && headline.contains("`noqa`")
+}
+
 /// Folds long pytest function-body setup spans (`>= 7` source lines) immediately preceding a
-/// `>   ...` failure pointer line while keeping the `def ...` signature, the 3 lines immediately
+/// `>   ...` failure pointer line while keeping the full `def ...:` signature, the 3 lines immediately
 /// above `>   ...`, and 100% of `>   ...`, `E   ...`, carets, and `<file>.py:<line>:` lines.
 fn emit_trimmed_pytest_block_lines(
     lines: &[String],
@@ -657,7 +748,7 @@ fn emit_trimmed_pytest_block_lines(
     kind: RunnerKind,
     acc: &mut DistillAccumulator,
 ) {
-    if skip_setup_trim || lines.len() < 9 {
+    if skip_setup_trim {
         for l in lines {
             acc.push_diag_with_stack_filter(l, kind);
         }
@@ -676,10 +767,45 @@ fn emit_trimmed_pytest_block_lines(
             && !t.starts_with("_ _ ")
             && !t.starts_with("--- ")
             && !t.starts_with("=== ")
+            && !is_pure_caret_underline(t)
     };
 
     let mut idx = 0usize;
     while idx < lines.len() {
+        let cur_trim = lines[idx].trim_ascii();
+        if is_pytest_underscore_divider(cur_trim) || cur_trim == "Traceback:" {
+            acc.folded_lines += 1;
+            idx += 1;
+            continue;
+        }
+        // Fold Python stdlib `importlib/__init__.py:<N>: in import_module` entry frame in `--tb=short`
+        if (cur_trim.contains("/importlib/__init__.py:")
+            || cur_trim.contains("\\importlib\\__init__.py:"))
+            && cur_trim.ends_with(": in import_module")
+        {
+            acc.folded_lines += 1;
+            idx += 1;
+            if idx < lines.len() && lines[idx].trim_ascii().contains("_bootstrap._gcd_import(") {
+                acc.folded_lines += 1;
+                idx += 1;
+                if idx < lines.len() && is_pure_caret_underline(lines[idx].trim_ascii()) {
+                    acc.folded_lines += 1;
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        // Fold PEP-657 caret rows ONLY when they underline the entire statement on the previous line
+        // (preserving sub-expression `^^^` pointers that disambiguate which sub-expression failed).
+        if idx > 0
+            && lines[idx].starts_with("    ")
+            && is_pure_caret_underline(cur_trim)
+            && is_full_stmt_caret_underline(&lines[idx - 1], cur_trim.len())
+        {
+            acc.folded_lines += 1;
+            idx += 1;
+            continue;
+        }
         if is_py_source_ctx(&lines[idx]) {
             let start = idx;
             let mut non_empty = 0usize;
@@ -699,19 +825,33 @@ fn emit_trimmed_pytest_block_lines(
                 && non_empty >= 7
                 && let Some(fne) = first_non_empty
                 && idx >= 3
-                && (idx - 3) >= fne + 4
             {
                 let tail_start = idx - 3;
-                let folded = tail_start - (fne + 1);
-                for l in &lines[start..=fne] {
-                    acc.push_diag_with_stack_filter(l, kind);
+                let mut sig_end = fne;
+                let fne_trim = lines[fne].trim_ascii();
+                if (fne_trim.starts_with("def ") || fne_trim.starts_with("async def "))
+                    && !fne_trim.ends_with(':')
+                {
+                    let max_sig = (fne + 7).min(tail_start.saturating_sub(1));
+                    for (cand, line) in lines.iter().enumerate().take(max_sig + 1).skip(fne + 1) {
+                        sig_end = cand;
+                        if line.trim_ascii().ends_with(':') {
+                            break;
+                        }
+                    }
                 }
-                acc.push_diag(&format!("    ... [{folded} setup lines folded]"));
-                acc.folded_lines += folded;
-                for l in &lines[tail_start..idx] {
-                    acc.push_diag_with_stack_filter(l, kind);
+                if tail_start >= sig_end + 4 {
+                    let folded = tail_start - (sig_end + 1);
+                    for l in &lines[start..=sig_end] {
+                        acc.push_diag_with_stack_filter(l, kind);
+                    }
+                    acc.push_diag(&format!("    ... [{folded} setup lines folded]"));
+                    acc.folded_lines += folded;
+                    for l in &lines[tail_start..idx] {
+                        acc.push_diag_with_stack_filter(l, kind);
+                    }
+                    continue;
                 }
-                continue;
             }
             for l in &lines[start..idx] {
                 acc.push_diag_with_stack_filter(l, kind);

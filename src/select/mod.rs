@@ -6,7 +6,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ struct PrimarySuite {
     runner_tag: &'static str,
     kind: RunnerKind,
     base_args: &'static [&'static str],
+    manifest_dir: Option<PathBuf>,
 }
 
 const WILDCARD_FAILED_SENTINEL: &str = "*";
@@ -272,7 +273,8 @@ fn full_suite_args(root: &Path, suite: &PrimarySuite) -> Vec<OsString> {
     match suite.lang {
         Lang::Go => vec!["./...".into()],
         Lang::Rust => {
-            let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+            let cargo_dir = suite.manifest_dir.as_deref().unwrap_or(root);
+            let manifest = fs::read_to_string(cargo_dir.join("Cargo.toml")).unwrap_or_default();
             let has = |k: &str| manifest.lines().any(|l| l.trim_start().starts_with(k));
             if has("[workspace") && has("[package]") && !has("default-members") {
                 vec!["--workspace".into()]
@@ -536,23 +538,21 @@ fn passed_test_name(kind: RunnerKind, line: &str) -> Option<String> {
 }
 
 /// The bare name a runner filters by: `cargo test` prints a ` - should panic` suffix, and legacy
-/// nextest entries may start with `(3/9) my-crate ` or `3/9) my-crate `.
+/// nextest entries may start with `(3/9) my-crate ` or `3/9) my-crate `. Already-stripped
+/// custom-harness test names containing spaces (`queries/join.slt :: inner join`) stay intact.
 fn rust_or_go_test_name(kind: RunnerKind, recorded: &str) -> &str {
     match kind {
         RunnerKind::CargoTest => recorded.strip_suffix(" - should panic").unwrap_or(recorded),
         RunnerKind::CargoNextest => {
-            let mut s = recorded.trim();
+            let s = recorded.trim();
             if let Some((inside, tail)) = s.strip_prefix('(').unwrap_or(s).split_once(')')
                 && inside.contains('/')
                 && inside.trim().bytes().all(|b| b.is_ascii_digit() || b == b'/')
             {
-                s = tail.trim();
+                let after = tail.trim();
+                return after.split_once(char::is_whitespace).map_or(after, |(_, tp)| tp.trim());
             }
-            if let Some((_, test_part)) = s.split_once(char::is_whitespace) {
-                test_part.trim()
-            } else {
-                s
-            }
+            s
         }
         _ => recorded,
     }
@@ -641,6 +641,10 @@ fn runner_tag_for(kind: RunnerKind, fallback: &str) -> String {
 }
 
 fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
+    make_suite_in(kind, None)
+}
+
+fn make_suite_in(kind: RunnerKind, manifest_dir: Option<PathBuf>) -> Option<PrimarySuite> {
     Some(match kind {
         RunnerKind::Pytest => PrimarySuite {
             lang: Lang::Python,
@@ -648,6 +652,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "pytest",
             kind,
             base_args: &[],
+            manifest_dir,
         },
         RunnerKind::Unittest => PrimarySuite {
             lang: Lang::Python,
@@ -655,6 +660,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "unittest",
             kind,
             base_args: &["-m", "unittest"],
+            manifest_dir,
         },
         RunnerKind::Vitest => PrimarySuite {
             lang: Lang::JsTs,
@@ -662,6 +668,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "vitest",
             kind,
             base_args: &["run"],
+            manifest_dir,
         },
         RunnerKind::Jest => PrimarySuite {
             lang: Lang::JsTs,
@@ -669,6 +676,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "jest",
             kind,
             base_args: &["--watchAll=false"],
+            manifest_dir,
         },
         RunnerKind::GoTest => PrimarySuite {
             lang: Lang::Go,
@@ -676,6 +684,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "go-test",
             kind,
             base_args: &["test"],
+            manifest_dir,
         },
         RunnerKind::CargoNextest => PrimarySuite {
             lang: Lang::Rust,
@@ -683,6 +692,7 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "cargo-nextest",
             kind,
             base_args: &["nextest", "run"],
+            manifest_dir,
         },
         RunnerKind::CargoTest => PrimarySuite {
             lang: Lang::Rust,
@@ -690,9 +700,37 @@ fn make_suite(kind: RunnerKind) -> Option<PrimarySuite> {
             runner_tag: "cargo-test",
             kind,
             base_args: &["test"],
+            manifest_dir,
         },
         _ => return None,
     })
+}
+
+fn resolve_manifest_dir(root: &Path, filename: &str) -> Option<Option<PathBuf>> {
+    if root.join(filename).is_file() {
+        return Some(None);
+    }
+    let mut found: Option<PathBuf> = None;
+    for ent in fs::read_dir(root).ok()?.flatten() {
+        let name = ent.file_name();
+        let Some(ns) = name.to_str() else { continue };
+        if ns.starts_with('.')
+            || matches!(
+                ns,
+                "target" | "node_modules" | "vendor" | "dist" | "build" | "venv" | "__pycache__"
+            )
+        {
+            continue;
+        }
+        let p = ent.path();
+        if p.join(filename).is_file() {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(p);
+        }
+    }
+    found.map(Some)
 }
 
 fn suite_for_runner_tag(root: &Path, runner_tag: &str) -> Option<PrimarySuite> {
@@ -701,14 +739,17 @@ fn suite_for_runner_tag(root: &Path, runner_tag: &str) -> Option<PrimarySuite> {
         "unittest" => make_suite(RunnerKind::Unittest),
         "vitest" if resolve_real_tool("vitest").is_ok() => make_suite(RunnerKind::Vitest),
         "jest" if resolve_real_tool("jest").is_ok() => make_suite(RunnerKind::Jest),
-        "go-test" if resolve_real_tool("go").is_ok() => make_suite(RunnerKind::GoTest),
-        "cargo-nextest"
-            if root.join("Cargo.toml").is_file() && resolve_real_tool("cargo-nextest").is_ok() =>
-        {
-            make_suite(RunnerKind::CargoNextest)
+        "go-test" if resolve_real_tool("go").is_ok() => {
+            let mdir = resolve_manifest_dir(root, "go.mod").flatten();
+            make_suite_in(RunnerKind::GoTest, mdir)
         }
-        "cargo-test" if root.join("Cargo.toml").is_file() && resolve_real_tool("cargo").is_ok() => {
-            make_suite(RunnerKind::CargoTest)
+        "cargo-nextest" if resolve_real_tool("cargo-nextest").is_ok() => {
+            let mdir = resolve_manifest_dir(root, "Cargo.toml")?;
+            make_suite_in(RunnerKind::CargoNextest, mdir)
+        }
+        "cargo-test" if resolve_real_tool("cargo").is_ok() => {
+            let mdir = resolve_manifest_dir(root, "Cargo.toml")?;
+            make_suite_in(RunnerKind::CargoTest, mdir)
         }
         _ => None,
     }
@@ -724,12 +765,21 @@ fn suite_for_lang(root: &Path, lang: Lang) -> Option<PrimarySuite> {
     let has = |f: &str| root.join(f).is_file();
     let installed = |t: &str| resolve_real_tool(t).is_ok();
     match lang {
-        Lang::Rust if has("Cargo.toml") => make_suite(if installed("cargo-nextest") {
-            RunnerKind::CargoNextest
-        } else {
-            RunnerKind::CargoTest
-        }),
-        Lang::Go if has("go.mod") => make_suite(RunnerKind::GoTest),
+        Lang::Rust => {
+            let mdir = resolve_manifest_dir(root, "Cargo.toml")?;
+            make_suite_in(
+                if installed("cargo-nextest") {
+                    RunnerKind::CargoNextest
+                } else {
+                    RunnerKind::CargoTest
+                },
+                mdir,
+            )
+        }
+        Lang::Go => {
+            let mdir = resolve_manifest_dir(root, "go.mod")?;
+            make_suite_in(RunnerKind::GoTest, mdir)
+        }
         Lang::Python
             if ["pyproject.toml", "pytest.ini", "setup.py"].into_iter().any(has)
                 || root.join("tests").is_dir() =>
@@ -960,6 +1010,7 @@ fn try_execute_suite(
         vec![extra_args]
     };
 
+    let suite_cwd = suite.manifest_dir.as_deref().unwrap_or(&ws.worktree_root);
     if batches.len() <= 1 {
         let mut raw_args: Vec<OsString> = suite.base_args.iter().map(OsString::from).collect();
         if let Some(only) = batches.into_iter().next() {
@@ -970,7 +1021,7 @@ fn try_execute_suite(
             &resolved.path,
             suite.tool_name,
             &final_args,
-            Some(&ws.worktree_root),
+            Some(suite_cwd),
             &resolved.next_seen,
             suite.kind,
             header_note,
@@ -1014,7 +1065,7 @@ fn try_execute_suite(
             &resolved.path,
             suite.tool_name,
             &final_args,
-            Some(&ws.worktree_root),
+            Some(suite_cwd),
             &resolved.next_seen,
             suite.kind,
             (idx == 0).then_some(header_note).flatten(),
@@ -1910,7 +1961,8 @@ fn select_affected_tests(
     }
 
     match suite.lang {
-        Lang::Rust => select_rust_crates(root, graph, &code_changed),
+        Lang::Rust => select_rust_crates(root, suite.manifest_dir.as_deref(), graph, &code_changed),
+        Lang::Go if suite.manifest_dir.is_some() => SelectionPlan::FullSuite,
         Lang::Go => select_go_packages(root, graph, &code_changed),
         Lang::Python | Lang::JsTs => {
             let all_tests: Vec<String> =
@@ -2070,10 +2122,21 @@ fn files_reaching<'a>(graph: &'a RepoGraph, tests: &'a [String]) -> HashSet<&'a 
     seen
 }
 
-fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> SelectionPlan {
+fn select_rust_crates(
+    root: &Path,
+    manifest_dir: Option<&Path>,
+    graph: &RepoGraph,
+    changed: &[String],
+) -> SelectionPlan {
+    let ws_cargo_dir = manifest_dir.unwrap_or(root);
+    let rel_prefix =
+        manifest_dir.and_then(|d| d.strip_prefix(root).ok()).and_then(|p| p.to_str()).unwrap_or("");
     if changed.iter().any(|c| {
         c == "Cargo.toml"
             || c == "Cargo.lock"
+            || (!rel_prefix.is_empty()
+                && (c == &format!("{rel_prefix}/Cargo.toml")
+                    || c == &format!("{rel_prefix}/Cargo.lock")))
             || graph.cargo.opaque_dirs.iter().any(|d| path_in_dir(c, d))
     }) {
         return SelectionPlan::FullSuite;
@@ -2081,13 +2144,19 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
     let packages = &graph.cargo.packages;
     if packages.len() <= 1 {
         if !changed.is_empty()
-            && !fs::read_to_string(root.join("Cargo.toml")).is_ok_and(|t| t.contains("[[test]]"))
+            && !fs::read_to_string(ws_cargo_dir.join("Cargo.toml"))
+                .is_ok_and(|t| t.contains("[[test]]"))
         {
+            let tests_prefix = if rel_prefix.is_empty() {
+                "tests/".to_string()
+            } else {
+                format!("{rel_prefix}/tests/")
+            };
             let reachable = bfs_reverse_reachability(graph, changed);
             let mut stems = Vec::new();
             let mut all_top_integ = true;
             for c in reachable.iter().chain(changed.iter()) {
-                if let Some(rest) = c.strip_prefix("tests/")
+                if let Some(rest) = c.strip_prefix(&tests_prefix)
                     && !rest.contains('/')
                     && let Some(stem) = rest.strip_suffix(".rs")
                     && !stem.is_empty()
@@ -2107,7 +2176,7 @@ fn select_rust_crates(root: &Path, graph: &RepoGraph, changed: &[String]) -> Sel
                     .files
                     .iter()
                     .filter(|f| {
-                        f.strip_prefix("tests/").is_some_and(|r| {
+                        f.strip_prefix(&tests_prefix).is_some_and(|r| {
                             !r.contains('/')
                                 && r.ends_with(".rs")
                                 && r != "mod.rs"
@@ -2174,12 +2243,20 @@ struct CargoLayout {
 
 /// Discovers Cargo workspace members directly from pre-walked `Cargo.toml` entries (`0` extra walk!).
 fn discover_cargo_layout(root: &Path, walked: &[(String, fs::Metadata)]) -> CargoLayout {
-    let root_txt = fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let nested_dir = resolve_manifest_dir(root, "Cargo.toml").flatten();
+    let nested_rel = nested_dir
+        .as_deref()
+        .and_then(|d| d.strip_prefix(root).ok())
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    let ws_cargo = nested_dir.as_deref().unwrap_or(root).join("Cargo.toml");
+    let root_txt = fs::read_to_string(ws_cargo).unwrap_or_default();
     let list = |key| -> Vec<String> {
         toml_string_list(&root_txt, "[workspace]", key)
             .iter()
             .map(|p| p.trim_start_matches("./").trim_matches('/').to_string())
             .filter(|p| !p.is_empty())
+            .map(|p| if nested_rel.is_empty() { p } else { format!("{nested_rel}/{p}") })
             .collect()
     };
     let members = list("members");

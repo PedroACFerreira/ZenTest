@@ -746,6 +746,7 @@ pub(crate) fn run_doctor(json: bool) -> i32 {
         "cargo",
         "cargo-nextest",
         "uv",
+        "uvx",
         "pytest",
         "ruff",
         "ty",

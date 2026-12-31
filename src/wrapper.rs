@@ -27,8 +27,20 @@ const SEEN_HEADER: &str = "ztest1";
 const BACKUP_TAG: &str = ".bak-pre-ztest";
 const MAX_BACKUPS: u32 = 1000;
 
-pub const DEFAULT_WRAPPER_TOOLS: &[&str] =
-    &["cargo", "cargo-nextest", "uv", "vitest", "jest", "go", "ruff", "ty", "oxlint"];
+pub const DEFAULT_WRAPPER_TOOLS: &[&str] = &[
+    "cargo",
+    "cargo-nextest",
+    "nextest",
+    "pytest",
+    "uv",
+    "uvx",
+    "vitest",
+    "jest",
+    "go",
+    "ruff",
+    "ty",
+    "oxlint",
+];
 
 /// File identity of the running binary: the cheapest way to recognise our own symlinked shims.
 fn self_unique_id() -> Option<(u64, u64)> {
@@ -822,9 +834,16 @@ fn resolve_wrapper_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn create_shim_link_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
+    let dir =
+        dst.parent().ok_or_else(|| format!("missing parent directory for `{}`", dst.display()))?;
+    let fname = dst
+        .file_name()
+        .ok_or_else(|| format!("missing file name for `{}`", dst.display()))?
+        .to_string_lossy();
+    let (pid, nonce) = (std::process::id(), crate::sys::os_csprng_u64() as u32);
     #[cfg(unix)]
     {
-        let stage = dst.with_extension(format!("ztest-stage.{}", std::process::id()));
+        let stage = dir.join(format!(".{fname}.ztest-stage.{pid}.{nonce:08x}"));
         let _ = fs::remove_file(&stage);
         std::os::unix::fs::symlink(src, &stage).map_err(|e| {
             format!("symlink `{}` -> `{}` failed: {e}", dst.display(), src.display())
@@ -837,8 +856,9 @@ pub(crate) fn create_shim_link_or_copy(src: &Path, dst: &Path) -> Result<(), Str
     #[cfg(windows)]
     {
         let clean_src = crate::sys::strip_windows_verbatim(src.to_path_buf());
-        let stage = dst.with_extension(format!("ztest-stage.{}.exe", std::process::id()));
+        let stage = dir.join(format!(".{fname}.ztest-stage.{pid}.{nonce:08x}.exe"));
         fs::copy(&clean_src, &stage).map_err(|e| {
+            let _ = fs::remove_file(&stage);
             format!("copy shim `{}` -> `{}` failed: {e}", clean_src.display(), stage.display())
         })?;
         crate::sys::atomic_replace_file(&stage, dst).map_err(|e| {

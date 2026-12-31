@@ -557,34 +557,75 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
         cached_clean: 0,
     };
 
-    // 1. Rust (`cargo clippy`)
-    if root.join("Cargo.toml").is_file()
-        && ctx.wants(&rust_f, RUST_CFGS, |e| detect_file_lang(e) == Some(Lang::Rust))
-    {
-        let mut args: Vec<OsString> = vec!["clippy".into()];
-        if fix {
-            args.extend(["--fix".into(), "--allow-dirty".into(), "--allow-staged".into()]);
+    // 1. Rust (`cargo clippy` — root workspace or top-most nested monorepo manifests like `core/Cargo.toml`)
+    if ctx.wants(&rust_f, RUST_CFGS, |e| detect_file_lang(e) == Some(Lang::Rust)) {
+        const RUST_ENV_KEYS: &[&str] = &[
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
+            "CARGO_BUILD_TARGET",
+            "CLIPPY_CONF_DIR",
+            "RUSTC",
+            "RUSTUP_TOOLCHAIN",
+        ];
+        if root.join("Cargo.toml").is_file() {
+            let mut args: Vec<OsString> = vec!["clippy".into()];
+            if fix {
+                args.extend(["--fix".into(), "--allow-dirty".into(), "--allow-staged".into()]);
+            }
+            args.extend(["--workspace".into(), "--all-targets".into(), "--color=never".into()]);
+            let rustc_tc = rustc_version_stamp(root, &mut ctx.check_cache, ctx.now_sec);
+            ctx.schedule_whole(
+                "cargo",
+                RunnerKind::CargoCheck,
+                "rust:clippy",
+                RUST_ENV_KEYS,
+                RUST_CFGS,
+                &rust_f,
+                rustc_tc,
+                args,
+            );
+        } else {
+            let nested = topmost_manifest_dirs(&ctx.config_files, "Cargo.toml", 4);
+            if !nested.is_empty() {
+                let rustc_tc = rustc_version_stamp(root, &mut ctx.check_cache, ctx.now_sec);
+                for dir in nested {
+                    let sub_files: Vec<FileMetaRef<'_>> =
+                        rust_f.iter().copied().filter(|(r, _)| path_in_dir(r, &dir)).collect();
+                    if sub_files.is_empty() || !ctx.wants(&sub_files, RUST_CFGS, |_| false) {
+                        continue;
+                    }
+                    let mut args: Vec<OsString> = vec![
+                        "clippy".into(),
+                        "--manifest-path".into(),
+                        format!("{dir}/Cargo.toml").into(),
+                    ];
+                    if fix {
+                        args.extend([
+                            "--fix".into(),
+                            "--allow-dirty".into(),
+                            "--allow-staged".into(),
+                        ]);
+                    }
+                    args.extend([
+                        "--workspace".into(),
+                        "--all-targets".into(),
+                        "--color=never".into(),
+                    ]);
+                    let key = format!("rust:clippy:{dir}");
+                    ctx.schedule_whole(
+                        "cargo",
+                        RunnerKind::CargoCheck,
+                        &key,
+                        RUST_ENV_KEYS,
+                        RUST_CFGS,
+                        &sub_files,
+                        rustc_tc,
+                        args,
+                    );
+                }
+            }
         }
-        args.extend(["--workspace".into(), "--all-targets".into(), "--color=never".into()]);
-        let rustc_tc = rustc_version_stamp(root, &mut ctx.check_cache, ctx.now_sec);
-        ctx.schedule_whole(
-            "cargo",
-            RunnerKind::CargoCheck,
-            "rust:clippy",
-            &[
-                "RUSTFLAGS",
-                "CARGO_ENCODED_RUSTFLAGS",
-                "CARGO_BUILD_RUSTFLAGS",
-                "CARGO_BUILD_TARGET",
-                "CLIPPY_CONF_DIR",
-                "RUSTC",
-                "RUSTUP_TOOLCHAIN",
-            ],
-            RUST_CFGS,
-            &rust_f,
-            rustc_tc,
-            args,
-        );
     }
 
     // 2. Python (`ruff check` + `ty check`)
@@ -633,35 +674,82 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
             false,
             ox_args,
         );
-        if !fix && root.join("tsconfig.json").is_file() {
-            ctx.schedule_whole(
-                "tsc",
-                RunnerKind::JsCheck,
-                "js:tsc",
-                &[],
-                JS_CFGS,
-                &js_f,
-                Some(0),
-                vec!["--noEmit".into(), "--pretty".into(), "false".into()],
-            );
+        if !fix {
+            if root.join("tsconfig.json").is_file() {
+                ctx.schedule_whole(
+                    "tsc",
+                    RunnerKind::JsCheck,
+                    "js:tsc",
+                    &[],
+                    JS_CFGS,
+                    &js_f,
+                    Some(0),
+                    vec!["--noEmit".into(), "--pretty".into(), "false".into()],
+                );
+            } else {
+                for dir in topmost_manifest_dirs(&ctx.config_files, "tsconfig.json", 4) {
+                    let sub_files: Vec<FileMetaRef<'_>> =
+                        js_f.iter().copied().filter(|(r, _)| path_in_dir(r, &dir)).collect();
+                    if sub_files.is_empty() || !ctx.wants(&sub_files, JS_CFGS, |_| false) {
+                        continue;
+                    }
+                    let key = format!("js:tsc:{dir}");
+                    ctx.schedule_whole(
+                        "tsc",
+                        RunnerKind::JsCheck,
+                        &key,
+                        &[],
+                        JS_CFGS,
+                        &sub_files,
+                        Some(0),
+                        vec![
+                            "-p".into(),
+                            format!("{dir}/tsconfig.json").into(),
+                            "--noEmit".into(),
+                            "--pretty".into(),
+                            "false".into(),
+                        ],
+                    );
+                }
+            }
         }
     }
 
     // 4. Go (`go vet ./...`)
-    if !fix
-        && root.join("go.mod").is_file()
-        && ctx.wants(&go_f, GO_CFGS, |e| detect_file_lang(e) == Some(Lang::Go))
-    {
-        ctx.schedule_whole(
-            "go",
-            RunnerKind::GoCheck,
-            "go:vet",
-            &["GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOWORK", "GOTOOLCHAIN"],
-            GO_CFGS,
-            &go_f,
-            Some(0),
-            vec!["vet".into(), "./...".into()],
-        );
+    if !fix && ctx.wants(&go_f, GO_CFGS, |e| detect_file_lang(e) == Some(Lang::Go)) {
+        const GO_ENV_KEYS: &[&str] =
+            &["GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOWORK", "GOTOOLCHAIN"];
+        if root.join("go.mod").is_file() {
+            ctx.schedule_whole(
+                "go",
+                RunnerKind::GoCheck,
+                "go:vet",
+                GO_ENV_KEYS,
+                GO_CFGS,
+                &go_f,
+                Some(0),
+                vec!["vet".into(), "./...".into()],
+            );
+        } else {
+            for dir in topmost_manifest_dirs(&ctx.config_files, "go.mod", 4) {
+                let sub_files: Vec<FileMetaRef<'_>> =
+                    go_f.iter().copied().filter(|(r, _)| path_in_dir(r, &dir)).collect();
+                if sub_files.is_empty() || !ctx.wants(&sub_files, GO_CFGS, |_| false) {
+                    continue;
+                }
+                let key = format!("go:vet:{dir}");
+                ctx.schedule_whole(
+                    "go",
+                    RunnerKind::GoCheck,
+                    &key,
+                    GO_ENV_KEYS,
+                    GO_CFGS,
+                    &sub_files,
+                    Some(0),
+                    vec!["-C".into(), dir.into(), "vet".into(), "./...".into()],
+                );
+            }
+        }
     }
 
     // 5. SQL (`sqruff`)
@@ -763,6 +851,33 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
 
 fn filter_explicit<'a>(all_lang_files: &[FileMetaRef<'a>], exp: &[String]) -> Vec<FileMetaRef<'a>> {
     all_lang_files.iter().copied().filter(|(f, _)| exp.iter().any(|e| path_in_dir(f, e))).collect()
+}
+
+/// Returns up to `limit` top-most parent directories containing `manifest_name` (`Cargo.toml`,
+/// `go.mod`, `tsconfig.json`), omitting sub-crates nested inside an already-selected workspace dir.
+fn topmost_manifest_dirs(
+    config_files: &[FileMetaRef<'_>],
+    manifest_name: &str,
+    limit: usize,
+) -> Vec<String> {
+    let suffix = format!("/{manifest_name}");
+    let mut dirs: Vec<String> = config_files
+        .iter()
+        .filter_map(|(rel, _)| rel.strip_suffix(&suffix).map(str::to_string))
+        .filter(|d| !d.is_empty())
+        .collect();
+    dirs.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    dirs.dedup();
+    let mut top: Vec<String> = Vec::new();
+    for d in dirs {
+        if !top.iter().any(|anc| path_in_dir(&d, anc)) {
+            top.push(d);
+            if top.len() >= limit {
+                break;
+            }
+        }
+    }
+    top
 }
 
 /// Hash of `rustc -vV`, cached in `CheckCache` keyed by the `rustc` binary metadata, active

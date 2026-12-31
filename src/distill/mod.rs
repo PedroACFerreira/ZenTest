@@ -486,8 +486,8 @@ impl WarningDeduper {
             .take(max_items)
             .map(|i| {
                 let (_, ref k, ref loc, c) = self.items[i];
-                let shown = if k.len() > 200 {
-                    let mut end = 200;
+                let shown = if k.len() > 143 {
+                    let mut end = 140;
                     while end > 0 && !k.is_char_boundary(end) {
                         end -= 1;
                     }
@@ -518,15 +518,21 @@ fn split_warning_location_and_key(trimmed: &str) -> (Option<&str>, &str) {
         return ((!loc.is_empty()).then_some(loc), trimmed[prefix_start..].trim_ascii());
     }
     // Split `<path>:<line>[:<col>]: ` before `warning ` / `warning:` / `warning[` (`oxlint`, `eslint`,
-    // `rustc`, `clang`, `mypy`) so repeated lint warnings across files deduplicate cleanly while
-    // retaining the first occurrence's `file:line:col` location!
+    // `rustc`, `clang`, `mypy`) and strip per-call-site ` help: ...` suffixes so repeated lint
+    // rules across files deduplicate into one bucket while retaining the first `file:line:col`!
     if find_byte(trimmed.as_bytes(), b'w').is_some()
         && let Some(idx) = trimmed.find(": warning")
         && idx > 0
         && matches!(trimmed.as_bytes().get(idx + 9), Some(b' ' | b':' | b'['))
     {
         let loc = trimmed[..idx].trim_ascii();
-        return ((!loc.is_empty()).then_some(loc), trimmed[idx + 2..].trim_ascii());
+        let mut key = trimmed[idx + 2..].trim_ascii();
+        if let Some(help_idx) = key.find(" help: ")
+            && help_idx >= 20
+        {
+            key = key[..help_idx].trim_ascii_end();
+        }
+        return ((!loc.is_empty()).then_some(loc), key);
     }
     (None, trimmed)
 }
@@ -1384,13 +1390,13 @@ impl StreamDistillEngine {
 
         let total_folded = (self.acc.folded_lines + self.acc.warnings.folded_duplicates()) as u64;
         if let Some(id) = run_id {
-            if total_folded > 0 {
+            if total_folded > 2 || (total_folded > 0 && self.acc.warnings.folded_duplicates() > 0) {
                 let _ = writeln!(
                     out,
                     "[ztest: {} passing lines folded | raw: ztest log {id}]",
                     format_thousands(total_folded)
                 );
-            } else {
+            } else if self.acc.diag_capped || self.acc.passthrough_omitted > 0 {
                 let _ = writeln!(out, "[ztest: raw: ztest log {id}]");
             }
         }

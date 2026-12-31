@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use super::{DistillAccumulator, LanguageParser};
 use crate::cli::RunnerKind;
 
-const MAX_NEXTEST_STDOUT_BUF_LINES: usize = 32;
+const MAX_NEXTEST_STDOUT_BUF_LINES: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -16,6 +16,13 @@ enum State {
     NextestFailure,
     NextestDuplicateRecap,
     CustomBuildFailure,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RustcSubBlock {
+    None,
+    DefinedHereNote,
+    ImportHelp,
 }
 
 pub(crate) struct RustParser {
@@ -30,6 +37,10 @@ pub(crate) struct RustParser {
     nextest_targets_with_body: HashSet<String>,
     compiled_fail_crates: Vec<String>,
     first_compile_fail_line: Option<String>,
+    cur_err_primary_file: String,
+    sub_block_kind: RustcSubBlock,
+    sub_block_buf: Vec<String>,
+    seen_rustc_subblocks: HashSet<u64>,
     cur_bin_passed: usize,
     cur_bin_failed: usize,
     cur_bin_skipped: usize,
@@ -49,10 +60,89 @@ impl RustParser {
             nextest_targets_with_body: HashSet::new(),
             compiled_fail_crates: Vec::new(),
             first_compile_fail_line: None,
+            cur_err_primary_file: String::new(),
+            sub_block_kind: RustcSubBlock::None,
+            sub_block_buf: Vec::new(),
+            seen_rustc_subblocks: HashSet::new(),
             cur_bin_passed: 0,
             cur_bin_failed: 0,
             cur_bin_skipped: 0,
         }
+    }
+
+    fn flush_rustc_subblock(&mut self, acc: &mut DistillAccumulator) {
+        let sk = self.sub_block_kind;
+        self.sub_block_kind = RustcSubBlock::None;
+        if self.sub_block_buf.is_empty() {
+            return;
+        }
+        if sk != RustcSubBlock::None && self.sub_block_buf.len() >= 2 {
+            let mut key = String::new();
+            if sk == RustcSubBlock::ImportHelp {
+                key.push_str("imp:");
+                key.push_str(&self.cur_err_primary_file);
+            } else {
+                key.push_str("def:");
+            }
+            for l in &self.sub_block_buf {
+                key.push('\n');
+                key.push_str(l.trim_ascii());
+            }
+            let h = crate::auth::fast_hash64(key.as_bytes());
+            if self.seen_rustc_subblocks.contains(&h) {
+                acc.folded_lines += self.sub_block_buf.len();
+                self.sub_block_buf.clear();
+                return;
+            }
+            if self.seen_rustc_subblocks.len() < 512 {
+                self.seen_rustc_subblocks.insert(h);
+            }
+        }
+        for l in self.sub_block_buf.drain(..) {
+            acc.push_diag_with_stack_filter(&l, self.kind);
+        }
+    }
+
+    fn feed_compiler_error_body(
+        &mut self,
+        line: &str,
+        trimmed: &str,
+        acc: &mut DistillAccumulator,
+    ) {
+        if self.sub_block_kind != RustcSubBlock::None {
+            let continues = match self.sub_block_kind {
+                RustcSubBlock::DefinedHereNote => {
+                    trimmed.starts_with("--> ")
+                        || is_numbered_rustc_gutter(trimmed)
+                        || trimmed.starts_with('|')
+                }
+                RustcSubBlock::ImportHelp => {
+                    is_numbered_rustc_plus_gutter(trimmed) || trimmed.starts_with('|')
+                }
+                RustcSubBlock::None => false,
+            };
+            if continues && self.sub_block_buf.len() < 16 {
+                self.sub_block_buf.push(line.to_string());
+                return;
+            }
+            self.flush_rustc_subblock(acc);
+        }
+        if self.cur_err_primary_file.is_empty()
+            && let Some(loc) = trimmed.strip_prefix("--> ")
+        {
+            self.cur_err_primary_file.push_str(strip_line_col_suffix(loc.trim_ascii()));
+        }
+        if trimmed.starts_with("note: ") && trimmed.ends_with(" defined here") {
+            self.sub_block_kind = RustcSubBlock::DefinedHereNote;
+            self.sub_block_buf.push(line.to_string());
+            return;
+        }
+        if trimmed.starts_with("help: consider importing ") {
+            self.sub_block_kind = RustcSubBlock::ImportHelp;
+            self.sub_block_buf.push(line.to_string());
+            return;
+        }
+        acc.push_diag_with_stack_filter(line, self.kind);
     }
 
     fn note_nextest_body(&mut self) {
@@ -84,6 +174,19 @@ impl RustParser {
             return true;
         }
         self.note_nextest_body();
+        if let Some((user_slice, folded_wrapper)) =
+            strip_libtest_stdout_envelope(&self.nextest_stdout_buf)
+        {
+            acc.folded_lines += folded_wrapper;
+            let hdr = self.nextest_stdout_buf[0].clone();
+            let user_lines: Vec<String> = user_slice.to_vec();
+            self.nextest_stdout_buf.clear();
+            acc.push_diag_with_stack_filter(&hdr, self.kind);
+            for l in &user_lines {
+                acc.push_diag_with_stack_filter(l, self.kind);
+            }
+            return false;
+        }
         for l in self.nextest_stdout_buf.drain(..) {
             acc.push_diag_with_stack_filter(&l, self.kind);
         }
@@ -109,10 +212,13 @@ impl RustParser {
                 return;
             }
             match self.state {
-                State::CompilerError
-                | State::CustomBuildFailure
-                | State::LibtestFailures
-                | State::NextestFailure => acc.push_diag_with_stack_filter(line, self.kind),
+                State::CompilerError => {
+                    self.flush_rustc_subblock(acc);
+                    acc.push_diag_with_stack_filter(line, self.kind);
+                }
+                State::CustomBuildFailure | State::LibtestFailures | State::NextestFailure => {
+                    acc.push_diag_with_stack_filter(line, self.kind)
+                }
                 State::CompilerWarning | State::NextestDuplicateRecap => acc.folded_lines += 1,
                 State::Normal => {}
             }
@@ -130,6 +236,7 @@ impl RustParser {
             )
         {
             if let Some(wbody) = trimmed.strip_prefix("warning:") {
+                self.flush_rustc_subblock(acc);
                 acc.flush_stack();
                 let wtrim = wbody.trim_ascii();
                 if wtrim.ends_with("warnings emitted")
@@ -151,6 +258,7 @@ impl RustParser {
                 return;
             }
             if trimmed.starts_with("warning[") {
+                self.flush_rustc_subblock(acc);
                 acc.flush_stack();
                 acc.warnings.add(trimmed);
                 self.state = State::CompilerWarning;
@@ -464,6 +572,7 @@ impl RustParser {
             && ((b0 == b'e' && (trimmed.starts_with("error[") || trimmed.starts_with("error:")))
                 || is_short_rustc_error(trimmed))
         {
+            self.flush_rustc_subblock(acc);
             if trimmed.starts_with("error: could not compile ") {
                 self.state = State::Normal;
                 let crate_key = extract_failed_crate_name(trimmed).unwrap_or(trimmed);
@@ -506,6 +615,7 @@ impl RustParser {
                 return;
             }
             acc.flush_stack();
+            self.cur_err_primary_file.clear();
             self.state = State::CompilerError;
             acc.push_diag(line);
             return;
@@ -513,9 +623,11 @@ impl RustParser {
         if matches!(b0, b'F' | b'S')
             && matches!(self.state, State::CompilerError | State::Normal)
             && (trimmed.starts_with("For more information about this error, try ")
+                || trimmed.starts_with("For more information about an error, try ")
                 || trimmed.starts_with("Some errors have detailed explanations: "))
             && acc.has_diag()
         {
+            self.flush_rustc_subblock(acc);
             acc.folded_lines += 1;
             return;
         }
@@ -550,7 +662,7 @@ impl RustParser {
                 if is_foldable_rustc_error_gutter(trimmed) {
                     acc.folded_lines += 1;
                 } else {
-                    acc.push_diag_with_stack_filter(line, self.kind);
+                    self.feed_compiler_error_body(line, trimmed, acc);
                 }
             }
             State::CustomBuildFailure | State::LibtestFailures => {
@@ -630,6 +742,7 @@ impl LanguageParser for RustParser {
     }
 
     fn finish(&mut self, _exit_code: i32, acc: &mut DistillAccumulator) {
+        self.flush_rustc_subblock(acc);
         self.leave_nextest_failure(acc);
         if matches!(self.kind, RunnerKind::CargoCheck) {
             acc.saw_structured_summary = true;
@@ -912,6 +1025,33 @@ fn is_numbered_rustc_gutter(t: &str) -> bool {
 }
 
 #[inline(always)]
+fn is_numbered_rustc_plus_gutter(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0
+        && bytes.get(i) == Some(&b' ')
+        && bytes.get(i + 1) == Some(&b'+')
+        && matches!(bytes.get(i + 2), None | Some(b' '))
+}
+
+#[inline]
+fn strip_line_col_suffix(loc: &str) -> &str {
+    if let Some((before_col, col)) = loc.rsplit_once(':')
+        && !col.is_empty()
+        && col.bytes().all(|b| b.is_ascii_digit())
+        && let Some((file, line)) = before_col.rsplit_once(':')
+        && !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+    {
+        return file;
+    }
+    loc
+}
+
+#[inline(always)]
 fn is_unambiguous_rustc_gutter_nonempty(t: &str) -> bool {
     match t.as_bytes().first().copied().unwrap_or(0) {
         b'|' | b'=' => true,
@@ -999,14 +1139,18 @@ fn is_pure_libtest_stdout_scaffolding(buf: &[String]) -> bool {
     }
     let mut saw_marker = false;
     let mut in_failures_list = false;
+    let mut failed_test_name: Option<&str> = None;
     for line in &buf[1..] {
         let t = line.trim_ascii();
         if t.is_empty() {
             continue;
         }
-        if t == "running 1 test"
+        if let Some(tname) = t.strip_prefix("test ").and_then(|s| s.strip_suffix(" ... FAILED")) {
+            failed_test_name = Some(tname);
+            saw_marker = true;
+            in_failures_list = false;
+        } else if t == "running 1 test"
             || t == "running 0 tests"
-            || (t.starts_with("test ") && t.ends_with(" ... FAILED"))
             || (t.starts_with("test result: FAILED.")
                 && t.contains(" passed;")
                 && t.contains(" failed;"))
@@ -1015,11 +1159,82 @@ fn is_pure_libtest_stdout_scaffolding(buf: &[String]) -> bool {
             in_failures_list = false;
         } else if t == "failures:" {
             in_failures_list = true;
-        } else if in_failures_list && !t.contains(' ') && !t.starts_with("----") {
-            // Single bare test identifier listed under the second `failures:` heading
+        } else if in_failures_list
+            && !t.starts_with("----")
+            && (!t.contains(' ') || failed_test_name == Some(t))
+        {
+            // Single test identifier listed under the second `failures:` heading
         } else {
             return false;
         }
     }
     saw_marker
+}
+
+/// Strips Rust `libtest`'s outer 1-test wrapper envelope (`running 1 test` at top and
+/// `test <name> ... FAILED` / `failures:` / `<name>` / `test result: FAILED. ...` at bottom)
+/// around real user `stdout` inside a `cargo nextest` failure block, preserving 100% of user lines.
+fn strip_libtest_stdout_envelope(buf: &[String]) -> Option<(&[String], usize)> {
+    let first = buf.first()?.trim_ascii();
+    if !(first.starts_with("stdout ───") || first.starts_with("stdout ---")) || buf.len() < 4
+    {
+        return None;
+    }
+    let body = &buf[1..];
+    let mut top = 0usize;
+    while top < body.len() && body[top].trim_ascii().is_empty() {
+        top += 1;
+    }
+    let mut stripped_top = false;
+    if top < body.len() && matches!(body[top].trim_ascii(), "running 1 test" | "running 0 tests") {
+        top += 1;
+        stripped_top = true;
+    }
+
+    // Match the 4-part bottom libtest envelope from the end:
+    // `test <name> ... FAILED`, `failures:`, (`failures:`), `<name>`, `test result: FAILED. ...`
+    let mut bot = body.len();
+    let step_back_nonempty = |mut idx: usize| -> Option<(usize, &str)> {
+        while idx > top {
+            idx -= 1;
+            let t = body[idx].trim_ascii();
+            if !t.is_empty() {
+                return Some((idx, t));
+            }
+        }
+        None
+    };
+    let mut stripped_bot = false;
+    if let Some((i_res, t_res)) = step_back_nonempty(bot)
+        && t_res.starts_with("test result: FAILED.")
+        && t_res.contains(" passed;")
+        && t_res.contains(" failed;")
+        && let Some((i_name, t_name)) = step_back_nonempty(i_res)
+        && !t_name.starts_with("----")
+        && let Some((mut i_f1, "failures:")) = step_back_nonempty(i_name)
+    {
+        if let Some((i_f0, "failures:")) = step_back_nonempty(i_f1) {
+            i_f1 = i_f0;
+        }
+        if let Some((i_tline, t_tline)) = step_back_nonempty(i_f1)
+            && t_tline.strip_prefix("test ").and_then(|s| s.strip_suffix(" ... FAILED"))
+                == Some(t_name)
+        {
+            bot = i_tline;
+            while bot > top && body[bot - 1].trim_ascii().is_empty() {
+                bot -= 1;
+            }
+            stripped_bot = true;
+        }
+    }
+
+    if (!stripped_top && !stripped_bot) || top >= bot {
+        return None;
+    }
+    let inner = &body[top..bot];
+    if inner.iter().all(|l| l.trim_ascii().is_empty()) {
+        return None;
+    }
+    let folded = body.len() - inner.len();
+    (folded > 0).then_some((inner, folded))
 }

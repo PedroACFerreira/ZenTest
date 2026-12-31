@@ -1311,8 +1311,25 @@ pub(crate) fn inspect_cache() -> Option<CacheSummary> {
     })
 }
 
+fn expected_signed_blob_magic(nb: &[u8]) -> Option<[u8; 8]> {
+    if nb.ends_with(b".ztstat") {
+        Some(*b"ZTSTAT02")
+    } else if nb.ends_with(b".ztidx") {
+        Some(*b"ZTINDX02")
+    } else if nb.ends_with(b".ztchk") {
+        Some(*b"ZTCHCK02")
+    } else if nb.ends_with(b".ztcofail") {
+        Some(*b"ZTCOFL02")
+    } else if nb.ends_with(b".ztfail") {
+        Some(*b"ZTFAIL02")
+    } else {
+        None
+    }
+}
+
 #[cold]
 pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
+    const BLOB_STALE_SECS: u64 = 14 * 86_400;
     let (mut removed, mut bytes) =
         runs_dir_ref().map_or((0, 0), crate::distill::enforce_runs_ring_budget);
     if let Some(root) = cache_v1_dir_ref() {
@@ -1355,6 +1372,25 @@ pub(crate) fn enforce_runs_gc_bridge() -> (usize, u64) {
                 {
                     removed += 1;
                     bytes += m.len();
+                } else if let Some(magic) = expected_signed_blob_magic(nb) {
+                    let expired = age > std::time::Duration::from_secs(BLOB_STALE_SECS);
+                    let invalid = with_verified_blob(&p, magic, |_| Some(())).is_none();
+                    if expired || invalid {
+                        let mut lock_os = p.as_os_str().to_os_string();
+                        lock_os.push(".lock");
+                        let lock_p = PathBuf::from(lock_os);
+                        let can_remove = if lock_p.exists() {
+                            crate::sys::open_private_rw(&lock_p, false)
+                                .is_ok_and(|lf| lf.try_lock().is_ok())
+                        } else {
+                            true
+                        };
+                        if can_remove && fs::remove_file(&p).is_ok() {
+                            removed += 1;
+                            bytes += m.len();
+                            let _ = fs::remove_file(&lock_p);
+                        }
+                    }
                 }
             }
         }

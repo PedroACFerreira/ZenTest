@@ -197,6 +197,7 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
     let mut tools = vec![
         "pytest",
         "uv",
+        "uvx",
         "vitest",
         "jest",
         "nextest",
@@ -243,13 +244,15 @@ fn wire_backed_up_shims(install_dir: &Path, include_cargo: bool) -> Result<(), S
                         .map_err(|e| format!("failed backing up `{}`: {e}", link_path.display()))?;
                 }
             } else if fs::hard_link(&link_path, &dst_bak).is_err() {
-                fs::copy(&link_path, &dst_bak).map_err(|e| {
-                    format!(
-                        "failed backing up `{}` -> `{}`: {e}",
-                        link_path.display(),
-                        dst_bak.display()
-                    )
-                })?;
+                fs::copy(&link_path, &dst_bak)
+                    .inspect_err(|_| drop(fs::remove_file(&dst_bak)))
+                    .map_err(|e| {
+                        format!(
+                            "failed backing up `{}` -> `{}`: {e}",
+                            link_path.display(),
+                            dst_bak.display()
+                        )
+                    })?;
             }
         } else if latest_backup(&link_path).is_none() && resolve_real_tool(tool).is_err() {
             continue; // Not installed: a shim would only make `command -v` lie.
