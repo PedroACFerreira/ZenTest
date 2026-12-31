@@ -341,7 +341,7 @@ impl JsParser {
             && let Ok(n) = num_s.parse::<usize>()
         {
             acc.saw_structured_summary = true;
-            if n > 0 && acc.failed == 0 {
+            if n > 0 {
                 acc.failed = n;
             }
             acc.folded_lines += 1;
@@ -358,6 +358,9 @@ impl JsParser {
                 acc.folded_lines += 1;
             }
             return;
+        }
+        if t.starts_with("× ") || t.contains(": error") || t.contains("error TS") {
+            acc.failed += 1;
         }
         acc.push_diag(line);
     }

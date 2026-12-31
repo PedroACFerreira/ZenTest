@@ -167,19 +167,29 @@ enum CheckExec {
     Chunked { base_args: Vec<OsString>, rel_files: Vec<String> },
 }
 
+struct CheckRunResult {
+    code: i32,
+    pass: Option<(String, u64)>,
+    fail_run_id: Option<String>,
+}
+
 impl CheckTask<'_> {
-    fn run(self) -> (i32, Option<(String, u64)>) {
+    fn run(self) -> CheckRunResult {
+        let mut fail_run_id: Option<String> = None;
         let code = match self.exec {
             CheckExec::Single(args) => {
-                run_distilled_command(
+                let out = run_distilled_command(
                     &self.res.path,
                     self.tool_label,
                     &args,
                     Some(&self.cwd),
                     &self.res.next_seen,
                     self.kind,
-                )
-                .exit_code
+                );
+                if out.exit_code != 0 {
+                    fail_run_id = out.run_id;
+                }
+                out.exit_code
             }
             CheckExec::Chunked { base_args, rel_files } => {
                 let max_bytes = platform_max_argv_bytes(&self.res.path);
@@ -195,15 +205,23 @@ impl CheckTask<'_> {
                         &self.res.next_seen,
                         self.kind,
                     );
-                    if out.exit_code != 0 && overall == 0 {
-                        overall = out.exit_code;
+                    if out.exit_code != 0 {
+                        if overall == 0 {
+                            overall = out.exit_code;
+                        }
+                        if out.run_id.is_some() {
+                            fail_run_id = out.run_id;
+                        }
                     }
                 }
                 overall
             }
         };
-        let pass = self.pass.filter(|p| code == 0 && p.inputs_unchanged(&self.cwd));
-        (code, pass.map(|p| (p.key, p.stamp)))
+        let pass = self
+            .pass
+            .filter(|p| code == 0 && p.inputs_unchanged(&self.cwd))
+            .map(|p| (p.key, p.stamp));
+        CheckRunResult { code, pass, fail_run_id }
     }
 }
 
@@ -707,23 +725,37 @@ pub(crate) fn run_incremental_check(fix: bool, explicit_paths: &[PathBuf]) -> i3
 
     crate::stats::record_check_activity(ctx.cached_clean as u64, ctx.tasks.len() as u64);
 
-    let results: Vec<(i32, Option<(String, u64)>)> = if !fix && ctx.tasks.len() > 1 {
+    let results: Vec<CheckRunResult> = if !fix && ctx.tasks.len() > 1 {
         std::thread::scope(|s| {
             let handles: Vec<_> =
                 ctx.tasks.into_iter().map(|task| s.spawn(move || task.run())).collect();
-            handles.into_iter().map(|h| h.join().unwrap_or((1, None))).collect()
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or(CheckRunResult { code: 1, pass: None, fail_run_id: None })
+                })
+                .collect()
         })
     } else {
         ctx.tasks.into_iter().map(CheckTask::run).collect()
     };
 
     let mut exit_code = 0;
-    for (code, pass_stamp) in results {
-        if let Some((k, st)) = pass_stamp {
+    let mut pinned_fail_id: Option<String> = None;
+    for r in results {
+        if let Some((k, st)) = r.pass {
             ctx.check_cache.record_pass(k, st);
-        } else if code != 0 && exit_code == 0 {
-            exit_code = code;
+        } else if r.code != 0 {
+            if exit_code == 0 {
+                exit_code = r.code;
+            }
+            if pinned_fail_id.is_none() {
+                pinned_fail_id = r.fail_run_id;
+            }
         }
+    }
+    if let Some(ref fid) = pinned_fail_id {
+        crate::distill::pin_latest_run_id(Some(root), fid);
     }
     ctx.check_cache.save(&ws.common_id);
     exit_code

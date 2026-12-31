@@ -375,7 +375,11 @@ impl LanguageParser for GoParser {
             self.in_panic_or_build_err = false;
             self.flush_all_active_as_failed(acc);
             acc.saw_structured_summary = true;
-            acc.push_diag(line);
+            if line.starts_with("FAIL\t") {
+                acc.push_diag(line);
+            } else {
+                acc.folded_lines += 1;
+            }
             return;
         }
 

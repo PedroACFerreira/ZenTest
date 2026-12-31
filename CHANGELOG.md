@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.9 (2026-12-31)
+
+- **Actionable warning locations, Go subtest leaf targeting, and parallel `ztest check` log pinning:** Passing checker warning summaries (`oxlint`, `eslint`, `mypy`, `rustc`) now retain the first occurrence's `file:line:col` location (and append `... [+K more unique warnings; raw: ztest log <id>]` when more than 5 unique warnings exist); concise `oxlint` / `tsc` `: error` runs report exact failure counts alongside `[N warnings folded]`; `RunnerKind::label_for_invocation` strips directory prefixes and unwraps `uv run` / `npx` launchers so summaries name the real checker (`ruff`, `ty`, `oxlint`); `ztest failed` on Go prunes parent `TestFoo` entries when child subtests (`TestFoo/sub`) failed and anchors each Go subtest segment accurately without re-running passing sibling subtests; Go distillation folds redundant bare `FAIL` lines while keeping package `FAIL\t<pkg>` verdicts; and parallel `ztest check` / chunked runs pin `ztest log latest` to the failing run rather than a later passing task.
+
 ## 0.1.8 (2026-12-31)
 
 - **Code-frame gutter folding across `ruff` (`>= 0.8`), `ty`, `oxlint`, and `biome`, plus full `ztest --verify` coverage:** Modern `ruff check` and `oxlint` / `biome` source-context frames, diff replacement gutters, box borders, `info:` rule banners, and fixable footers now fold automatically (cutting real multi-error `ruff check` logs by 62%–75% instead of 0%) while preserving 100% of rule headlines, `--> file:line:col` spans, `help:`/`note:` guidance, and labeled `ty check` underline annotations; `ztest --verify` now recognizes all 973 `ruff` / `flake8` rule codes, `ty`, `pyright`, `oxlint` / `biome`, and Python exception headlines.

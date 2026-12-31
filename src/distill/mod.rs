@@ -422,7 +422,7 @@ fn is_generic_failure_marker(trimmed: &str) -> bool {
 /// hot-slot check (`8` instructions instead of `normalize + hash` on repeated back-to-back warnings!).
 #[derive(Default)]
 pub(crate) struct WarningDeduper {
-    items: Vec<(u64, String, usize)>,
+    items: Vec<(u64, String, Option<String>, usize)>,
     last_idx: usize,
     overflow_hashes: FastU64Set,
     overflow_extra_unique: usize,
@@ -433,23 +433,23 @@ impl WarningDeduper {
     pub(crate) fn add(&mut self, raw_warning: &str) -> bool {
         self.total_warnings += 1;
         let trimmed = raw_warning.trim_ascii();
-        // Zero-scan hot-slot check BEFORE `normalize_warning_key` when `raw_warning` already matches!
-        if let Some((_, ek, count)) = self.items.get_mut(self.last_idx)
+        // Zero-scan hot-slot check BEFORE `split_warning_location_and_key` when `raw_warning` already matches!
+        if let Some((_, ek, _, count)) = self.items.get_mut(self.last_idx)
             && ek == trimmed
         {
             *count += 1;
             return false;
         }
-        let key = normalize_warning_key_trimmed(trimmed);
+        let (loc, key) = split_warning_location_and_key(trimmed);
         if key.len() != trimmed.len()
-            && let Some((_, ek, count)) = self.items.get_mut(self.last_idx)
+            && let Some((_, ek, _, count)) = self.items.get_mut(self.last_idx)
             && ek == key
         {
             *count += 1;
             return false;
         }
         let h = fast_hash64(key.as_bytes());
-        for (idx, (eh, ek, count)) in self.items.iter_mut().enumerate() {
+        for (idx, (eh, ek, _, count)) in self.items.iter_mut().enumerate() {
             if *eh == h && ek == key {
                 *count += 1;
                 self.last_idx = idx;
@@ -458,7 +458,7 @@ impl WarningDeduper {
         }
         if self.items.len() < 64 {
             self.last_idx = self.items.len();
-            self.items.push((h, key.to_string(), 1));
+            self.items.push((h, key.to_string(), loc.map(str::to_string), 1));
             true
         } else if self.overflow_hashes.contains(&h) {
             false
@@ -480,12 +480,12 @@ impl WarningDeduper {
 
     pub(crate) fn summary_lines(&self, max_items: usize) -> Vec<String> {
         let mut order: Vec<usize> = (0..self.items.len()).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(self.items[i].2));
+        order.sort_by_key(|&i| std::cmp::Reverse(self.items[i].3));
         order
             .into_iter()
             .take(max_items)
             .map(|i| {
-                let (_, ref k, c) = self.items[i];
+                let (_, ref k, ref loc, c) = self.items[i];
                 let shown = if k.len() > 200 {
                     let mut end = 200;
                     while end > 0 && !k.is_char_boundary(end) {
@@ -495,32 +495,40 @@ impl WarningDeduper {
                 } else {
                     k.clone()
                 };
-                if c > 1 { format!("  [x{c}] {shown}") } else { format!("  {shown}") }
+                match (c > 1, loc.as_deref()) {
+                    (true, Some(l)) => format!("  [x{c}] {shown} (e.g. {l})"),
+                    (true, None) => format!("  [x{c}] {shown}"),
+                    (false, Some(l)) => format!("  {l}: {shown}"),
+                    (false, None) => format!("  {shown}"),
+                }
             })
             .collect()
     }
 }
 
 #[inline]
-fn normalize_warning_key_trimmed(trimmed: &str) -> &str {
+fn split_warning_location_and_key(trimmed: &str) -> (Option<&str>, &str) {
     if find_byte(trimmed.as_bytes(), b'W').is_some()
         && let Some(idx) = trimmed.find("Warning:")
     {
         let prefix_start = trimmed[..idx]
             .rfind(|c: char| c.is_ascii_whitespace() || c == ':')
             .map_or(0, |p| p + 1);
-        return trimmed[prefix_start..].trim_ascii();
+        let loc = trimmed[..prefix_start].trim_ascii().trim_end_matches(':').trim_ascii();
+        return ((!loc.is_empty()).then_some(loc), trimmed[prefix_start..].trim_ascii());
     }
-    // Strip `<path>:<line>[:<col>]: ` before `warning ` / `warning:` / `warning[` (`oxlint`, `eslint`,
-    // `rustc`, `clang`, `mypy`) so repeated lint warnings across files deduplicate cleanly!
+    // Split `<path>:<line>[:<col>]: ` before `warning ` / `warning:` / `warning[` (`oxlint`, `eslint`,
+    // `rustc`, `clang`, `mypy`) so repeated lint warnings across files deduplicate cleanly while
+    // retaining the first occurrence's `file:line:col` location!
     if find_byte(trimmed.as_bytes(), b'w').is_some()
         && let Some(idx) = trimmed.find(": warning")
         && idx > 0
         && matches!(trimmed.as_bytes().get(idx + 9), Some(b' ' | b':' | b'['))
     {
-        return trimmed[idx + 2..].trim_ascii();
+        let loc = trimmed[..idx].trim_ascii();
+        return ((!loc.is_empty()).then_some(loc), trimmed[idx + 2..].trim_ascii());
     }
-    trimmed
+    (None, trimmed)
 }
 
 #[derive(Default)]
@@ -834,6 +842,12 @@ impl SpilloverLog {
     fn abort(mut self) {
         self.writer = None;
         let _ = fs::remove_file(&self.tmp_path);
+    }
+}
+
+pub(crate) fn pin_latest_run_id(cwd: Option<&Path>, run_id: &str) {
+    if let Some(dir) = runs_dir_ref() {
+        update_latest_ptrs(dir, run_id, cwd);
     }
 }
 
@@ -1252,8 +1266,20 @@ impl StreamDistillEngine {
                     | RunnerKind::GoCheck
             ) && self.acc.warnings.total_warnings > 0
             {
+                let unique = self.acc.warnings.unique_count();
                 for wl in self.acc.warnings.summary_lines(5) {
                     let _ = writeln!(out, "{wl}");
+                }
+                if unique > 5 {
+                    if let Some(id) = run_id {
+                        let _ = writeln!(
+                            out,
+                            "  ... [+{} more unique warnings; raw: ztest log {id}]",
+                            unique - 5
+                        );
+                    } else {
+                        let _ = writeln!(out, "  ... [+{} more unique warnings]", unique - 5);
+                    }
                 }
             }
 
@@ -1343,7 +1369,8 @@ impl StreamDistillEngine {
             if self.acc.skipped > 0 {
                 let _ = write!(out, ", {} skipped", self.acc.skipped);
             }
-        } else if matches!(self.kind, RunnerKind::PythonCheck | RunnerKind::JsCheck)
+        }
+        if matches!(self.kind, RunnerKind::PythonCheck | RunnerKind::JsCheck)
             && self.acc.warnings.total_warnings > 0
         {
             let _ = write!(out, " [{} warnings folded]", self.acc.warnings.total_warnings);

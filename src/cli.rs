@@ -72,11 +72,15 @@ impl RunnerKind {
             }
             Self::GoTest => "go test",
             Self::GoCheck => "go vet",
-            Self::PythonCheck | Self::JsCheck | Self::Generic => raw_tool,
+            Self::PythonCheck | Self::JsCheck | Self::Generic => tool_basename(raw_tool),
         }
     }
 
-    pub(crate) fn label_for_invocation<'a>(self, raw_tool: &'a str, args: &[OsString]) -> &'a str {
+    pub(crate) fn label_for_invocation<'a>(
+        self,
+        raw_tool: &'a str,
+        args: &'a [OsString],
+    ) -> &'a str {
         let base = tool_basename(raw_tool);
         let (eff_tool, eff_args) = unwrap_polyglot_launcher(base, args);
         let mut lb = [0u8; 32];
@@ -90,7 +94,7 @@ impl RunnerKind {
                 }
             }
             Self::Vitest | Self::Jest if eff_low == "bun" => "bun test",
-            _ => self.label(raw_tool),
+            _ => self.label(eff_tool),
         }
     }
 

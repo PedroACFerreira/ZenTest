@@ -1381,5 +1381,55 @@ Tests:       1 failed, 1 passed, 2 total
         assert_eq!(id_dev, id_wt);
         assert_eq!(id_dev, id_main);
         assert_eq!(ws_dev.common_id, ws_wt.common_id);
+
+        // Round 7: full-path & launcher-unwrapped checker labels, warning file:line preservation,
+        // overflow warning hint, concise JS error counting, and bare Go `FAIL` folding.
+        let uv_ruff = os_vec(&["run", "ruff", "check"]);
+        assert_eq!(RunnerKind::PythonCheck.label_for_invocation("uv", &uv_ruff), "ruff");
+        let npx_ox = os_vec(&["oxlint"]);
+        assert_eq!(RunnerKind::JsCheck.label_for_invocation("npx", &npx_ox), "oxlint");
+        let empty_args: Vec<OsString> = Vec::new();
+        assert_eq!(
+            RunnerKind::PythonCheck.label_for_invocation("/opt/venv/bin/ruff", &empty_args),
+            "ruff"
+        );
+
+        let mut ox_warn = StreamDistillEngine::new(RunnerKind::JsCheck);
+        for i in 1..=7 {
+            ox_warn.feed_chunk(
+                false,
+                format!("src/f{i}.mjs:{i}:5: warning eslint(no-unused-vars): Variable 'v{i}'\n")
+                    .as_bytes(),
+            );
+        }
+        let ox_warn_out = ox_warn.finish_and_format(0, "oxlint", Duration::ZERO, Some("abc123"));
+        assert!(
+            ox_warn_out.contains("src/f1.mjs:1:5: warning eslint(no-unused-vars): Variable 'v1'")
+                && ox_warn_out.contains("[+2 more unique warnings; raw: ztest log abc123]"),
+            "unexpected warning summary:\n{ox_warn_out}"
+        );
+
+        let mut ox_err = StreamDistillEngine::new(RunnerKind::JsCheck);
+        ox_err.feed_chunk(
+            false,
+            b"bad.ts:2:7: warning eslint(no-unused-vars): unused\nbad.ts:1:1: error eslint(no-debugger): no debugger\n",
+        );
+        let ox_err_out = ox_err.finish_and_format(1, "oxlint", Duration::ZERO, None);
+        assert!(
+            ox_err_out.contains(": 1 failed, 0 passed [1 warnings folded]"),
+            "unexpected concise oxlint fail summary:\n{ox_err_out}"
+        );
+
+        let mut go_eng = StreamDistillEngine::new(RunnerKind::GoTest);
+        go_eng.feed_chunk(
+            false,
+            b"--- FAIL: TestGroup (0.00s)\n    sub_test.go:4: boom\nFAIL\nFAIL\texample.com/pkg\t0.001s\nFAIL\n",
+        );
+        let go_out = go_eng.finish_and_format(1, "go test", Duration::ZERO, None);
+        assert!(
+            go_out.contains("FAIL\texample.com/pkg\t0.001s")
+                && !go_out.lines().any(|l| l == "FAIL"),
+            "unexpected Go distillation:\n{go_out}"
+        );
     }
 }

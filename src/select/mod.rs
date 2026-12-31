@@ -558,6 +558,39 @@ fn rust_or_go_test_name(kind: RunnerKind, recorded: &str) -> &str {
     }
 }
 
+fn prune_go_parent_targets(targets: &[String]) -> Vec<String> {
+    targets
+        .iter()
+        .filter(|t| {
+            !targets.iter().any(|other| {
+                other.len() > t.len()
+                    && other.starts_with(t.as_str())
+                    && other.as_bytes().get(t.len()) == Some(&b'/')
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn format_go_run_pattern(t: &str) -> String {
+    match t.split_once('/') {
+        None => format!("^{}$", regex_escape(t)),
+        Some((top, sub)) if !sub.contains('/') => {
+            format!("^{}$/^{}$", regex_escape(top), regex_escape(sub))
+        }
+        Some((top, sub)) => {
+            let top_esc = regex_escape(top);
+            let literal_slash = format!("^{top_esc}$/^(?:{})$", regex_escape(sub));
+            let nested_segs = sub
+                .split('/')
+                .map(|seg| format!("^{}$", regex_escape(seg)))
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{literal_slash}|^{top_esc}$/{nested_segs}")
+        }
+    }
+}
+
 /// `None` when a recorded test no longer exists, exactly like `try_execute_suite`.
 fn run_chunked_go_failed(
     ws: &WorkspaceIdentity,
@@ -568,12 +601,14 @@ fn run_chunked_go_failed(
         eprintln!("ztest failed: `go` binary not found");
         return Some(127);
     };
-    let batches = collect_argv_batches(targets, platform_max_argv_bytes(&resolved.path), |t| {
-        OsString::from(regex_escape(t))
+    let leaf_targets = prune_go_parent_targets(targets);
+    let eff_targets = if leaf_targets.is_empty() { targets } else { &leaf_targets };
+    let batches = collect_argv_batches(eff_targets, platform_max_argv_bytes(&resolved.path), |t| {
+        OsString::from(format_go_run_pattern(t))
     });
     let (mut first_fail, mut start) = (0i32, 0usize);
     for batch in batches {
-        let names = &targets[start..start + batch.len()];
+        let names = &eff_targets[start..start + batch.len()];
         start += batch.len();
         let mut extra = Vec::new();
         append_failed_target_args(suite.kind, names, &mut extra);
@@ -768,11 +803,9 @@ fn append_failed_target_args(kind: RunnerKind, targets: &[String], out: &mut Vec
             out.push(safe_rel_arg(rust_or_go_test_name(kind, &targets[0])));
         }
         RunnerKind::GoTest => {
-            let joined = targets
-                .iter()
-                .map(|t| format!("^{}$", regex_escape(t)))
-                .collect::<Vec<_>>()
-                .join("|");
+            let leaf = prune_go_parent_targets(targets);
+            let eff = if leaf.is_empty() { targets } else { &leaf };
+            let joined = eff.iter().map(|t| format_go_run_pattern(t)).collect::<Vec<_>>().join("|");
             // `-v` names each test that ran; without it a pattern matching nothing looks like a pass.
             out.extend(["./...".into(), "-v".into(), "-run".into(), OsString::from(joined)]);
         }
@@ -906,7 +939,8 @@ fn try_execute_suite(
         return Some(out.exit_code);
     }
 
-    let (mut overall_exit, mut all_failed, mut unnamed_fail) = (0, Vec::new(), false);
+    let (mut overall_exit, mut all_failed, mut unnamed_fail, mut fail_run_id) =
+        (0, Vec::new(), false, None);
     for (idx, batch) in batches.into_iter().enumerate() {
         let mut raw_args: Vec<OsString> = suite.base_args.iter().map(OsString::from).collect();
         raw_args.extend(batch);
@@ -930,6 +964,9 @@ fn try_execute_suite(
             if overall_exit == 0 {
                 overall_exit = out.exit_code;
             }
+            if fail_run_id.is_none() {
+                fail_run_id = out.run_id;
+            }
             if out.failed_targets.is_empty() {
                 unnamed_fail = true;
             } else {
@@ -940,6 +977,9 @@ fn try_execute_suite(
                 }
             }
         }
+    }
+    if let Some(ref fid) = fail_run_id {
+        crate::distill::pin_latest_run_id(Some(&ws.worktree_root), fid);
     }
 
     if overall_exit == 0 && must_run.is_some_and(|t| !ran.covers(suite.kind, t)) {
