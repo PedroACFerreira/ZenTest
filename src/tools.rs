@@ -461,10 +461,19 @@ fn has_colon_line_loc(t: &str) -> bool {
     after.as_bytes().first().is_some_and(u8::is_ascii_digit)
 }
 
+fn is_folded_cargo_wrapper_error(t: &str) -> bool {
+    t.starts_with("error: could not compile ")
+        || t.starts_with("error: test failed, to rerun pass ")
+        || t == "error: test run failed"
+        || t.starts_with("error: command `")
+        || t.starts_with("error: build failed")
+}
+
 fn is_critical_failure_signal(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= 8_192
         && ((t.starts_with("error[E") && t.contains("]:"))
+            || (t.starts_with("error: ") && !is_folded_cargo_wrapper_error(t))
             || (t.starts_with("thread '") && t.contains(" panicked at "))
             || (t.starts_with("---- ") && t.ends_with(" stdout ----"))
             || (t.starts_with("E   ") && t.len() > 5)
@@ -479,8 +488,6 @@ fn is_critical_failure_signal(t: &str) -> bool {
             || (t.starts_with("● ") && t != "● Console")
             || t.starts_with("AssertionError:")
             || t.contains("error TS")
-            || t.starts_with("error: could not compile ")
-            || (t.starts_with("--> ") && has_colon_line_loc(&t[4..]))
             || (has_colon_line_loc(t)
                 && (t.contains(": error ") || t.contains(": error:") || t.contains(": error[")))
             || t.starts_with("(fail) "))
@@ -1074,8 +1081,11 @@ mod tests {
         assert!(is_critical_failure_signal(
             "src/server/checklist-store.ts:638:73: error typescript(no-base-to-string): bad"
         ));
-        assert!(is_critical_failure_signal("--> tests/round1_formats_and_speed.rs:68:9"));
-        assert!(is_critical_failure_signal("error: could not compile `zenpeek`"));
+        assert!(is_critical_failure_signal("error: lifetime may not live long enough"));
+        assert!(!is_critical_failure_signal(
+            "error: could not compile `zenpeek` (test \"x\") due to 1 previous error"
+        ));
+        assert!(!is_critical_failure_signal("--> tests/round1_formats_and_speed.rs:68:9"));
         assert!(crate::stats::stats_disabled_by_env_values(Some("0"), None));
         assert!(crate::stats::stats_disabled_by_env_values(Some("false"), None));
         assert!(!crate::stats::stats_disabled_by_env_values(Some("1"), None));
