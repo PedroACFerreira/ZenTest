@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.19 (2027-01-01)
+
+- **Crisper `rustc` compile-error distillation (`E0425` redundant scope labels, unlabeled `| ^^^` rows, duplicate similar-name diff blocks, and 2-space `-->` alignment):** Caught from a live `ZenTree` `error[E0425]` compile failure (`957 B` raw -> `553 B` -> `332 B`), `RustParser` now folds pure unlabeled `| ^^^` / `| ---` underline rows inside `CompilerError` blocks (keeping 100% of labeled spans), folds single-span `| ^^^ not found in this scope` rows that merely echo an `error[...]: cannot find ... in this scope` headline, folds duplicate `help: a <kind> with a similar name exists` + `<line> -/+` diff sub-blocks whenever `note: similarly named <kind> \`<name>\` defined here` has already printed the candidate's definition and signature, and normalizes gutter-aligned `    --> file:line:col` pointers to uniform 2-space `  --> file:line:col` indentation.
+
 ## 0.1.18 (2026-12-31)
 
 - **Compact interleaved Ruff rule back-references, `E501` cascade deduplication, uniform `-->` indentation, and accurate non-passing trailer wording:** Caught from a live 254 KB 378-error `GrokBox` Ruff sweep where file-ordered diagnostics interleaved identical static rules (`BLE001` x48, `UP045` x36, `I001` x12, `UP041` x12, `S110` x9, `UP017` x9, `SIM102` x7) and a 1.32 MB 2,481-error `E501` sweep, `PythonCheck` now prints each single-variant rule's full prose headline once and emits compact `<CODE>:` / `<CODE> [*]:` headers on non-consecutive repeats (while keeping multi-variant symbol-interpolating rules like `UP006` `dict` vs `list` or `F401` explicit whenever a rule code carries distinct messages), collapses repeated already-printed `E501 Line too long (N > limit)` lengths directly onto their `--> file:line:col` spans, normalizes variable-width gutter-aligned `-->` pointers to uniform 2-space `  --> file:line:col` indentation, and reports `[ztest: N lines folded | ...]` instead of `"passing lines folded"` when `passed == 0`.

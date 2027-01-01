@@ -2309,3 +2309,91 @@ exit 1
         String::from_utf8_lossy(&out_ver.stderr)
     );
 }
+
+#[test]
+fn round23_rustc_e0425_similar_name_and_unlabeled_carets() {
+    let scratch = TestScratchDir::new("r23_rustc_e0425");
+    let bin_dir = scratch.path().join("bin");
+    let cache_dir = scratch.path().join("cache");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    write_executable(
+        &bin_dir.join("cargo"),
+        r#"#!/usr/bin/env bash
+cat <<'EOF' >&2
+   Compiling zentree v0.1.1 (/repo)
+error[E0425]: cannot find function `user_cache_dir` in this scope
+    --> src/sys.rs:2291:20
+     |
+2291 |         let base = user_cache_dir()
+     |                    ^^^^^^^^^^^^^^ not found in this scope
+     |
+note: similarly named function `user_home_dir` defined here
+    --> src/sys.rs:498:1
+     |
+ 498 | pub fn user_home_dir() -> Option<PathBuf> {
+     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a function with a similar name exists
+     |
+2291 -         let base = user_cache_dir()
+2291 +         let base = user_home_dir()
+     |
+
+error[E0599]: no method named `is_empy` found for struct `String` in the current scope
+    --> src/sys.rs:2300:15
+     |
+2300 |     if s.is_empy() {
+     |          ^^^^^^^
+     |
+help: there is a method `is_empty` with a similar name
+     |
+2300 -     if s.is_empy() {
+2300 +     if s.is_empty() {
+     |
+
+For more information about an error, try `rustc --explain E0425`.
+error: could not compile `zentree` (lib test) due to 2 previous errors
+EOF
+exit 101
+"#,
+    );
+
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(ztest_bin())
+        .args(["run", "cargo", "check"])
+        .env("PATH", &path_env)
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        // 1. E0425 keeps headline, 2-space `-->`, source line, and `note: similarly named ...` + signature,
+        //    while folding `not found in this scope`, unlabeled `^^^`, and duplicate `help: a function with a similar name exists`!
+        s.contains("error[E0425]: cannot find function `user_cache_dir` in this scope")
+            && s.contains("\n  --> src/sys.rs:2291:20\n")
+            && s.contains("note: similarly named function `user_home_dir` defined here")
+            && s.contains("\n  --> src/sys.rs:498:1\n")
+            && s.contains("pub fn user_home_dir() -> Option<PathBuf> {")
+            && !s.contains("not found in this scope")
+            && !s.contains("^^^^^^^^^^^^^^^^^^^^^^^^")
+            && !s.contains("help: a function with a similar name exists")
+            && !s.contains("2291 +         let base = user_home_dir()")
+            // 2. E0599 (no `similarly named` note!) keeps its `help:` + `+` suggestion intact while folding unlabeled `^^^`!
+            && s.contains("help: there is a method `is_empty` with a similar name")
+            && s.contains("2300 +     if s.is_empty() {")
+            && !s.contains("^^^^^^^"),
+        "expected crisp rustc E0425 distillation with E0599 help preserved, got:\n{s}"
+    );
+
+    let out_ver = Command::new(ztest_bin())
+        .args(["--verify", "--all"])
+        .env("ZTEST_CACHE_DIR", &cache_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out_ver.status.success(),
+        "`ztest --verify --all` failed:\n{}",
+        String::from_utf8_lossy(&out_ver.stderr)
+    );
+}

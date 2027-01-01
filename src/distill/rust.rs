@@ -38,6 +38,9 @@ pub(crate) struct RustParser {
     compiled_fail_crates: Vec<String>,
     first_compile_fail_line: Option<String>,
     cur_err_primary_file: String,
+    cur_err_headline: String,
+    saw_similarly_named_note: bool,
+    in_folded_similar_help: bool,
     sub_block_kind: RustcSubBlock,
     sub_block_buf: Vec<String>,
     seen_rustc_subblocks: HashSet<u64>,
@@ -61,6 +64,9 @@ impl RustParser {
             compiled_fail_crates: Vec::new(),
             first_compile_fail_line: None,
             cur_err_primary_file: String::new(),
+            cur_err_headline: String::new(),
+            saw_similarly_named_note: false,
+            in_folded_similar_help: false,
             sub_block_kind: RustcSubBlock::None,
             sub_block_buf: Vec::new(),
             seen_rustc_subblocks: HashSet::new(),
@@ -99,7 +105,7 @@ impl RustParser {
             }
         }
         for l in self.sub_block_buf.drain(..) {
-            acc.push_diag_with_stack_filter(&l, self.kind);
+            push_rustc_diag_normalized(&l, self.kind, acc);
         }
     }
 
@@ -109,6 +115,17 @@ impl RustParser {
         trimmed: &str,
         acc: &mut DistillAccumulator,
     ) {
+        if self.in_folded_similar_help {
+            if is_numbered_rustc_diff_or_gutter(trimmed) || trimmed.starts_with('|') {
+                acc.folded_lines += 1;
+                return;
+            }
+            self.in_folded_similar_help = false;
+        }
+        if is_redundant_rustc_caret_label(trimmed, &self.cur_err_headline) {
+            acc.folded_lines += 1;
+            return;
+        }
         if self.sub_block_kind != RustcSubBlock::None {
             let continues = match self.sub_block_kind {
                 RustcSubBlock::DefinedHereNote => {
@@ -133,8 +150,19 @@ impl RustParser {
             self.cur_err_primary_file.push_str(strip_line_col_suffix(loc.trim_ascii()));
         }
         if trimmed.starts_with("note: ") && trimmed.ends_with(" defined here") {
+            if trimmed.starts_with("note: similarly named ") {
+                self.saw_similarly_named_note = true;
+            }
             self.sub_block_kind = RustcSubBlock::DefinedHereNote;
             self.sub_block_buf.push(line.to_string());
+            return;
+        }
+        if self.saw_similarly_named_note
+            && trimmed.starts_with("help: ")
+            && trimmed.trim_ascii_end().ends_with(" with a similar name exists")
+        {
+            self.in_folded_similar_help = true;
+            acc.folded_lines += 1;
             return;
         }
         if trimmed.starts_with("help: consider importing ") {
@@ -142,7 +170,7 @@ impl RustParser {
             self.sub_block_buf.push(line.to_string());
             return;
         }
-        acc.push_diag_with_stack_filter(line, self.kind);
+        push_rustc_diag_normalized(line, self.kind, acc);
     }
 
     fn note_nextest_body(&mut self) {
@@ -618,7 +646,12 @@ impl RustParser {
                 return;
             }
             acc.flush_stack();
+            self.flush_rustc_subblock(acc);
             self.cur_err_primary_file.clear();
+            self.cur_err_headline.clear();
+            self.cur_err_headline.push_str(trimmed.trim_ascii_end());
+            self.saw_similarly_named_note = false;
+            self.in_folded_similar_help = false;
             self.state = State::CompilerError;
             acc.push_diag(line);
             return;
@@ -1078,9 +1111,51 @@ fn is_rustc_snippet_continuation(line: &str) -> bool {
         || is_unambiguous_rustc_gutter_nonempty(line.trim_ascii_start())
 }
 
+#[inline(always)]
+fn is_numbered_rustc_diff_or_gutter(t: &str) -> bool {
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0
+        && bytes.get(i) == Some(&b' ')
+        && matches!(bytes.get(i + 1), Some(b'|' | b'+' | b'-'))
+        && matches!(bytes.get(i + 2), None | Some(b' '))
+}
+
+#[inline]
+fn is_redundant_rustc_caret_label(trimmed: &str, headline: &str) -> bool {
+    let Some(after_pipe) = trimmed.trim_ascii_end().strip_prefix('|') else {
+        return false;
+    };
+    let inner = after_pipe.trim_ascii_start();
+    let carets = inner.bytes().take_while(|&b| b == b'^').count();
+    if carets == 0 {
+        return false;
+    }
+    let label = inner[carets..].trim_ascii();
+    label == "not found in this scope" && headline.ends_with(" in this scope")
+}
+
+#[inline]
+fn push_rustc_diag_normalized(line: &str, kind: RunnerKind, acc: &mut DistillAccumulator) {
+    let t = line.trim_ascii_start();
+    if let Some(loc) = t.strip_prefix("--> ") {
+        let loc_clean = loc.trim_ascii_end();
+        if line.starts_with("  --> ") && !line[6..].starts_with(' ') {
+            acc.push_diag_with_stack_filter(line, kind);
+        } else {
+            acc.push_diag_with_stack_filter(&format!("  --> {loc_clean}"), kind);
+        }
+    } else {
+        acc.push_diag_with_stack_filter(line, kind);
+    }
+}
+
 /// Folds zero-information gutter lines inside `rustc` error blocks:
-/// bare `|` spacers and unlabeled `+`/`~` suggestion underline rows (e.g. `| ++++++++++`),
-/// while preserving all `^` error carets, labels, source lines, `note:`, and `help:` lines.
+/// bare `|` spacers and unlabeled `+`/`~`/`^`/`-` underline rows (e.g. `| ^^^^^^^^^`),
+/// while preserving all labeled carets/dashes, source lines, `note:`, and `help:` lines.
 #[inline]
 fn is_foldable_rustc_error_gutter(trimmed: &str) -> bool {
     let t = trimmed.trim_ascii_end();
@@ -1089,7 +1164,8 @@ fn is_foldable_rustc_error_gutter(trimmed: &str) -> bool {
     }
     if let Some(after_pipe) = t.strip_prefix('|') {
         let inner = after_pipe.trim_ascii();
-        return !inner.is_empty() && inner.bytes().all(|b| matches!(b, b' ' | b'\t' | b'+' | b'~'));
+        return !inner.is_empty()
+            && inner.bytes().all(|b| matches!(b, b' ' | b'\t' | b'+' | b'~' | b'^' | b'-' | b'_'));
     }
     false
 }
